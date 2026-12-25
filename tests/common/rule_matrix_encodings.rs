@@ -6,10 +6,9 @@
 //! verdict that differs between two encodings of one fixture is either a
 //! format difference a matrix row declares or a bug. Where a format has a
 //! field the parser does not read (SPDX 3 `software_sbomType`, agent emails,
-//! `validUntilTime`, `hasDynamicLink`; CycloneDX
-//! `licenses[].acknowledgement`), the renderer still writes it: a parser gap
-//! must show up as a failing case, never as a field the renderer quietly
-//! left out.
+//! `validUntilTime`, `hasDynamicLink`), the renderer still writes it: a
+//! parser gap must show up as a failing case, never as a field the renderer
+//! quietly left out.
 //!
 //! A field the format has no counterpart for at all is left out and reported
 //! in [`Rendered::dropped`]. [`Encoding::no_counterpart`] lists every such
@@ -104,8 +103,7 @@ const DYNAMIC_LINKS_GAP: (&str, &str) = (
 );
 const CONCLUDED_LICENSE_GAP: (&str, &str) = (
     "component.concluded_license",
-    "a concluded licence before CycloneDX 1.6, which introduced licenses[].acknowledgement \
-     (the parser reads it as no more than a licence, as it reads every CycloneDX licence)",
+    "a concluded licence before CycloneDX 1.6, which introduced licenses[].acknowledgement",
 );
 
 const DESCRIBED_GAP: (&str, &str) = (
@@ -154,7 +152,8 @@ const SPDX_PROPERTIES_GAP: (&str, &str) = (
 );
 const SPDX_REF_HASHES_GAP: (&str, &str) = (
     "component.hashed_external_refs.hashes",
-    "SPDX external references carry no hash of the referenced document",
+    "SPDX external references carry no hash of the referenced document (the SPDX 3 rendering \
+     carries a distribution reference's hash on a hasDistributionArtifact file)",
 );
 const SPDX_SUPPLIER_GAP: (&str, &str) = (
     "supplier",
@@ -405,10 +404,13 @@ impl SbomFixture {
             {
                 drops.drop_field("component.properties");
             }
+            // SPDX 3 carries the hash of a distribution reference on the
+            // file a hasDistributionArtifact relationship links.
+            let spdx3 = drops.encoding == Encoding::Spdx3JsonLd;
             if self.all_components().iter().any(|c| {
-                c.hashed_external_refs
-                    .iter()
-                    .any(|(_, _, hashes)| !hashes.is_empty())
+                c.hashed_external_refs.iter().any(|(kind, _, hashes)| {
+                    !(hashes.is_empty() || (spdx3 && kind == "distribution"))
+                })
             }) {
                 drops.drop_field("component.hashed_external_refs.hashes");
             }
@@ -839,11 +841,16 @@ impl CryptoAssetFixture {
                 .retain(|_, v| !v.is_null());
             crypto.insert("algorithmProperties".into(), props);
         }
-        if let Some(sig_ref) = &self.signature_algorithm_ref {
+        if self.asset_type == "certificate" {
             let mut cert = serde_json::json!({
                 "subjectName": format!("CN={}", self.name),
-                "signatureAlgorithmRef": sig_ref,
             });
+            if let Some(sig_ref) = &self.signature_algorithm_ref {
+                cert["signatureAlgorithmRef"] = serde_json::json!(sig_ref);
+            }
+            if let Some(key_ref) = &self.subject_public_key_ref {
+                cert["subjectPublicKeyRef"] = serde_json::json!(key_ref);
+            }
             if let Some(expiry) = &self.not_valid_after {
                 cert["notValidAfter"] = serde_json::json!(expiry);
             }
@@ -852,6 +859,9 @@ impl CryptoAssetFixture {
         if let Some((material_type, size)) = &self.material {
             let mut mat = serde_json::Map::new();
             mat.insert("type".into(), serde_json::json!(material_type));
+            if let Some(algorithm_ref) = &self.material_algorithm_ref {
+                mat.insert("algorithmRef".into(), serde_json::json!(algorithm_ref));
+            }
             if let Some(size) = size {
                 mat.insert("size".into(), serde_json::json!(size));
             }
@@ -1382,16 +1392,24 @@ impl CryptoAssetFixture {
             }
             x.close("algorithmProperties");
         }
-        if let Some(sig_ref) = &self.signature_algorithm_ref {
+        if self.asset_type == "certificate" {
             x.open("certificateProperties", &[]);
             x.text("subjectName", &format!("CN={}", self.name));
             x.opt("notValidAfter", self.not_valid_after.as_deref());
-            x.text("signatureAlgorithmRef", sig_ref);
+            x.opt(
+                "signatureAlgorithmRef",
+                self.signature_algorithm_ref.as_deref(),
+            );
+            x.opt(
+                "subjectPublicKeyRef",
+                self.subject_public_key_ref.as_deref(),
+            );
             x.close("certificateProperties");
         }
         if let Some((material_type, size)) = &self.material {
             x.open("relatedCryptoMaterialProperties", &[]);
             x.text("type", material_type);
+            x.opt("algorithmRef", self.material_algorithm_ref.as_deref());
             if let Some(size) = size {
                 x.text("size", &size.to_string());
             }
@@ -1996,6 +2014,7 @@ impl SbomFixture {
 
         // ── Packages ────────────────────────────────────────────────────
         let mut licenses = 0usize;
+        let mut files = 0usize;
         let mut uses_ai = false;
         let mut uses_dataset = false;
         for c in self.all_components() {
@@ -2004,6 +2023,39 @@ impl SbomFixture {
             uses_dataset |= kind == "dataset_DatasetPackage";
             g.element(node);
             let pkg = id(&c.bom_ref);
+            // A hashed distribution reference is the deployable form of
+            // the package: a file that carries the hash, linked by
+            // hasDistributionArtifact (BSI TR-03183-2 §8.2).
+            for (_, url, hashes) in c
+                .hashed_external_refs
+                .iter()
+                .filter(|(kind, _, hashes)| kind == "distribution" && !hashes.is_empty())
+            {
+                files += 1;
+                let file = format!("{SPDX3_NS}file/{files}");
+                let hashes: Vec<_> = hashes
+                    .iter()
+                    .map(|(alg, content)| {
+                        serde_json::json!({
+                            "type": "Hash",
+                            "algorithm": spdx3_hash_algorithm(alg),
+                            "hashValue": content,
+                        })
+                    })
+                    .collect();
+                g.element(serde_json::json!({
+                    "type": "software_File",
+                    "spdxId": file,
+                    "name": url.rsplit('/').next().unwrap_or(url),
+                    "verifiedUsing": hashes,
+                }));
+                g.relationship(
+                    &pkg,
+                    "hasDistributionArtifact",
+                    vec![file],
+                    Some("complete"),
+                );
+            }
             for (license, relationship) in
                 c.licenses.iter().map(|l| (l, "hasDeclaredLicense")).chain(
                     c.concluded_license

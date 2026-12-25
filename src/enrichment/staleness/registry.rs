@@ -3,7 +3,8 @@
 use crate::enrichment::source::{JsonCache, namespaced_cache_dir};
 use crate::enrichment::stats::EnrichmentError;
 use crate::model::{Component, Ecosystem, StalenessInfo, StalenessLevel};
-use chrono::{DateTime, Utc};
+use crate::utils::time::WholeDays as _;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -58,7 +59,7 @@ pub struct PackageMetadata {
     /// Latest version available
     pub latest_version: Option<String>,
     /// Last publish date
-    pub last_published: Option<DateTime<Utc>>,
+    pub last_published: Option<Timestamp>,
     /// Whether deprecated
     pub is_deprecated: bool,
     /// Whether archived
@@ -99,7 +100,8 @@ pub struct StalenessEnrichmentStats {
 /// Multi-registry client for staleness enrichment
 pub struct RegistryClient {
     config: RegistryConfig,
-    cache: HashMap<String, PackageMetadata>,
+    /// The answers so far; `None` for a package its registry does not have.
+    cache: HashMap<String, Option<PackageMetadata>>,
 }
 
 impl RegistryClient {
@@ -117,24 +119,29 @@ impl RegistryClient {
         format!("{ecosystem}:{name}")
     }
 
-    /// Open the shared file cache for package metadata.
-    fn disk_cache(&self) -> Result<JsonCache<PackageMetadata>, EnrichmentError> {
+    /// Open the shared file cache for package metadata. `None` is kept too:
+    /// "there is no such package" is an answer, and an offline run needs it.
+    fn disk_cache(&self) -> Result<JsonCache<Option<PackageMetadata>>, EnrichmentError> {
         JsonCache::new(self.config.cache_dir.clone(), self.config.cache_ttl)
             .map_err(|e| EnrichmentError::CacheError(e.to_string()))
     }
 
-    /// Load from disk cache
-    fn load_from_cache(&self, key: &str) -> Option<PackageMetadata> {
+    /// Load the answer for a package from disk cache
+    fn load_from_cache(&self, key: &str) -> Option<Option<PackageMetadata>> {
         if self.config.bypass_cache {
             return None;
         }
         self.disk_cache().ok()?.get_named(&cache_filename(key))
     }
 
-    /// Save to disk cache
-    fn save_to_cache(&self, key: &str, metadata: &PackageMetadata) -> Result<(), EnrichmentError> {
+    /// Save the answer for a package to disk cache
+    fn save_to_cache(
+        &self,
+        key: &str,
+        metadata: Option<&PackageMetadata>,
+    ) -> Result<(), EnrichmentError> {
         self.disk_cache()?
-            .set_named(&cache_filename(key), metadata)
+            .set_named(&cache_filename(key), &metadata)
             .map_err(|e| EnrichmentError::CacheError(e.to_string()))
     }
 
@@ -167,8 +174,7 @@ impl RegistryClient {
                 let last_published = time
                     .and_then(|t| latest_version.as_ref().and_then(|v| t.get(v.as_str())))
                     .and_then(|v| v.as_str())
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc));
+                    .and_then(|s| crate::utils::time::parse_rfc3339(s).ok());
 
                 let is_deprecated = json.get("deprecated").is_some();
                 let deprecation_message = json
@@ -229,19 +235,17 @@ impl RegistryClient {
 
                 // Get release dates
                 let releases = json.get("releases").and_then(|r| r.as_object());
-                let last_published = releases
-                    .and_then(|r| {
-                        r.values()
-                            .filter_map(|v| v.as_array())
-                            .flat_map(|arr| arr.iter())
-                            .filter_map(|item| {
-                                item.get("upload_time_iso_8601")
-                                    .and_then(|t| t.as_str())
-                                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            })
-                            .max()
-                    })
-                    .map(|d| d.with_timezone(&Utc));
+                let last_published = releases.and_then(|r| {
+                    r.values()
+                        .filter_map(|v| v.as_array())
+                        .flat_map(|arr| arr.iter())
+                        .filter_map(|item| {
+                            item.get("upload_time_iso_8601")
+                                .and_then(|t| t.as_str())
+                                .and_then(|s| crate::utils::time::parse_rfc3339(s).ok())
+                        })
+                        .max()
+                });
 
                 let is_deprecated = info
                     .and_then(|i| i.get("classifiers"))
@@ -313,8 +317,7 @@ impl RegistryClient {
                 let last_published = krate
                     .and_then(|c| c.get("updated_at"))
                     .and_then(|u| u.as_str())
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc));
+                    .and_then(|s| crate::utils::time::parse_rfc3339(s).ok());
 
                 let repository_url = krate
                     .and_then(|c| c.get("repository"))
@@ -373,31 +376,32 @@ impl RegistryClient {
         let cache_key = self.cache_key(ecosystem_str, name);
 
         // Check memory cache first
-        if let Some(metadata) = self.cache.get(&cache_key) {
-            return Ok(Some(metadata.clone()));
+        if let Some(answer) = self.cache.get(&cache_key) {
+            return Ok(answer.clone());
         }
 
         // Check disk cache
-        if let Some(metadata) = self.load_from_cache(&cache_key) {
-            self.cache.insert(cache_key.clone(), metadata.clone());
-            return Ok(Some(metadata));
+        if let Some(answer) = self.load_from_cache(&cache_key) {
+            self.cache.insert(cache_key, answer.clone());
+            return Ok(answer);
         }
 
         // Query registry
-        let result = match ecosystem {
+        let answer = match ecosystem {
             Ecosystem::Npm => self.query_npm(name),
             Ecosystem::PyPi => self.query_pypi(name),
             Ecosystem::Cargo => self.query_crates_io(name),
             _ => Ok(None),
-        };
+        }?;
 
-        // Cache result
-        if let Ok(Some(ref metadata)) = result {
-            let _ = self.save_to_cache(&cache_key, metadata);
-            self.cache.insert(cache_key, metadata.clone());
+        // Cache the answer. A build without the feature asks nobody, so its
+        // "not found" is none.
+        if cfg!(feature = "enrichment") {
+            let _ = self.save_to_cache(&cache_key, answer.as_ref());
+            self.cache.insert(cache_key, answer.clone());
         }
 
-        result
+        Ok(answer)
     }
 }
 
@@ -436,7 +440,7 @@ impl StalenessEnricher {
         }
 
         if let Some(last_published) = metadata.last_published {
-            let days = (Utc::now() - last_published).num_days().max(0) as u32;
+            let days = (Timestamp::now() - last_published).whole_days().max(0) as u32;
 
             if days >= self.config.abandoned_threshold_days {
                 return StalenessLevel::Abandoned;
@@ -486,7 +490,7 @@ impl StalenessEnricher {
                     let level = self.calculate_staleness(&metadata);
                     let days_since_update = metadata
                         .last_published
-                        .map(|d| (Utc::now() - d).num_days().max(0) as u32);
+                        .map(|d| (Timestamp::now() - d).whole_days().max(0) as u32);
 
                     component.staleness = Some(StalenessInfo {
                         level,
@@ -528,6 +532,39 @@ impl StalenessEnricher {
 mod tests {
     use super::*;
 
+    /// "There is no such package" is an answer. It was not cached, so a run
+    /// after `cache warm --all-sources` still missed something for every
+    /// private package.
+    #[test]
+    fn a_package_the_registry_does_not_have_is_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new(RegistryConfig {
+            cache_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        assert!(client.load_from_cache("npm:internal").is_none());
+        client.save_to_cache("npm:internal", None).unwrap();
+        assert!(matches!(client.load_from_cache("npm:internal"), Some(None)));
+
+        // An entry written before "not found" was cached is read as before.
+        let known = PackageMetadata {
+            name: "known".to_string(),
+            ecosystem: "npm".to_string(),
+            latest_version: Some("1.0.0".to_string()),
+            last_published: None,
+            is_deprecated: false,
+            is_archived: false,
+            deprecation_message: None,
+            repository_url: None,
+        };
+        JsonCache::<PackageMetadata>::new(dir.path().to_path_buf(), Duration::from_secs(3600))
+            .unwrap()
+            .set_named(&cache_filename("npm:known"), &known)
+            .unwrap();
+        let loaded = client.load_from_cache("npm:known").flatten();
+        assert_eq!(loaded.map(|m| m.name).as_deref(), Some("known"));
+    }
+
     #[test]
     fn test_staleness_level_calculation() {
         let config = RegistryConfig::default();
@@ -538,7 +575,7 @@ mod tests {
             name: "test".to_string(),
             ecosystem: "npm".to_string(),
             latest_version: Some("1.0.0".to_string()),
-            last_published: Some(Utc::now() - chrono::Duration::days(30)),
+            last_published: Some(Timestamp::now() - crate::utils::time::days(30)),
             is_deprecated: false,
             is_archived: false,
             deprecation_message: None,
@@ -551,7 +588,7 @@ mod tests {
 
         // Stale - 400 days ago
         let metadata = PackageMetadata {
-            last_published: Some(Utc::now() - chrono::Duration::days(400)),
+            last_published: Some(Timestamp::now() - crate::utils::time::days(400)),
             ..metadata.clone()
         };
         assert_eq!(

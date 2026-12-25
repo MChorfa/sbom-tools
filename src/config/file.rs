@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 // Configuration File Discovery
 // ============================================================================
 
-/// Standard config file names to search for.
-const CONFIG_FILE_NAMES: &[&str] = &[
+/// The names a config file can have, in the order they are tried.
+pub const CONFIG_FILE_NAMES: &[&str] = &[
     ".sbom-tools.yaml",
     ".sbom-tools.yml",
     "sbom-tools.yaml",
@@ -18,14 +18,40 @@ const CONFIG_FILE_NAMES: &[&str] = &[
     ".sbom-toolsrc",
 ];
 
-/// Discover a config file by searching standard locations.
+/// The folders that are searched for a config file, in order, each once:
 ///
-/// Search order:
-/// 1. Explicit path if provided
-/// 2. Current directory
-/// 3. Git repository root (if in a repo)
-/// 4. User config directory (~/.config/sbom-tools/)
-/// 5. Home directory
+/// 1. Current directory
+/// 2. Git repository root (if in a repo)
+/// 3. `sbom-tools` in the user's config directory: `~/.config` on Linux
+///    (or `$XDG_CONFIG_HOME`), `~/Library/Application Support` on macOS,
+///    `%APPDATA%` on Windows
+/// 4. Home directory
+/// 5. `~/.config/sbom-tools`, on every platform
+///
+/// The last is where the generated config file says a global one goes, and
+/// macOS and Windows did not search it. It comes last, so that a file found
+/// before is still the one in use.
+#[must_use]
+pub fn config_search_dirs() -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    let candidates = [
+        std::env::current_dir().ok(),
+        find_git_root(),
+        dirs::config_dir().map(|dir| dir.join("sbom-tools")),
+        home.clone(),
+        home.map(|home| home.join(".config").join("sbom-tools")),
+    ];
+    let mut searched: Vec<PathBuf> = Vec::new();
+    for dir in candidates.into_iter().flatten() {
+        if !searched.contains(&dir) {
+            searched.push(dir);
+        }
+    }
+    searched
+}
+
+/// Discover a config file: the explicit path if there is one, else the first
+/// of [`CONFIG_FILE_NAMES`] in the [`config_search_dirs`].
 ///
 /// An explicit path is **authoritative**: it is returned as-is even when the
 /// file does not exist, so callers surface "config file not found" instead of
@@ -33,41 +59,13 @@ const CONFIG_FILE_NAMES: &[&str] = &[
 /// Existence/parse failures are reported by [`load_config_file`].
 #[must_use]
 pub fn discover_config_file(explicit_path: Option<&Path>) -> Option<PathBuf> {
-    // 1. Use explicit path if provided — never fall through to discovery.
+    // Never fall through from an explicit path to discovery.
     if let Some(path) = explicit_path {
         return Some(path.to_path_buf());
     }
-
-    // 2. Search current directory
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(path) = find_config_in_dir(&cwd)
-    {
-        return Some(path);
-    }
-
-    // 3. Search git root (if in a repo)
-    if let Some(git_root) = find_git_root()
-        && let Some(path) = find_config_in_dir(&git_root)
-    {
-        return Some(path);
-    }
-
-    // 4. Search user config directory
-    if let Some(config_dir) = dirs::config_dir() {
-        let sbom_config_dir = config_dir.join("sbom-tools");
-        if let Some(path) = find_config_in_dir(&sbom_config_dir) {
-            return Some(path);
-        }
-    }
-
-    // 5. Search home directory
-    if let Some(home) = dirs::home_dir()
-        && let Some(path) = find_config_in_dir(&home)
-    {
-        return Some(path);
-    }
-
-    None
+    config_search_dirs()
+        .iter()
+        .find_map(|dir| find_config_in_dir(dir))
 }
 
 /// Find a config file in a specific directory.
@@ -249,6 +247,15 @@ impl AppConfig {
         if other.output.sarif_max_results.is_some() {
             self.output.sarif_max_results = other.output.sarif_max_results;
         }
+        if other.output.cra_violations {
+            self.output.cra_violations = true;
+        }
+        if other.output.sla_days != defaults.output.sla_days {
+            self.output.sla_days = other.output.sla_days;
+        }
+        if other.output.streaming.is_some() {
+            self.output.streaming.clone_from(&other.output.streaming);
+        }
 
         // Filtering config
         if other.filtering.only_changes {
@@ -299,13 +306,13 @@ impl AppConfig {
         if other.ecosystem_rules.disabled {
             self.ecosystem_rules.disabled = true;
         }
-        if other.ecosystem_rules.detect_typosquats {
-            self.ecosystem_rules.detect_typosquats = true;
+        if other.ecosystem_rules.detect_typosquats.is_some() {
+            self.ecosystem_rules.detect_typosquats = other.ecosystem_rules.detect_typosquats;
         }
 
-        // TUI config
-        if other.tui.theme != defaults.tui.theme {
-            self.tui.theme = other.tui.theme.clone();
+        // The retired `tui:` block (kept only for its notice)
+        if other.tui.is_some() {
+            self.tui.clone_from(&other.tui);
         }
 
         // Compliance config
@@ -413,15 +420,18 @@ pub fn generate_full_example_config() -> String {
 # This file configures sbom-tools behavior. Place it at:
 #   - .sbom-tools.yaml in your project root
 #   - ~/.config/sbom-tools/sbom-tools.yaml for global config
+# `sbom-tools config path` lists every folder that is searched, and names the
+# file in use.
 #
 # CLI arguments always override file settings.
 
 # Matching configuration
 matching:
-  # Preset: strict, balanced, permissive, security-focused
-  fuzzy_preset: balanced
+  # Preset: strict (default), balanced, permissive, strict-multi,
+  # balanced-multi, security-focused
+  fuzzy_preset: strict
   # Custom threshold (0.0-1.0), overrides preset
-  # threshold: 0.85
+  # threshold: 0.95
   # Include unchanged components in output
   include_unchanged: false
 
@@ -429,17 +439,26 @@ matching:
 output:
   # Format: auto, tui, side-by-side, json, sarif, oscal-json, markdown,
   # html, summary, table, csv, ndjson
+  # A command that does not have this format uses its own default.
   format: auto
   # Output file path (omit for stdout)
   # file: report.json
   # Disable colored output
   no_color: false
+  # Days a remediation deadline (SLA) allows after a vulnerability was
+  # published, by severity. A KEV due date always comes first.
+  # sla_days:
+  #   critical: 1
+  #   high: 7
+  #   medium: 30
+  #   low: 90
 
 # Filtering options
 filtering:
   # Only show items with changes
   only_changes: false
-  # Minimum severity filter: critical, high, medium, low, info
+  # Minimum severity filter: critical, high, medium, low
+  # (`fail_on_vuln` judges the vulnerabilities that pass it)
   # min_severity: high
 
 # Behavior flags
@@ -460,11 +479,14 @@ graph_diff:
   enabled: false
   detect_reparenting: true
   detect_depth_changes: true
+  # Compare only these relationships (default: all)
+  # relation_filter: [depends-on, dev-depends-on]
 
 # Custom matching rules
 rules:
   # Path to matching rules YAML file
   # rules_file: ./matching-rules.yaml
+  # Read and check the rules without applying them
   dry_run: false
 
 # Ecosystem-specific rules
@@ -472,15 +494,6 @@ ecosystem_rules:
   # Path to ecosystem rules config
   # config_file: ./ecosystem-rules.yaml
   disabled: false
-  detect_typosquats: false
-
-# TUI configuration
-tui:
-  # Theme: dark, light, high-contrast
-  theme: dark
-  show_line_numbers: true
-  mouse_enabled: true
-  initial_threshold: 0.8
 
 # Compliance defaults for `validate` / `quality` (CLI flags override)
 compliance:
@@ -527,12 +540,20 @@ compliance:
   # pqc_profile: nist
   # cnsa_category: software-signing
 
-# Enrichment configuration (optional)
+# Enrichment configuration (optional; the --enrich-* flags add to it)
 # enrichment:
+#   # Look up vulnerabilities (OSV) on every run
 #   enabled: true
-#   provider: osv
-#   cache_ttl: 3600
-#   max_concurrent: 10
+#   # Hours a cached answer is used before it is fetched again
+#   cache_ttl_hours: 24
+#   # Seconds to wait for an answer
+#   timeout_secs: 30
+#   # More sources: end-of-life dates, CISA KEV, EPSS scores
+#   enable_eol: false
+#   enable_kev: false
+#   enable_epss: false
+#   # Never use the network; serve what the cache holds
+#   offline: false
 "
     .to_string()
 }
@@ -563,6 +584,96 @@ mod tests {
             errors.is_empty(),
             "the generated example config must validate: {errors:?}"
         );
+    }
+
+    /// The scaffold with every commented example switched on.
+    ///
+    /// An example is a comment line that reads as a key: `# key:` or
+    /// `# key: value`, the key in lower case (prose starts with a capital)
+    /// or a rule id. Taking the `# ` away leaves the key at the depth the
+    /// scaffold shows it at.
+    fn scaffold_with_examples_on() -> (String, Vec<String>) {
+        let mut keys = Vec::new();
+        let text = generate_full_example_config()
+            .lines()
+            .map(|line| {
+                let indent = line.len() - line.trim_start().len();
+                let Some(rest) = line[indent..].strip_prefix("# ") else {
+                    return line.to_string();
+                };
+                let entry = rest.trim_start();
+                let Some((key, value)) = entry.split_once(':') else {
+                    return line.to_string();
+                };
+                let is_key = !key.is_empty()
+                    && (key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                        || (key.starts_with("SBOM-")
+                            && key.chars().all(|c| {
+                                c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'
+                            })));
+                if !is_key || !(value.is_empty() || value.starts_with(' ')) {
+                    return line.to_string();
+                }
+                keys.push(key.to_string());
+                format!("{}{rest}", &line[..indent])
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, keys)
+    }
+
+    /// Every example the scaffold shows in a comment is a setting the loader
+    /// takes. It showed `cache_ttl: 3600` under `enrichment`: the key is
+    /// `cache_ttl_hours`, and a file with the shown line did not load.
+    #[test]
+    fn every_commented_example_in_the_scaffold_loads() {
+        let (text, keys) = scaffold_with_examples_on();
+        // The examples are found: these are in the scaffold as comments.
+        for expected in [
+            "threshold",
+            "rules_file",
+            "enrichment",
+            "cache_ttl_hours",
+            "pqc_mode",
+        ] {
+            assert!(
+                keys.iter().any(|k| k == expected),
+                "{expected} not found in {keys:?}"
+            );
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".sbom-tools.yaml");
+        std::fs::write(&path, &text).unwrap();
+        let config = load_config_file(&path)
+            .unwrap_or_else(|e| panic!("the scaffold with its examples on must load: {e}\n{text}"));
+
+        // The examples took effect, the last block included.
+        let enrichment = config.enrichment.expect("the enrichment block is read");
+        assert!(enrichment.enabled);
+        assert_eq!(enrichment.cache_ttl_hours, 24);
+        assert_eq!(enrichment.timeout_secs, 30);
+
+        // And none of the examples is a key that nothing reads.
+        assert!(config.tui.is_none(), "the scaffold shows a tui block");
+        assert!(enrichment.provider.is_none() && enrichment.max_concurrent.is_none());
+        assert!(config.ecosystem_rules.detect_typosquats.is_none());
+        assert!(config.output.streaming.is_none());
+        assert_eq!(config.compliance.pqc_mode.as_deref(), Some("deadline"));
+    }
+
+    /// A file written by `config init` must not change matching: it used to
+    /// pin `fuzzy_preset: balanced`, which would keep every project that ran
+    /// `config init` on the old, looser default.
+    #[test]
+    fn generated_full_example_config_keeps_the_default_matching() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".sbom-tools.yaml");
+        std::fs::write(&path, generate_full_example_config()).unwrap();
+        let config = load_config_file(&path).expect("the generated example config parses");
+        let defaults = AppConfig::default();
+        assert_eq!(config.matching.fuzzy_preset, defaults.matching.fuzzy_preset);
+        assert_eq!(config.matching.threshold, defaults.matching.threshold);
     }
 
     /// `compliance.rules` takes the settings as YAML spells them: a bare

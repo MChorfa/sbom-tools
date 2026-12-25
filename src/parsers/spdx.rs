@@ -1,6 +1,7 @@
 //! SPDX 2.x SBOM parser.
 //!
-//! Supports SPDX versions 2.2 and 2.3 in JSON, tag-value, and RDF/XML formats.
+//! Supports SPDX versions 2.2 and 2.3 in JSON and tag-value formats. SPDX
+//! RDF/XML is recognized and refused with a conversion hint.
 //! For SPDX 3.0 (JSON-LD), see the [`super::spdx3`] module.
 
 use crate::model::{
@@ -9,11 +10,20 @@ use crate::model::{
     LicenseExpression, NormalizedSbom, Organization, SbomFormat,
 };
 use crate::parsers::traits::{ParseError, SbomParser};
-use chrono::{DateTime, Utc};
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+
+/// What an SPDX RDF/XML document is answered with.
+///
+/// RDF/XML was read with an XML event loop, which is not an RDF parser: it
+/// kept the elements that happened to be nested the way it expected and
+/// dropped the rest without an error. On the official SPDX 2.3 example it
+/// returned 3 of 10 components and none of the relationships. A partial
+/// SBOM that looks complete is the worse outcome, so the format is refused
+/// by name with the way to convert it.
+const RDF_XML_UNSUPPORTED: &str = "SPDX RDF/XML. Convert the document to SPDX JSON and pass \
+    that file, for example with the SPDX Python tools: \
+    pyspdxtools -i document.spdx.rdf.xml -o document.spdx.json";
 
 /// Accumulate a possibly-multi-line SPDX `<text>…</text>` value.
 ///
@@ -75,13 +85,19 @@ impl SpdxParser {
         Ok(self.convert_to_normalized(&spdx))
     }
 
-    /// Parse an SPDX document from a JSON reader (streaming - doesn't buffer entire file)
+    /// Parse an SPDX document from a JSON reader.
+    ///
+    /// `Deserializer::end` refuses trailing bytes, matching `serde_json::from_str`.
     pub fn parse_json_reader<R: std::io::Read>(
         &self,
         reader: R,
     ) -> Result<NormalizedSbom, ParseError> {
-        let spdx: SpdxDocument =
-            serde_json::from_reader(reader).map_err(|e| ParseError::JsonError(e.to_string()))?;
+        let mut deserializer = serde_json::Deserializer::from_reader(reader);
+        let spdx = SpdxDocument::deserialize(&mut deserializer)
+            .map_err(|e| ParseError::JsonError(e.to_string()))?;
+        deserializer
+            .end()
+            .map_err(|e| ParseError::JsonError(e.to_string()))?;
 
         Ok(self.convert_to_normalized(&spdx))
     }
@@ -386,442 +402,6 @@ impl SpdxParser {
         }
     }
 
-    /// Parse SPDX RDF/XML format
-    fn parse_rdf_xml(&self, content: &str) -> Result<NormalizedSbom, ParseError> {
-        let spdx = self.parse_rdf_xml_format(content)?;
-        Ok(self.convert_to_normalized(&spdx))
-    }
-
-    /// Parse RDF/XML format into `SpdxDocument`
-    fn parse_rdf_xml_format(&self, content: &str) -> Result<SpdxDocument, ParseError> {
-        let mut reader = Reader::from_str(content);
-        reader.config_mut().trim_text(true);
-
-        let mut doc = SpdxDocument {
-            packages: Some(Vec::new()),
-            relationships: Some(Vec::new()),
-            ..SpdxDocument::default()
-        };
-
-        let mut packages: Vec<SpdxPackage> = Vec::new();
-        let mut relationships: Vec<SpdxRelationship> = Vec::new();
-        let mut creation_info = SpdxCreationInfo {
-            created: None,
-            creators: Vec::new(),
-            license_list_version: None,
-            comment: None,
-        };
-
-        // Current parsing context
-        let mut current_package: Option<SpdxPackage> = None;
-        let mut current_relationship: Option<SpdxRelationship> = None;
-        let mut current_checksum: Option<SpdxChecksum> = None;
-        let mut current_external_ref: Option<SpdxExternalRef> = None;
-        let mut in_creation_info = false;
-        let mut in_document = false;
-        let mut current_text = String::new();
-        let mut buf = Vec::new();
-
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Start(ref e)) => {
-                    let local_name = Self::local_name(e.name().as_ref());
-                    current_text.clear();
-
-                    match local_name.as_str() {
-                        "SpdxDocument" => {
-                            in_document = true;
-                            // Extract document namespace from rdf:about attribute
-                            for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                let attr_name = Self::local_name(attr.key.as_ref());
-                                if attr_name == "about" {
-                                    doc.document_namespace = Some(attr.value.to_string());
-                                }
-                            }
-                        }
-                        "CreationInfo" => {
-                            in_creation_info = true;
-                        }
-                        "Package" => {
-                            let mut pkg = SpdxPackage::default();
-                            // Extract package URI from rdf:about attribute for SPDX ID
-                            for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                let attr_name = Self::local_name(attr.key.as_ref());
-                                if attr_name == "about" {
-                                    let uri = attr.value.to_string();
-                                    // Extract SPDX ID from URI fragment
-                                    if let Some(idx) = uri.rfind('#') {
-                                        pkg.spdx_id = uri[idx + 1..].to_string();
-                                    } else if let Some(idx) = uri.rfind('/') {
-                                        pkg.spdx_id = uri[idx + 1..].to_string();
-                                    }
-                                }
-                            }
-                            current_package = Some(pkg);
-                        }
-                        "Relationship" => {
-                            current_relationship = Some(SpdxRelationship {
-                                spdx_element_id: String::new(),
-                                relationship_type: String::new(),
-                                related_spdx_element: String::new(),
-                            });
-                        }
-                        "Checksum" => {
-                            current_checksum = Some(SpdxChecksum {
-                                algorithm: String::new(),
-                                checksum_value: String::new(),
-                            });
-                        }
-                        "ExternalRef" => {
-                            current_external_ref = Some(SpdxExternalRef {
-                                reference_category: String::new(),
-                                reference_type: String::new(),
-                                reference_locator: String::new(),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::Empty(ref e)) => {
-                    let local_name = Self::local_name(e.name().as_ref());
-
-                    // Handle empty elements with rdf:resource attributes
-                    match local_name.as_str() {
-                        "dataLicense" => {
-                            for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                let attr_name = Self::local_name(attr.key.as_ref());
-                                if attr_name == "resource" {
-                                    let uri = attr.value.to_string();
-                                    // Extract license from URI
-                                    if let Some(idx) = uri.rfind('/') {
-                                        doc.data_license = uri[idx + 1..].to_string();
-                                    } else {
-                                        doc.data_license = uri;
-                                    }
-                                }
-                            }
-                        }
-                        "spdxElementId" | "relatedSpdxElement" => {
-                            if let Some(ref mut rel) = current_relationship {
-                                for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                    let attr_name = Self::local_name(attr.key.as_ref());
-                                    if attr_name == "resource" {
-                                        let uri = attr.value.to_string();
-                                        let id = Self::extract_spdx_id_from_uri(&uri);
-                                        if local_name == "spdxElementId" {
-                                            rel.spdx_element_id = id;
-                                        } else {
-                                            rel.related_spdx_element = id;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "licenseConcluded" | "licenseDeclared" => {
-                            if let Some(ref mut pkg) = current_package {
-                                for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                    let attr_name = Self::local_name(attr.key.as_ref());
-                                    if attr_name == "resource" {
-                                        let uri = attr.value.to_string();
-                                        let license = Self::extract_license_from_uri(&uri);
-                                        if local_name == "licenseConcluded" {
-                                            pkg.license_concluded = Some(license);
-                                        } else {
-                                            pkg.license_declared = Some(license);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "algorithm" => {
-                            if let Some(ref mut checksum) = current_checksum {
-                                for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                    let attr_name = Self::local_name(attr.key.as_ref());
-                                    if attr_name == "resource" {
-                                        let uri = attr.value.to_string();
-                                        // Extract algorithm from URI like http://spdx.org/rdf/terms#checksumAlgorithm_sha256
-                                        if let Some(idx) = uri.rfind("checksumAlgorithm_") {
-                                            checksum.algorithm = uri[idx + 18..].to_uppercase();
-                                        } else if let Some(idx) = uri.rfind('#') {
-                                            checksum.algorithm = uri[idx + 1..].to_uppercase();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        "referenceCategory" => {
-                            if let Some(ref mut ext_ref) = current_external_ref {
-                                for attr in e.attributes().filter_map(std::result::Result::ok) {
-                                    let attr_name = Self::local_name(attr.key.as_ref());
-                                    if attr_name == "resource" {
-                                        let uri = attr.value.to_string();
-                                        if let Some(idx) = uri.rfind("referenceCategory_") {
-                                            ext_ref.reference_category =
-                                                uri[idx + 18..].to_string();
-                                        } else if let Some(idx) = uri.rfind('#') {
-                                            ext_ref.reference_category = uri[idx + 1..].to_string();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::Text(ref e)) => {
-                    let text: &str = e.as_ref();
-                    current_text = text.to_string();
-                }
-                Ok(Event::End(ref e)) => {
-                    let local_name = Self::local_name(e.name().as_ref());
-
-                    match local_name.as_str() {
-                        "SpdxDocument" => {
-                            in_document = false;
-                        }
-                        "CreationInfo" => {
-                            in_creation_info = false;
-                        }
-                        "Package" => {
-                            if let Some(pkg) = current_package.take() {
-                                packages.push(pkg);
-                            }
-                        }
-                        "Relationship" => {
-                            if let Some(rel) = current_relationship.take()
-                                && !rel.spdx_element_id.is_empty()
-                                && !rel.related_spdx_element.is_empty()
-                            {
-                                relationships.push(rel);
-                            }
-                        }
-                        "Checksum" => {
-                            if let Some(checksum) = current_checksum.take()
-                                && let Some(ref mut pkg) = current_package
-                            {
-                                pkg.checksums.get_or_insert_with(Vec::new).push(checksum);
-                            }
-                        }
-                        "ExternalRef" => {
-                            if let Some(ext_ref) = current_external_ref.take()
-                                && let Some(ref mut pkg) = current_package
-                            {
-                                pkg.external_refs.get_or_insert_with(Vec::new).push(ext_ref);
-                            }
-                        }
-                        // Document-level fields
-                        "specVersion" | "spdxVersion" => {
-                            if in_document && current_package.is_none() {
-                                doc.spdx_version.clone_from(&current_text);
-                            }
-                        }
-                        "name" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.name.clone_from(&current_text);
-                            } else if in_document {
-                                doc.name.clone_from(&current_text);
-                            }
-                        }
-                        "spdxId" | "SPDXID" => {
-                            if let Some(ref mut pkg) = current_package {
-                                if pkg.spdx_id.is_empty() {
-                                    pkg.spdx_id.clone_from(&current_text);
-                                }
-                            } else if in_document {
-                                doc.spdx_id.clone_from(&current_text);
-                            }
-                        }
-                        "dataLicense" => {
-                            if doc.data_license.is_empty() {
-                                doc.data_license.clone_from(&current_text);
-                            }
-                        }
-                        // Creation info fields
-                        "created" => {
-                            if in_creation_info {
-                                creation_info.created = Some(current_text.clone());
-                            }
-                        }
-                        "creator" | "Creator" => {
-                            if in_creation_info && !current_text.is_empty() {
-                                creation_info.creators.push(current_text.clone());
-                            }
-                        }
-                        "licenseListVersion" => {
-                            if in_creation_info {
-                                creation_info.license_list_version = Some(current_text.clone());
-                            }
-                        }
-                        // Package fields
-                        "versionInfo" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.version_info = Some(current_text.clone());
-                            }
-                        }
-                        "downloadLocation" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.download_location = Some(current_text.clone());
-                            }
-                        }
-                        "licenseConcluded" => {
-                            if let Some(ref mut pkg) = current_package
-                                && pkg.license_concluded.is_none()
-                                && !current_text.is_empty()
-                            {
-                                pkg.license_concluded = Some(current_text.clone());
-                            }
-                        }
-                        "licenseDeclared" => {
-                            if let Some(ref mut pkg) = current_package
-                                && pkg.license_declared.is_none()
-                                && !current_text.is_empty()
-                            {
-                                pkg.license_declared = Some(current_text.clone());
-                            }
-                        }
-                        "copyrightText" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.copyright_text = Some(current_text.clone());
-                            }
-                        }
-                        "supplier" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.supplier = Some(current_text.clone());
-                            }
-                        }
-                        "originator" => {
-                            if let Some(ref mut pkg) = current_package {
-                                pkg.originator = Some(current_text.clone());
-                            }
-                        }
-                        "description" | "summary" => {
-                            if let Some(ref mut pkg) = current_package
-                                && pkg.description.is_none()
-                            {
-                                pkg.description = Some(current_text.clone());
-                            }
-                        }
-                        // Checksum fields
-                        "checksumValue" => {
-                            if let Some(ref mut checksum) = current_checksum {
-                                checksum.checksum_value.clone_from(&current_text);
-                            }
-                        }
-                        // External ref fields
-                        "referenceType" => {
-                            if let Some(ref mut ext_ref) = current_external_ref {
-                                ext_ref.reference_type.clone_from(&current_text);
-                            }
-                        }
-                        "referenceLocator" => {
-                            if let Some(ref mut ext_ref) = current_external_ref {
-                                ext_ref.reference_locator.clone_from(&current_text);
-                            }
-                        }
-                        "referenceCategory" => {
-                            if let Some(ref mut ext_ref) = current_external_ref
-                                && ext_ref.reference_category.is_empty()
-                            {
-                                ext_ref.reference_category.clone_from(&current_text);
-                            }
-                        }
-                        // Relationship fields
-                        "relationshipType" => {
-                            if let Some(ref mut rel) = current_relationship {
-                                // Handle URI or direct value
-                                let rel_type = if current_text.contains('#') {
-                                    current_text.rfind('#').map_or_else(
-                                        || current_text.clone(),
-                                        |idx| current_text[idx + 1..].to_string(),
-                                    )
-                                } else if current_text.contains("relationshipType_") {
-                                    current_text.replace("relationshipType_", "").to_uppercase()
-                                } else {
-                                    current_text.to_uppercase()
-                                };
-                                rel.relationship_type = rel_type;
-                            }
-                        }
-                        "spdxElementId" => {
-                            if let Some(ref mut rel) = current_relationship
-                                && rel.spdx_element_id.is_empty()
-                            {
-                                rel.spdx_element_id = Self::extract_spdx_id_from_uri(&current_text);
-                            }
-                        }
-                        "relatedSpdxElement" => {
-                            if let Some(ref mut rel) = current_relationship
-                                && rel.related_spdx_element.is_empty()
-                            {
-                                rel.related_spdx_element =
-                                    Self::extract_spdx_id_from_uri(&current_text);
-                            }
-                        }
-                        _ => {}
-                    }
-                    current_text.clear();
-                }
-                Ok(Event::Eof) => break,
-                Err(e) => {
-                    return Err(ParseError::XmlError(format!(
-                        "Error parsing RDF/XML at position {}: {:?}",
-                        reader.buffer_position(),
-                        e
-                    )));
-                }
-                _ => {}
-            }
-            buf.clear();
-        }
-
-        // Set document SPDX ID if not found
-        if doc.spdx_id.is_empty() {
-            doc.spdx_id = "SPDXRef-DOCUMENT".to_string();
-        }
-
-        // Set creation info
-        doc.creation_info = Some(creation_info);
-        doc.packages = Some(packages);
-        doc.relationships = Some(relationships);
-
-        Ok(doc)
-    }
-
-    /// Extract local name from qualified XML name (strips namespace prefix)
-    fn local_name(name: &str) -> String {
-        name.rfind(':')
-            .map_or_else(|| name.to_string(), |idx| name[idx + 1..].to_string())
-    }
-
-    /// Extract SPDX ID from URI (e.g., "<http://example.org#SPDXRef-Package>" -> "SPDXRef-Package")
-    fn extract_spdx_id_from_uri(uri: &str) -> String {
-        uri.rfind('#').map_or_else(
-            || {
-                uri.rfind('/')
-                    .map_or_else(|| uri.to_string(), |idx| uri[idx + 1..].to_string())
-            },
-            |idx| uri[idx + 1..].to_string(),
-        )
-    }
-
-    /// Extract license identifier from URI
-    fn extract_license_from_uri(uri: &str) -> String {
-        if uri.contains("NOASSERTION") || uri.contains("noassertion") {
-            return "NOASSERTION".to_string();
-        }
-        if uri.contains("NONE") || uri.contains("none") {
-            return "NONE".to_string();
-        }
-        // Try to extract license ID from URL like http://spdx.org/licenses/MIT
-        uri.rfind('/').map_or_else(
-            || {
-                uri.rfind('#')
-                    .map_or_else(|| uri.to_string(), |idx| uri[idx + 1..].to_string())
-            },
-            |idx| uri[idx + 1..].to_string(),
-        )
-    }
-
     /// Convert SPDX document to normalized representation
     fn convert_to_normalized(&self, spdx: &SpdxDocument) -> NormalizedSbom {
         let document = self.convert_metadata(spdx);
@@ -843,6 +423,14 @@ impl SpdxParser {
             })
             .collect();
 
+        // The map of components grows once, not by doubling as they arrive:
+        // a doubling holds the old and the new table at once.
+        sbom.components.reserve(
+            spdx.packages.as_ref().map_or(0, Vec::len)
+                + spdx.files.as_ref().map_or(0, Vec::len)
+                + spdx.snippets.as_ref().map_or(0, Vec::len),
+        );
+
         // Convert packages to components
         let mut package_ids: HashSet<String> = HashSet::new();
         if let Some(packages) = &spdx.packages {
@@ -850,7 +438,7 @@ impl SpdxParser {
                 let mut comp = self.convert_package(pkg, &license_names);
                 id_map.insert(pkg.spdx_id.clone(), sbom.claim_canonical_id(&mut comp));
                 package_ids.insert(pkg.spdx_id.clone());
-                sbom.add_component(comp);
+                sbom.add_component_deferred(comp);
             }
         }
 
@@ -869,7 +457,7 @@ impl SpdxParser {
                 if !file.spdx_id.is_empty() {
                     id_map.insert(file.spdx_id.clone(), canonical_id);
                 }
-                sbom.add_component(comp);
+                sbom.add_component_deferred(comp);
             }
         }
         if let Some(snippets) = &spdx.snippets {
@@ -882,9 +470,13 @@ impl SpdxParser {
                 if !snippet.spdx_id.is_empty() {
                     id_map.insert(snippet.spdx_id.clone(), canonical_id);
                 }
-                sbom.add_component(comp);
+                sbom.add_component_deferred(comp);
             }
         }
+
+        // Every component is in: sort the value lists of those the document
+        // lists more than once (once, here, not at each repeat).
+        sbom.settle_duplicates();
 
         // Primary component: documentDescribes and DESCRIBES/DESCRIBED_BY
         // relationships are spec-equivalent mechanisms, so gather described
@@ -1018,9 +610,9 @@ impl SpdxParser {
                 .iter()
                 .find(|p| id_map.get(&p.spdx_id) == Some(primary_id))
             && let Some(valid_until) = &pkg.valid_until_date
-            && let Ok(dt) = DateTime::parse_from_rfc3339(valid_until)
+            && let Ok(dt) = crate::utils::time::parse_rfc3339(valid_until)
         {
-            sbom.document.support_end_date = Some(dt.with_timezone(&Utc));
+            sbom.document.support_end_date = Some(dt);
         }
 
         // Development, build and test dependencies (`DEV_DEPENDENCY_OF`
@@ -1028,7 +620,9 @@ impl SpdxParser {
         // CycloneDX states on the component.
         super::mark_non_runtime_components(&mut sbom);
 
-        sbom.calculate_content_hash();
+        // The scope was put on components that were converted and hashed
+        // before the relationships were read. Hash what each holds now.
+        sbom.refresh_content_hashes();
         sbom
     }
 
@@ -1052,7 +646,7 @@ impl SpdxParser {
 
         // Deterministic fallback: a document with a missing or invalid
         // timestamp must hash identically on every parse (created is folded
-        // into the content hash; Utc::now() here made every parse of such a
+        // into the content hash; Timestamp::now() here made every parse of such a
         // document content-unique, defeating diff identity and the
         // incremental cache). Epoch is an honest "unknown" sentinel rather
         // than a fabricated parse time. An invalid value is kept, so the
@@ -1322,7 +916,9 @@ impl SpdxParser {
         comp.description = pkg.description.clone().or_else(|| pkg.summary.clone());
         comp.copyright.clone_from(&pkg.copyright_text);
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -1349,7 +945,9 @@ impl SpdxParser {
         }
         comp.copyright.clone_from(&file.copyright_text);
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -1377,7 +975,9 @@ impl SpdxParser {
         }
         comp.copyright.clone_from(&snippet.copyright_text);
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 }
@@ -1452,10 +1052,12 @@ impl SbomParser for SpdxParser {
                 || content.contains("SpdxDocument")
                 || content.contains("spdx:Package"))
         {
-            self.parse_rdf_xml(content)
+            Err(ParseError::UnsupportedFormat(
+                RDF_XML_UNSUPPORTED.to_string(),
+            ))
         } else {
             Err(ParseError::UnknownFormat(
-                "Expected JSON, tag-value, or RDF/XML SPDX format".to_string(),
+                "Expected JSON or tag-value SPDX format".to_string(),
             ))
         }
     }
@@ -1471,6 +1073,7 @@ impl SbomParser for SpdxParser {
     fn detect(&self, content: &str) -> crate::parsers::traits::FormatDetection {
         use crate::parsers::contains_json_key;
         use crate::parsers::traits::{FormatConfidence, FormatDetection};
+        use std::cell::LazyCell;
 
         let content = super::strip_bom(content);
         let trimmed = content.trim();
@@ -1480,31 +1083,35 @@ impl SbomParser for SpdxParser {
         // component or property literally named/valued "spdxVersion" or
         // "SPDXID" previously tripped SPDX detection for an unrelated file).
         if trimmed.starts_with('{') {
+            //
+            // Each marker is a search of the whole document, and one that is
+            // not there is read to the end. A marker is looked for when the
+            // answer depends on it, and not before.
             let has_spdx_version = contains_json_key(content, "spdxVersion");
-            let has_spdx_id = contains_json_key(content, "SPDXID");
-            let has_data_license = contains_json_key(content, "dataLicense");
-            let has_packages = contains_json_key(content, "packages");
+            let has_spdx_id = LazyCell::new(|| contains_json_key(content, "SPDXID"));
+            let has_data_license = LazyCell::new(|| contains_json_key(content, "dataLicense"));
+            let has_packages = LazyCell::new(|| contains_json_key(content, "packages"));
 
             // Extract version if possible
-            let version = Self::extract_spdx_version(content);
+            let version = LazyCell::new(|| Self::extract_spdx_version(content));
 
-            if has_spdx_version && has_spdx_id {
+            if has_spdx_version && *has_spdx_id {
                 // Definitely SPDX JSON
                 let mut detection =
                     FormatDetection::with_confidence(FormatConfidence::CERTAIN).variant("JSON");
-                if let Some(v) = version {
-                    detection = detection.version(&v);
+                if let Some(v) = version.as_deref() {
+                    detection = detection.version(v);
                 }
                 return detection;
-            } else if has_spdx_version || (has_spdx_id && has_data_license) {
+            } else if has_spdx_version || (*has_spdx_id && *has_data_license) {
                 // Likely SPDX JSON
                 let mut detection =
                     FormatDetection::with_confidence(FormatConfidence::HIGH).variant("JSON");
-                if let Some(v) = version {
-                    detection = detection.version(&v);
+                if let Some(v) = version.as_deref() {
+                    detection = detection.version(v);
                 }
                 return detection;
-            } else if has_packages && has_data_license {
+            } else if *has_packages && *has_data_license {
                 // Might be SPDX JSON
                 return FormatDetection::with_confidence(FormatConfidence::MEDIUM)
                     .variant("JSON")
@@ -1537,7 +1144,8 @@ impl SbomParser for SpdxParser {
             return detection;
         }
 
-        // Check for RDF/XML SPDX
+        // Check for RDF/XML SPDX. It is still detected, so that parsing can
+        // refuse it by name instead of reporting an unknown format.
         if trimmed.starts_with('<')
             && (content.contains("spdx.org/rdf/terms")
                 || content.contains("SpdxDocument")

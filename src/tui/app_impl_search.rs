@@ -33,6 +33,7 @@ impl App {
     pub fn execute_search(&mut self) {
         if self.overlays.search.query.len() < 2 {
             self.overlays.search.results.clear();
+            self.overlays.search.search_error = None;
             return;
         }
 
@@ -152,65 +153,11 @@ impl App {
             }
         }
 
-        // Search through single SBOM if available (View mode)
-        if self.data.diff_result.is_none()
-            && let Some(ref sbom) = self.data.sbom
-        {
-            // Search components by name
-            for comp in sbom.components.values() {
-                if matches_query(&comp.name) {
-                    results.push(DiffSearchResult::Component {
-                        name: comp.name.clone(),
-                        version: comp.version.clone(),
-                        change_type: ChangeType::Added, // reuse Added as "present"
-                    });
-                }
-            }
-
-            // Search vulnerabilities
-            for comp in sbom.components.values() {
-                for vuln in &comp.vulnerabilities {
-                    if matches_query(&vuln.id) {
-                        results.push(DiffSearchResult::Vulnerability {
-                            id: vuln.id.clone(),
-                            component_name: comp.name.clone(),
-                            severity: vuln.severity.as_ref().map(|s| format!("{s:?}")),
-                            change_type: VulnChangeType::Introduced, // reuse as "present"
-                        });
-                    }
-                }
-            }
-
-            // Search licenses
-            for comp in sbom.components.values() {
-                for lic in &comp.licenses.declared {
-                    if matches_query(&lic.expression) {
-                        results.push(DiffSearchResult::License {
-                            license: lic.expression.clone(),
-                            component_name: comp.name.clone(),
-                            change_type: ChangeType::Added, // reuse as "present"
-                        });
-                    }
-                }
-            }
-        }
-
-        // F2: Filter component results to match the current component filter.
-        // Vulnerability and license results are kept regardless.
-        let comp_filter = self.components_state().filter;
-        if comp_filter != ComponentFilter::All {
-            results.retain(|r| match r {
-                DiffSearchResult::Component { change_type, .. } => match comp_filter {
-                    ComponentFilter::Added => *change_type == ChangeType::Added,
-                    ComponentFilter::Removed => *change_type == ChangeType::Removed,
-                    ComponentFilter::Modified => *change_type == ChangeType::Modified,
-                    // EolOnly/EolRisk don't map to search change types — keep all
-                    _ => true,
-                },
-                // Keep vulnerability and license results regardless of filter
-                DiffSearchResult::Vulnerability { .. } | DiffSearchResult::License { .. } => true,
-            });
-        }
+        // Global search always spans the full diff regardless of the
+        // Components tab's local filter — `jump_to_search_result` resets
+        // that filter to `All` when jumping to a component match, matching
+        // `ViewApp` global search and preventing an invisible filter on
+        // another tab from hiding matches.
 
         // Limit results
         results.truncate(50);
@@ -239,6 +186,7 @@ impl App {
                         self.find_component_index_all(&name, Some(change_type), version.as_deref())
                     {
                         self.components_state_mut().filter = ComponentFilter::All;
+                        self.components_state_mut().security_filter.clear_all();
                         self.components_state_mut().selected = index;
                         self.select_tab(TabKind::Components);
                         self.stop_search();
@@ -248,6 +196,7 @@ impl App {
                     // Fall back to name-only match across all components
                     if let Some(index) = self.find_component_index_all(&name, None, None) {
                         self.components_state_mut().filter = ComponentFilter::All;
+                        self.components_state_mut().security_filter.clear_all();
                         self.components_state_mut().selected = index;
                         self.select_tab(TabKind::Components);
                         self.stop_search();
@@ -255,17 +204,25 @@ impl App {
                     }
 
                     self.components_state_mut().filter = ComponentFilter::All;
+                    self.components_state_mut().security_filter.clear_all();
                     self.select_tab(TabKind::Components);
                 }
                 DiffSearchResult::Vulnerability {
                     id, change_type, ..
                 } => {
-                    // Align filter/sort so the selection is stable
-                    self.vulnerabilities_state_mut().sort_by = VulnSort::Id;
-                    self.vulnerabilities_state_mut().filter = match change_type {
-                        VulnChangeType::Introduced => VulnFilter::Introduced,
-                        VulnChangeType::Resolved => VulnFilter::Resolved,
-                    };
+                    // Align filter/sort/grouping so the selection lands on the
+                    // exact vulnerability row.
+                    {
+                        let vs = self.vulnerabilities_state_mut();
+                        vs.sort_by = VulnSort::Id;
+                        vs.filter = match change_type {
+                            VulnChangeType::Introduced => VulnFilter::Introduced,
+                            VulnChangeType::Resolved => VulnFilter::Resolved,
+                        };
+                        vs.group_by_component = false;
+                        vs.advanced_filter = Default::default();
+                        vs.invalidate_cache();
+                    }
 
                     if let Some(index) = self.find_vulnerability_index(&id) {
                         self.vulnerabilities_state_mut().selected = index;
@@ -274,30 +231,17 @@ impl App {
                     self.select_tab(TabKind::Vulnerabilities);
                 }
                 DiffSearchResult::License { license, .. } => {
-                    // Find the license index
-                    if let Some(ref diff) = self.data.diff_result {
-                        let mut index = 0;
-
-                        // Search new licenses first
-                        for lic in &diff.licenses.new_licenses {
-                            if lic.license == license {
-                                self.licenses_state_mut().selected = index;
-                                self.select_tab(TabKind::Licenses);
-                                self.stop_search();
-                                return;
-                            }
-                            index += 1;
-                        }
-
-                        // Then removed licenses
-                        for lic in &diff.licenses.removed_licenses {
-                            if lic.license == license {
-                                self.licenses_state_mut().selected = index;
-                                self.select_tab(TabKind::Licenses);
-                                self.stop_search();
-                                return;
-                            }
-                            index += 1;
+                    if let Some((focus_left, index)) =
+                        crate::tui::views::licenses::find_license_position(self, &license)
+                    {
+                        let ls = self.licenses_state_mut();
+                        ls.risk_filter = None;
+                        ls.focus_left = focus_left;
+                        ls.selected = index;
+                        if focus_left {
+                            ls.selected_new = index;
+                        } else {
+                            ls.selected_removed = index;
                         }
                     }
                     self.select_tab(TabKind::Licenses);

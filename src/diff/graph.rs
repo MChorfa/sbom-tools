@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::model::{CanonicalId, DependencyScope, DependencyType, NormalizedSbom};
+use crate::utils::name_key;
 
 use super::result::{
     DependencyChangeType, DependencyGraphChange, GraphChangeImpact, GraphChangeSummary,
@@ -29,7 +30,8 @@ pub struct GraphDiffConfig {
     pub detect_depth_changes: bool,
     /// Maximum depth to analyze (0 = unlimited)
     pub max_depth: u32,
-    /// Relationship type filter — only include edges matching these types (empty = all)
+    /// Relationship type filter — only include edges matching these types
+    /// (empty = all). `DependsOn`, `depends-on` and `DEPENDS_ON` are one type
     pub relation_filter: Vec<String>,
 }
 
@@ -75,14 +77,16 @@ impl<'a> DependencyGraph<'a> {
         let mut edge_attrs: HashMap<(CanonicalId, CanonicalId), EdgeAttrs> = HashMap::new();
         let mut vulnerable_components = HashSet::new();
 
-        // Build edge maps from SBOM edges, applying relation filter if set
+        // Build edge maps from SBOM edges, applying relation filter if set.
+        // `DependsOn`, `depends-on` and `DEPENDS_ON` are one relationship.
+        let wanted: HashSet<String> = config
+            .relation_filter
+            .iter()
+            .map(|name| name_key(name))
+            .filter(|key| !key.is_empty())
+            .collect();
         for edge in &sbom.edges {
-            if !config.relation_filter.is_empty()
-                && !config
-                    .relation_filter
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&edge.relationship.to_string()))
-            {
+            if !wanted.is_empty() && !wanted.contains(&name_key(&edge.relationship.to_string())) {
                 continue; // Skip edges not matching the filter
             }
 
@@ -339,19 +343,50 @@ pub fn diff_dependency_graph(
         detect_reparenting(&old_graph, &new_graph, component_matches, &mut changes);
     }
 
-    // Sort changes by impact (critical first)
-    changes.sort_by(|a, b| {
-        let impact_order = |i: &GraphChangeImpact| match i {
-            GraphChangeImpact::Critical => 0,
-            GraphChangeImpact::High => 1,
-            GraphChangeImpact::Medium => 2,
-            GraphChangeImpact::Low => 3,
-        };
-        impact_order(&a.impact).cmp(&impact_order(&b.impact))
-    });
+    // By impact (critical first), and within one impact by the component,
+    // the kind of change and the dependency. The changes are gathered from
+    // hash maps, so impact alone left the rows of a report in a different
+    // order on every run.
+    changes.sort_by_cached_key(change_order);
 
     let summary = GraphChangeSummary::from_changes(&changes);
     (changes, summary)
+}
+
+/// Where a change stands among the changes of one diff: a total order, so
+/// that two runs over one pair of SBOMs report the changes in one order.
+fn change_order(change: &DependencyGraphChange) -> (u8, String, String, u8, String, String) {
+    let impact = match change.impact {
+        GraphChangeImpact::Critical => 0,
+        GraphChangeImpact::High => 1,
+        GraphChangeImpact::Medium => 2,
+        GraphChangeImpact::Low => 3,
+    };
+    let (kind, dependency) = match &change.change {
+        DependencyChangeType::DependencyAdded {
+            dependency_name, ..
+        } => (0, dependency_name.clone()),
+        DependencyChangeType::DependencyRemoved {
+            dependency_name, ..
+        } => (1, dependency_name.clone()),
+        DependencyChangeType::RelationshipChanged {
+            dependency_name, ..
+        } => (2, dependency_name.clone()),
+        DependencyChangeType::Reparented {
+            dependency_name, ..
+        } => (3, dependency_name.clone()),
+        DependencyChangeType::DepthChanged { .. } => (4, String::new()),
+    };
+    (
+        impact,
+        change.component_name.clone(),
+        change.component_id.to_string(),
+        kind,
+        dependency,
+        // Two changes that agree so far differ in their details: the ids of
+        // two dependencies of one name, or the two ends of a move.
+        format!("{:?}", change.change),
+    )
 }
 
 /// Assess the impact of adding a dependency.
@@ -451,6 +486,12 @@ fn detect_reparenting(
     let mut suppress_added: HashMap<CanonicalId, HashSet<CanonicalId>> = HashMap::new();
     let mut suppress_removed: HashMap<CanonicalId, HashSet<CanonicalId>> = HashMap::new();
 
+    // The components of the new SBOM that are in the old one too. Only
+    // their edges are compared, so only they have "added" entries.
+    let in_both: HashSet<&CanonicalId> = matches.values().flatten().collect();
+    // One order for a set of parents, whatever order the set yields them in.
+    let by_name = |id: &CanonicalId| (new_graph.get_component_name(id), id.to_string());
+
     for (old_id, new_id_opt) in matches {
         if let Some(new_id) = new_id_opt {
             let old_parents = old_graph.get_parents(old_id);
@@ -474,19 +515,29 @@ fn detect_reparenting(
                 continue;
             }
 
-            // Determine which parents were removed and added
-            let removed_parents: Vec<_> = old_parents_mapped.difference(&new_parents_set).collect();
-            let added_parents: Vec<_> = new_parents_set.difference(&old_parents_mapped).collect();
-
             // Need at least one removed AND one added parent for a proper reparenting.
             // Pure parent-add or parent-remove without the other side is just a
             // dependency add/remove, which is already captured in the main diff loop.
-            if removed_parents.is_empty() || added_parents.is_empty() {
+            //
+            // With several of either, one pair stands for the move, and it is
+            // the same pair on every run: the first removed parent by name,
+            // and the first added parent by name among those that were
+            // already in the old SBOM. The "added" entry of such a parent and
+            // the "removed" entry of the old one are the pair a reparenting
+            // replaces; a parent that is itself new has no entry to replace,
+            // and is chosen only when there is no other.
+            let Some(old_parent) = old_parents_mapped
+                .difference(&new_parents_set)
+                .min_by_key(|id| by_name(id))
+            else {
                 continue;
-            }
-
-            let old_parent = removed_parents[0];
-            let new_parent = added_parents[0];
+            };
+            let Some(new_parent) = new_parents_set
+                .difference(&old_parents_mapped)
+                .min_by_key(|id| (!in_both.contains(*id), by_name(id)))
+            else {
+                continue;
+            };
 
             let component_name = new_graph.get_component_name(new_id);
             let old_parent_name = new_graph.get_component_name(old_parent);
@@ -581,6 +632,86 @@ mod tests {
             sbom.add_edge(DependencyEdge::new(from, to, rel));
         }
         sbom
+    }
+
+    /// The changes come out in one order, whatever order the hash maps
+    /// behind the comparison happen to iterate in: by impact, then by the
+    /// component, the kind of change and the dependency. Sorted by impact
+    /// alone, the rows of a report moved between two runs over one pair of
+    /// SBOMs.
+    #[test]
+    fn the_changes_are_in_one_order() {
+        let names: Vec<String> = (0..12).map(|i| format!("lib{i:02}")).collect();
+        let id = |name: &str| make_component(name).canonical_id;
+        let sbom = |edges: &[(&str, &[&str])]| {
+            let mut components = vec![make_component("app")];
+            components.extend(names.iter().map(|name| make_component(name)));
+            let edges = edges
+                .iter()
+                .flat_map(|(from, to)| to.iter().map(|to| (id(from), id(to))))
+                .collect();
+            make_sbom(components, edges)
+        };
+        let old = sbom(&[
+            (
+                "app",
+                &["lib00", "lib01", "lib02", "lib03", "lib04", "lib05"],
+            ),
+            ("lib00", &["lib06", "lib07"]),
+            ("lib01", &["lib08"]),
+            ("lib02", &["lib09", "lib10"]),
+        ]);
+        let new = sbom(&[
+            (
+                "app",
+                &["lib00", "lib01", "lib02", "lib03", "lib10", "lib11"],
+            ),
+            ("lib00", &["lib06", "lib08"]),
+            ("lib01", &["lib07", "lib09"]),
+            ("lib03", &["lib04", "lib05"]),
+        ]);
+        let matches: HashMap<CanonicalId, Option<CanonicalId>> = old
+            .components
+            .keys()
+            .map(|id| (id.clone(), Some(id.clone())))
+            .collect();
+
+        let (changes, _) = diff_dependency_graph(&old, &new, &matches, &GraphDiffConfig::default());
+        assert!(changes.len() >= 10, "a mix of changes: {}", changes.len());
+
+        let impact = |change: &DependencyGraphChange| match change.impact {
+            GraphChangeImpact::Critical => 0,
+            GraphChangeImpact::High => 1,
+            GraphChangeImpact::Medium => 2,
+            GraphChangeImpact::Low => 3,
+        };
+        let key = |change: &DependencyGraphChange| {
+            let (kind, dependency) = match &change.change {
+                DependencyChangeType::DependencyAdded {
+                    dependency_name, ..
+                } => (0, dependency_name.clone()),
+                DependencyChangeType::DependencyRemoved {
+                    dependency_name, ..
+                } => (1, dependency_name.clone()),
+                DependencyChangeType::RelationshipChanged {
+                    dependency_name, ..
+                } => (2, dependency_name.clone()),
+                DependencyChangeType::Reparented {
+                    dependency_name, ..
+                } => (3, dependency_name.clone()),
+                DependencyChangeType::DepthChanged { .. } => (4, String::new()),
+            };
+            (
+                impact(change),
+                change.component_name.clone(),
+                kind,
+                dependency,
+            )
+        };
+        let keys: Vec<_> = changes.iter().map(key).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
     }
 
     #[test]
@@ -988,6 +1119,7 @@ mod tests {
         let mut vuln_comp = make_component("vuln-lib");
         vuln_comp.vulnerabilities.push(VulnerabilityRef {
             id: "CVE-2024-0001".to_string(),
+            aliases: vec![],
             source: VulnerabilitySource::Osv,
             severity: None,
             cvss: vec![],
@@ -1325,6 +1457,70 @@ mod tests {
         );
     }
 
+    /// A child that loses one parent and gains two has two candidates for
+    /// "the" new parent. The choice came from the iteration order of a hash
+    /// set, so two runs over one pair of SBOMs disagreed about which edge
+    /// the reparenting stood for. When one of the new parents is itself a
+    /// new component, whose own edges are not listed, they disagreed about
+    /// the number of changes too.
+    #[test]
+    fn a_reparenting_names_the_same_parent_on_every_run() {
+        // Old: alpha -> child.   New: beta -> child, eta -> child.
+        // beta is in both SBOMs; eta is new.
+        let alpha = make_component("alpha");
+        let beta = make_component("beta");
+        let eta = make_component("eta");
+        let child = make_component("child");
+        let id = |c: &Component| c.canonical_id.clone();
+
+        let old_sbom = make_sbom(
+            vec![alpha.clone(), beta.clone(), child.clone()],
+            vec![(id(&alpha), id(&child))],
+        );
+        let new_sbom = make_sbom(
+            vec![alpha.clone(), beta.clone(), eta.clone(), child.clone()],
+            vec![(id(&beta), id(&child)), (id(&eta), id(&child))],
+        );
+
+        let run = || {
+            // A new map each time: its iteration order differs between maps.
+            let mut matches = HashMap::new();
+            for component in [&alpha, &beta, &child] {
+                matches.insert(id(component), Some(id(component)));
+            }
+            let (changes, summary) =
+                diff_dependency_graph(&old_sbom, &new_sbom, &matches, &GraphDiffConfig::default());
+            (format!("{changes:?}"), summary.total_changes, changes)
+        };
+
+        let (first, first_total, changes) = run();
+        for _ in 0..40 {
+            let (again, total, _) = run();
+            assert_eq!(total, first_total, "the number of changes moved");
+            assert_eq!(again, first, "the changes moved");
+        }
+
+        // The parent that was already there is the one the child moved to:
+        // its "added" entry and the old parent's "removed" entry are the
+        // pair a reparenting replaces.
+        let reparented_to: Vec<&CanonicalId> = changes
+            .iter()
+            .filter_map(|c| match &c.change {
+                DependencyChangeType::Reparented { new_parent_id, .. } => Some(new_parent_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reparented_to, [&id(&beta)], "{changes:?}");
+        assert!(
+            !changes.iter().any(|c| matches!(
+                &c.change,
+                DependencyChangeType::DependencyAdded { .. }
+                    | DependencyChangeType::DependencyRemoved { .. }
+            )),
+            "the pair is replaced, not listed beside the reparenting: {changes:?}"
+        );
+    }
+
     #[test]
     fn test_root_promotion_not_skipped() {
         // Old: P1 -> C (C has a parent)
@@ -1613,6 +1809,16 @@ mod tests {
             c_id.clone(),
             DependencyType::DevDependsOn,
         ));
+
+        // Every spelling of the name is the same filter.
+        for name in ["DependsOn", "dependsOn", "DEPENDS_ON", "Depends-On"] {
+            let config = GraphDiffConfig {
+                relation_filter: vec![name.to_string()],
+                ..Default::default()
+            };
+            let graph = DependencyGraph::from_sbom(&sbom, &config);
+            assert_eq!(graph.get_children(&a_id).len(), 1, "{name}");
+        }
 
         let config = GraphDiffConfig {
             relation_filter: vec!["depends-on".to_string()],

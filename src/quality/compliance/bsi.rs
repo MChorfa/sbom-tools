@@ -216,6 +216,12 @@ impl ComplianceChecker {
         let mut without_creator = 0usize;
         let mut sha512_missing: Vec<String> = Vec::new();
         let mut without_hash = 0usize;
+        let mut hash_misplaced: Vec<String> = Vec::new();
+        let cyclonedx = *doc.format == SbomFormat::CycloneDx;
+        let spdx3 =
+            *doc.format == SbomFormat::Spdx && doc.spec_version.is_some_and(|v| v.major == 3);
+        // The formats §8.2 maps the hash of the deployable component for.
+        let mapped_distribution = cyclonedx || spdx3;
         let mut without_identifier: Vec<String> = Vec::new();
         let mut with_vulnerabilities = 0usize;
 
@@ -261,8 +267,35 @@ impl ComplianceChecker {
             // a plausible digest (128 hex characters, see
             // `plausible_digest`): an empty or garbage value is a present
             // field that fails, named with the reason, not an omission.
+            //
+            // Where the hash is read (§8.2, "Mapping of the individual data
+            // fields"): in CycloneDX it is the hash of a `distribution`
+            // external reference, not `components[].hashes[]`; in SPDX 3
+            // it is the hash of the `software_File` the package links to
+            // by `hasDistributionArtifact`, not the package's own
+            // `verifiedUsing`. The component's own hash may describe
+            // another artefact (a package archive, say, not the file as
+            // deployed). It is an additional data field the TR allows
+            // (§8.2, notes), so a valid SHA-512 there and none on the
+            // distribution is a Warning that names the place, not a
+            // missing or wrong-algorithm hash. SPDX 2 is no format the TR
+            // maps (§4), so its package checksum is read as it stands.
             let authored = comp.authored_hashes();
-            if !authored.facts.present {
+            if mapped_distribution {
+                let distribution = comp.distribution_hashes();
+                if distribution.facts.plausible_sha512 {
+                    // The field as §8.2 maps it.
+                } else if distribution.facts.present {
+                    sha512_missing
+                        .push(name_with_digest_problems(comp.name(), distribution.iter()));
+                } else if authored.facts.plausible_sha512 {
+                    hash_misplaced.push(comp.name().to_string());
+                } else if authored.facts.present {
+                    sha512_missing.push(name_with_digest_problems(comp.name(), authored.iter()));
+                } else {
+                    without_hash += 1;
+                }
+            } else if !authored.facts.present {
                 without_hash += 1;
             } else if !authored.facts.plausible_sha512 {
                 sha512_missing.push(name_with_digest_problems(comp.name(), authored.iter()));
@@ -452,6 +485,52 @@ impl ComplianceChecker {
                 observed: None,
             });
         }
+        // §8.2 — a valid SHA-512, but on the component and not on its
+        // distribution (CycloneDX: the distribution reference; SPDX 3: the
+        // distribution-artifact file).
+        if !hash_misplaced.is_empty() {
+            let (given, mapped) = if cyclonedx {
+                (
+                    "components[].hashes[]",
+                    "an externalReferences[] entry of type \"distribution\"",
+                )
+            } else {
+                (
+                    "the package's verifiedUsing[]",
+                    "a software_File the package links to by a hasDistributionArtifact \
+                     Relationship",
+                )
+            };
+            violations.push(Violation {
+                severity: ViolationSeverity::Warning,
+                category: ViolationCategory::IntegrityInfo,
+                message: format!(
+                    "[BSI TR-03183-2 §8.2] {}/{package_total} component(s) give a SHA-512 hash in \
+                     {given} and none on {mapped}, where the TR maps the hash of the deployable \
+                     component; a component-level hash may describe another artefact, such as a \
+                     package archive: {}",
+                    hash_misplaced.len(),
+                    truncate_list(&hash_misplaced, 5)
+                ),
+                element: None,
+                requirement: "BSI TR-03183-2 §8.2: Hash of the deployable component on its \
+                              distribution"
+                    .to_string(),
+                rule_id: "SBOM-BSI-TR-03183-2-5-4-LOCATION",
+                component_id: None,
+                counts: Some(ViolationCounts {
+                    affected: hash_misplaced.len(),
+                    total: package_total,
+                }),
+                standard_refs: Cow::Borrowed(&[]),
+                remediation: None,
+                finding_detail: None,
+                severity_override: None,
+                deadline: None,
+                field: None,
+                observed: None,
+            });
+        }
         // No hash at all: §3.2.1 legitimately allows omitting even required
         // fields when the information cannot exist for the way a component
         // is assembled (e.g. logical components) — a Warning, not an Error,
@@ -486,7 +565,7 @@ impl ComplianceChecker {
 
         // §5.2.2 — Dependencies on other components (required): explicit
         // relationship graph.
-        if !ev.has_edges() && package_total > 1 {
+        if !ev.has_dependency_edges() && package_total > 1 {
             violations.push(Violation {
                 severity: ViolationSeverity::Error,
                 category: ViolationCategory::DependencyInfo,

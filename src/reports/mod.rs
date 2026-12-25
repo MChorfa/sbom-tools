@@ -21,6 +21,7 @@ mod compliance_json;
 pub mod csaf;
 mod csv;
 pub mod escape;
+mod graph_changes;
 mod html;
 mod json;
 mod markdown;
@@ -32,6 +33,7 @@ pub mod sbomqs_compat;
 mod sidebyside;
 pub mod streaming;
 mod summary;
+mod tool;
 mod types;
 
 pub use audit::AssessedSbom;
@@ -54,10 +56,11 @@ pub use sarif::{
     generate_quality_sarif_with,
 };
 pub use sidebyside::SideBySideReporter;
-pub use streaming::{
-    NdjsonReportGenerator, NdjsonReporter, NdjsonWriter, StreamingJsonReporter, StreamingJsonWriter,
-};
+pub use streaming::{NdjsonReportGenerator, NdjsonReporter, NdjsonWriter};
 pub use summary::{SummaryReporter, TableReporter};
+pub(crate) use tool::Tool;
+#[cfg(feature = "tui")]
+pub(crate) use tool::to_json_with_tool;
 pub use types::{MinSeverity, ReportConfig, ReportFormat, ReportMetadata, ReportType};
 
 // Re-export traits
@@ -105,7 +108,12 @@ pub trait ReportGenerator {
         config: &ReportConfig,
     ) -> Result<String, ReportError>;
 
-    /// Write report to a writer
+    /// Write a diff report to a writer.
+    ///
+    /// The default builds the whole report and writes it. A reporter whose
+    /// format can be written as it is produced overrides this
+    /// ([`JsonReporter`], [`NdjsonReportGenerator`]), so a large report is
+    /// never held in memory as one string.
     fn write_diff_report(
         &self,
         result: &DiffResult,
@@ -126,10 +134,10 @@ pub trait ReportGenerator {
 /// Trait for writing reports directly to a [`Write`] sink.
 ///
 /// Every `ReportGenerator` automatically implements this trait via a blanket
-/// impl that generates the full report string and writes it. Reporters that
-/// can write **incrementally** (e.g., [`StreamingJsonReporter`],
-/// [`NdjsonReporter`]) override this with truly streaming implementations
-/// that avoid buffering the entire output in memory.
+/// impl over [`ReportGenerator::write_diff_report`], which writes the report
+/// as it is produced where the format allows ([`JsonReporter`]) and from one
+/// string otherwise. [`NdjsonReporter`] implements it directly and writes
+/// record by record.
 ///
 /// # Example
 ///
@@ -176,10 +184,9 @@ pub trait StreamingReporter: WriterReporter {}
 
 /// Blanket implementation of `WriterReporter` for any `ReportGenerator`.
 ///
-/// Generates the full report in memory, then writes it. This is **not**
-/// streaming — it buffers the entire output. Reporters that need true
-/// incremental output (e.g., for very large SBOMs) should implement
-/// `WriterReporter` directly.
+/// A diff report goes through [`ReportGenerator::write_diff_report`]: as it
+/// is produced for a reporter that overrides it, and from one string in
+/// memory for the rest. A view report is built in memory, then written.
 impl<T: ReportGenerator> WriterReporter for T {
     fn write_diff_to<W: Write>(
         &self,
@@ -189,9 +196,7 @@ impl<T: ReportGenerator> WriterReporter for T {
         config: &ReportConfig,
         writer: &mut W,
     ) -> Result<(), ReportError> {
-        let report = self.generate_diff_report(result, old_sbom, new_sbom, config)?;
-        writer.write_all(report.as_bytes())?;
-        Ok(())
+        self.write_diff_report(result, old_sbom, new_sbom, config, writer)
     }
 
     fn write_view_to<W: Write>(
@@ -262,9 +267,24 @@ pub fn create_reporter_with_options(
     }
 }
 
-#[cfg(test)]
+// The demo diff these tests render is the TUI's.
+#[cfg(all(test, feature = "tui"))]
 mod factory_tests {
     use super::{ReportConfig, ReportFormat, create_reporter_with_options};
+    use crate::diff::{DiffEngine, DiffResult};
+    use crate::model::NormalizedSbom;
+    use crate::parsers::parse_sbom_str;
+
+    fn demo_diff() -> (DiffResult, NormalizedSbom, NormalizedSbom) {
+        let old = parse_sbom_str(include_str!("../../tests/fixtures/demo-old.cdx.json"))
+            .expect("demo-old fixture must parse");
+        let new = parse_sbom_str(include_str!("../../tests/fixtures/demo-new.cdx.json"))
+            .expect("demo-new fixture must parse");
+        let result = DiffEngine::new()
+            .diff(&old, &new)
+            .expect("demo diff must succeed");
+        (result, old, new)
+    }
 
     /// The factory must honour `use_color` for EVERY colored format.
     ///
@@ -274,7 +294,7 @@ mod factory_tests {
     /// was simply never called.
     #[test]
     fn colorable_formats_honour_use_color_false() {
-        let (diff, old, new) = crate::tui::test_support::demo_diff();
+        let (diff, old, new) = demo_diff();
         let config = ReportConfig::default();
 
         for format in [
@@ -295,7 +315,7 @@ mod factory_tests {
     /// The colored path still works — the fix must not disable colors outright.
     #[test]
     fn side_by_side_still_colors_when_enabled() {
-        let (diff, old, new) = crate::tui::test_support::demo_diff();
+        let (diff, old, new) = demo_diff();
         let report = create_reporter_with_options(ReportFormat::SideBySide, true)
             .generate_diff_report(&diff, &old, &new, &ReportConfig::default())
             .expect("report generation must succeed");

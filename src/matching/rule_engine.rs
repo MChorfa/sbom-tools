@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 
-use crate::model::{CanonicalId, Component};
+use crate::model::{CanonicalId, Component, Ecosystem};
 
 use super::custom_rules::{AliasPattern, EquivalenceGroup, ExclusionRule, MatchingRulesConfig};
 
@@ -59,13 +59,34 @@ pub struct RuleEngine {
     compiled_alias_globs: Vec<Vec<Option<Regex>>>,
 }
 
+/// Whether the PURL a rule states names the component's PURL.
+///
+/// A rule's PURL without a version names the package in every version, and
+/// one with a version names that version. Qualifiers and a subpath on the
+/// component (`?type=jar`) are passed over, unless the rule states its own:
+/// then the two must be equal as written.
+///
+/// Comparing the two as strings made a rule match only a component whose
+/// PURL was the same character for character. Components carry a version in
+/// theirs, so a rule written without one matched nothing.
+fn exact_purl_matches(rule: &str, purl: &str) -> bool {
+    if rule == purl {
+        return true;
+    }
+    if rule.contains(['?', '#']) {
+        return false;
+    }
+    let package = purl.split(['?', '#']).next().unwrap_or(purl);
+    package == rule || crate::model::purl_package(purl) == rule
+}
+
 impl RuleEngine {
     /// Create a new rule engine from configuration.
     ///
     /// # Errors
     ///
     /// Returns [`crate::error::SbomDiffError::Matching`] when an exclusion or alias
-    /// pattern fails to compile.
+    /// pattern fails to compile, and when an exclusion has a `scope`.
     pub fn new(config: MatchingRulesConfig) -> Result<Self, crate::error::SbomDiffError> {
         Self::build(config).map_err(|message| crate::error::SbomDiffError::Matching {
             context: "invalid matching rules configuration".to_string(),
@@ -74,6 +95,20 @@ impl RuleEngine {
     }
 
     fn build(config: MatchingRulesConfig) -> Result<Self, String> {
+        // The scope was passed over: `ecosystem: npm, scope: dev` took every
+        // npm package out of the diff, and a gate passed on them.
+        if let Some(rule) = config
+            .exclusions
+            .iter()
+            .find(|rule| matches!(rule, ExclusionRule::Conditional { scope: Some(_), .. }))
+        {
+            return Err(format!(
+                "the exclusion `{}` has a scope, which is not supported: the rule would exclude \
+                 the packages of every scope",
+                rule.description()
+            ));
+        }
+
         // Pre-compile regex patterns for exclusions
         let compiled_exclusion_regexes = config
             .exclusions
@@ -204,24 +239,21 @@ impl RuleEngine {
                 .identifiers
                 .purl
                 .as_ref()
-                .is_some_and(|p| p == purl),
+                .is_some_and(|p| exact_purl_matches(purl, p)),
             ExclusionRule::Conditional {
                 pattern,
                 regex: _,
                 ecosystem,
                 name,
+                // `build` refuses a rule with a scope.
                 scope: _,
                 reason: _,
             } => {
                 // Check ecosystem
-                if let Some(eco) = ecosystem {
-                    let comp_eco = component
-                        .ecosystem
-                        .as_ref()
-                        .map(|e| e.to_string().to_lowercase());
-                    if comp_eco.as_deref() != Some(&eco.to_lowercase()) {
-                        return false;
-                    }
+                if let Some(eco) = ecosystem
+                    && component.ecosystem.as_ref() != Some(&Ecosystem::from_name(eco))
+                {
+                    return false;
                 }
 
                 // Check name
@@ -277,7 +309,7 @@ impl RuleEngine {
 
         for (eq_idx, eq) in self.config.equivalences.iter().enumerate() {
             // Check if the PURL matches the canonical or any alias
-            let matches_canonical = purl == &eq.canonical;
+            let matches_canonical = exact_purl_matches(&eq.canonical, purl);
             let matches_alias = self.alias_matches(eq_idx, eq, purl);
 
             if matches_canonical || matches_alias {
@@ -315,7 +347,7 @@ impl RuleEngine {
 
         for (alias_idx, alias) in eq.aliases.iter().enumerate() {
             let matches = match alias {
-                AliasPattern::Exact(exact_purl) => purl == exact_purl,
+                AliasPattern::Exact(exact_purl) => exact_purl_matches(exact_purl, purl),
                 AliasPattern::Pattern {
                     pattern: _,
                     regex: _,
@@ -339,17 +371,14 @@ impl RuleEngine {
                     }
 
                     // Check ecosystem match in PURL
-                    if let Some(eco) = ecosystem {
-                        let purl_lower = purl.to_lowercase();
-                        let eco_lower = eco.to_lowercase();
-                        // Check if PURL starts with pkg:<ecosystem>/
-                        if purl_lower.starts_with("pkg:")
-                            && let Some(rest) = purl_lower.strip_prefix("pkg:")
-                            && rest.starts_with(&eco_lower)
-                            && rest[eco_lower.len()..].starts_with('/')
-                        {
-                            matched = true;
-                        }
+                    if let Some(eco) = ecosystem
+                        && let Some((purl_type, _)) = purl
+                            .to_lowercase()
+                            .strip_prefix("pkg:")
+                            .and_then(|rest| rest.split_once('/'))
+                        && Ecosystem::from_name(purl_type) == Ecosystem::from_name(eco)
+                    {
+                        matched = true;
                     }
 
                     // Check name match in PURL
@@ -375,6 +404,12 @@ impl RuleEngine {
     #[must_use]
     pub const fn config(&self) -> &MatchingRulesConfig {
         &self.config
+    }
+
+    /// The configuration, which this engine has shown to be one it can apply.
+    #[cfg(feature = "cli")]
+    pub(crate) fn into_config(self) -> MatchingRulesConfig {
+        self.config
     }
 
     /// Check if a PURL is excluded by any rule
@@ -445,6 +480,58 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rule_purl_names_a_package_or_one_version_of_it() {
+        let junit = "pkg:maven/junit/junit";
+        // Every version, with or without qualifiers.
+        assert!(exact_purl_matches(junit, "pkg:maven/junit/junit"));
+        assert!(exact_purl_matches(junit, "pkg:maven/junit/junit@4.13.2"));
+        assert!(exact_purl_matches(
+            junit,
+            "pkg:maven/junit/junit@4.13.2?type=jar"
+        ));
+        // Another package, however alike.
+        assert!(!exact_purl_matches(junit, "pkg:maven/junit/junit-dep@4.11"));
+        assert!(!exact_purl_matches(
+            junit,
+            "pkg:maven/org.junit/junit@4.13.2"
+        ));
+
+        // One version.
+        let pinned = "pkg:maven/junit/junit@4.13.2";
+        assert!(exact_purl_matches(pinned, "pkg:maven/junit/junit@4.13.2"));
+        assert!(exact_purl_matches(
+            pinned,
+            "pkg:maven/junit/junit@4.13.2?type=jar"
+        ));
+        assert!(!exact_purl_matches(pinned, "pkg:maven/junit/junit@4.13.1"));
+        assert!(!exact_purl_matches(pinned, "pkg:maven/junit/junit"));
+
+        // A rule with qualifiers is taken as written.
+        let jar = "pkg:maven/junit/junit@4.13.2?type=jar";
+        assert!(exact_purl_matches(jar, jar));
+        assert!(!exact_purl_matches(jar, "pkg:maven/junit/junit@4.13.2"));
+        assert!(!exact_purl_matches(
+            jar,
+            "pkg:maven/junit/junit@4.13.2?type=pom"
+        ));
+
+        // The `@` of an npm scope is not a version.
+        assert!(exact_purl_matches(
+            "pkg:npm/@types/node",
+            "pkg:npm/@types/node@20.11.0"
+        ));
+        assert!(!exact_purl_matches(
+            "pkg:npm/@types/node",
+            "pkg:npm/node@20.11.0"
+        ));
+        assert!(!exact_purl_matches("pkg:npm", "pkg:npm/@types/node"));
+        assert_eq!(
+            crate::model::purl_package("pkg:npm/@types/node"),
+            "pkg:npm/@types/node"
+        );
+    }
+
     fn create_test_component(name: &str, purl: Option<&str>) -> Component {
         use crate::model::*;
         let mut comp = Component::new(name.to_string(), purl.unwrap_or(name).to_string());
@@ -460,6 +547,44 @@ mod tests {
         assert!(glob_matches("pkg:npm/lodash*", "pkg:npm/lodash-es"));
         assert!(!glob_matches("pkg:npm/*", "pkg:maven/test"));
         assert!(glob_matches("*.json", "test.json"));
+    }
+
+    /// A rule takes the names of an ecosystem that `--ecosystem` takes.
+    /// `ecosystem: go` matched nothing: a Go module is `golang` in a PURL.
+    #[test]
+    fn a_rule_names_an_ecosystem_as_the_options_do() {
+        let engine = |rules: &str| {
+            let rules = MatchingRulesConfig::from_yaml(rules).expect("rules");
+            RuleEngine::new(rules).expect("rules that can be applied")
+        };
+        for (names, purl) in [
+            (["go", "Go", "golang"], "pkg:golang/github.com/spf13/cobra"),
+            (["gem", "RubyGems", "rubygems"], "pkg:gem/rails"),
+            (["npm", "NPM", "Npm"], "pkg:npm/lodash"),
+        ] {
+            let mut component = create_test_component("it", Some(purl));
+            component.ecosystem = purl
+                .strip_prefix("pkg:")
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(purl_type, _)| Ecosystem::from_purl_type(purl_type));
+            let id = CanonicalId::from_purl(purl);
+            for name in names {
+                let excluding = engine(&format!("exclusions: [{{ecosystem: {name}}}]"));
+                assert!(
+                    excluding.check_exclusions(&id, &component).is_some(),
+                    "{name} {purl}"
+                );
+                let pairing = engine(&format!(
+                    "equivalences: [{{canonical: 'pkg:npm/a', aliases: [{{ecosystem: {name}}}]}}]"
+                ));
+                assert!(
+                    pairing.check_equivalences(&id, &component).is_some(),
+                    "{name} {purl}"
+                );
+            }
+            let other = engine("exclusions: [{ecosystem: cargo}]");
+            assert!(other.check_exclusions(&id, &component).is_none(), "{purl}");
+        }
     }
 
     #[test]

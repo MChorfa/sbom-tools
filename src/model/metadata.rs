@@ -1,6 +1,7 @@
 //! Metadata structures for SBOM documents and components.
 
-use chrono::{DateTime, Utc};
+use crate::utils::name_key;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// SBOM format type
@@ -37,7 +38,7 @@ pub struct DocumentMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc_version: Option<u32>,
     /// Creation timestamp
-    pub created: DateTime<Utc>,
+    pub created: Timestamp,
     /// The creation timestamp as the document wrote it, kept when it does
     /// not parse as an RFC 3339 date-time. `created` then holds the epoch
     /// sentinel (see [`Self::has_known_timestamp`]), and the checks report
@@ -61,7 +62,7 @@ pub struct DocumentMetadata {
     /// URL for vulnerability disclosure policy/portal
     pub vulnerability_disclosure_url: Option<String>,
     /// Support/end-of-life date for security updates
-    pub support_end_date: Option<DateTime<Utc>>,
+    pub support_end_date: Option<Timestamp>,
     /// SBOM lifecycle phase (e.g., "build", "pre-build", "operations")
     pub lifecycle_phase: Option<String>,
     /// Self-declared completeness level (from CycloneDX compositions)
@@ -188,7 +189,7 @@ impl DocumentMetadata {
 
     /// Whether the document carries a real creation timestamp.
     ///
-    /// Parsers substitute [`DateTime::UNIX_EPOCH`] when the source document
+    /// Parsers substitute [`Timestamp::UNIX_EPOCH`] when the source document
     /// has no (or an unparseable) timestamp, so the content hash stays
     /// deterministic. Consumers that compute an AGE or gate on freshness
     /// must use this to distinguish "no timestamp" from a document that
@@ -196,7 +197,7 @@ impl DocumentMetadata {
     /// ~55-year-old SBOM.
     #[must_use]
     pub fn has_known_timestamp(&self) -> bool {
-        self.created.timestamp() > 0
+        self.created.as_second() > 0
     }
 
     /// Parse a document's creation timestamp as an RFC 3339 date-time.
@@ -207,13 +208,13 @@ impl DocumentMetadata {
     /// the document unique), and the value itself when it is not blank and
     /// does not parse (see [`Self::created_unparsed`]).
     #[must_use]
-    pub(crate) fn parse_created(raw: Option<&str>) -> (DateTime<Utc>, Option<String>) {
-        match raw.map(|value| (value, DateTime::parse_from_rfc3339(value))) {
-            Some((_, Ok(created))) => (created.with_timezone(&Utc), None),
+    pub(crate) fn parse_created(raw: Option<&str>) -> (Timestamp, Option<String>) {
+        match raw.map(|value| (value, crate::utils::time::parse_rfc3339(value))) {
+            Some((_, Ok(created))) => (created, None),
             Some((value, Err(_))) if !value.trim().is_empty() => {
-                (DateTime::UNIX_EPOCH, Some(value.to_string()))
+                (Timestamp::UNIX_EPOCH, Some(value.to_string()))
             }
-            _ => (DateTime::UNIX_EPOCH, None),
+            _ => (Timestamp::UNIX_EPOCH, None),
         }
     }
 }
@@ -226,7 +227,7 @@ impl Default for DocumentMetadata {
             spec_version: String::new(),
             serial_number: None,
             doc_version: None,
-            created: Utc::now(),
+            created: Timestamp::now(),
             created_unparsed: None,
             creators: Vec::new(),
             supplier: None,
@@ -321,7 +322,80 @@ pub enum ComponentType {
     Other(String),
 }
 
+/// The types a user can name. The command line judges a name by them.
+#[cfg(feature = "cli")]
 impl ComponentType {
+    /// The types the model has a variant for.
+    const TYPED: [Self; 14] = [
+        Self::Application,
+        Self::Framework,
+        Self::Library,
+        Self::Container,
+        Self::OperatingSystem,
+        Self::Device,
+        Self::Firmware,
+        Self::File,
+        Self::Data,
+        Self::MachineLearningModel,
+        Self::Platform,
+        Self::DeviceDriver,
+        Self::Cryptographic,
+        Self::Service,
+    ];
+
+    /// The package purposes that only SPDX has. The model keeps them by name
+    /// ([`Self::Other`]).
+    const SPDX_BY_NAME: [&'static str; 17] = [
+        "archive",
+        "bom",
+        "configuration",
+        "diskImage",
+        "documentation",
+        "evidence",
+        "executable",
+        "filesystemImage",
+        "install",
+        "manifest",
+        "module",
+        "other",
+        "patch",
+        "requirement",
+        "source",
+        "specification",
+        "test",
+    ];
+
+    /// The types a user can name, for an error message.
+    pub(crate) fn valid_names() -> String {
+        format!(
+            "{}, or a package purpose of SPDX such as source or archive",
+            Self::TYPED.map(|kind| kind.to_string()).join(", ")
+        )
+    }
+
+    /// The keys of all types that an SBOM format has.
+    pub(crate) fn known_keys() -> impl Iterator<Item = String> {
+        Self::TYPED
+            .into_iter()
+            .map(|kind| kind.to_string())
+            .chain(Self::SPDX_BY_NAME.into_iter().map(String::from))
+            .map(|name| Self::key(&name))
+    }
+}
+
+impl ComponentType {
+    /// One key for every spelling of a type ([`name_key`]). CycloneDX calls
+    /// `cryptographic` `cryptographic-asset`, and SPDX 3 calls a
+    /// `machine-learning-model` `model`.
+    pub(crate) fn key(name: &str) -> String {
+        let key = name_key(name);
+        match key.as_str() {
+            "cryptographicasset" => "cryptographic".to_string(),
+            "model" => "machinelearningmodel".to_string(),
+            _ => key,
+        }
+    }
+
     /// Whether package-level SBOM elements (version, supplier, license,
     /// unique identifier, hash, dependency-graph membership) apply. File /
     /// snippet entries are name+hash inventory records, CycloneDX
@@ -642,6 +716,105 @@ pub enum DependencyType {
     Other(String),
 }
 
+impl DependencyType {
+    /// The relationships the model has a variant for.
+    const TYPED: [Self; 21] = [
+        Self::DependsOn,
+        Self::OptionalDependsOn,
+        Self::DevDependsOn,
+        Self::BuildDependsOn,
+        Self::TestDependsOn,
+        Self::RuntimeDependsOn,
+        Self::ProvidedDependsOn,
+        Self::Describes,
+        Self::Generates,
+        Self::Contains,
+        Self::AncestorOf,
+        Self::VariantOf,
+        Self::DistributionArtifact,
+        Self::PatchFor,
+        Self::CopyOf,
+        Self::FileAdded,
+        Self::FileDeleted,
+        Self::FileModified,
+        Self::DynamicLink,
+        Self::StaticLink,
+        Self::Provides,
+    ];
+
+    /// The relationships between two components that only SPDX 3 has. The
+    /// model keeps them by name ([`Self::Other`]).
+    const SPDX3_BY_NAME: [&'static str; 23] = [
+        "amendedBy",
+        "availableFrom",
+        "configures",
+        "hasDataFile",
+        "hasDependencyManifest",
+        "hasDocumentation",
+        "hasEvidence",
+        "hasExample",
+        "hasHost",
+        "hasInput",
+        "hasMetadata",
+        "hasOptionalComponent",
+        "hasOutput",
+        "hasRequirement",
+        "hasSpecification",
+        "hasTest",
+        "hasTestCase",
+        "invokedBy",
+        "modifiedBy",
+        "other",
+        "packagedBy",
+        "testedOn",
+        "trainedOn",
+    ];
+
+    /// The relationships a user can name, for an error message.
+    pub(crate) fn valid_names() -> String {
+        format!(
+            "{}, or another relationship of SPDX 3 such as trainedOn",
+            Self::TYPED.map(|kind| kind.to_string()).join(", ")
+        )
+    }
+
+    /// Whether `name` is a relationship, in any spelling ([`name_key`]).
+    pub(crate) fn is_name(name: &str) -> bool {
+        let key = name_key(name);
+        Self::TYPED
+            .iter()
+            .any(|kind| name_key(&kind.to_string()) == key)
+            || Self::SPDX3_BY_NAME.iter().any(|name| name_key(name) == key)
+    }
+
+    /// Whether the relationship says one component depends on, links or
+    /// includes another: the "dependency relationship" the SBOM standards
+    /// ask for (NTIA's minimum elements define it as an upstream component
+    /// being "included in" software, so containment counts).
+    ///
+    /// The other relationships say something else about two elements (one
+    /// describes, generates, copies, patches or is a variant, an ancestor
+    /// or a distribution artifact of the other, or a file changed), and an
+    /// untyped relationship says nothing a check can rely on.
+    #[must_use]
+    pub const fn is_dependency(&self) -> bool {
+        matches!(
+            self,
+            Self::DependsOn
+                | Self::OptionalDependsOn
+                | Self::DevDependsOn
+                | Self::BuildDependsOn
+                | Self::TestDependsOn
+                | Self::RuntimeDependsOn
+                | Self::ProvidedDependsOn
+                | Self::Contains
+                | Self::DynamicLink
+                | Self::StaticLink
+                | Self::Provides
+        )
+    }
+}
+
 impl std::fmt::Display for DependencyType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -745,7 +918,7 @@ pub struct Property {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Annotation {
     pub annotator: String,
-    pub annotation_date: DateTime<Utc>,
+    pub annotation_date: Timestamp,
     pub annotation_type: String,
     pub comment: String,
 }
@@ -878,6 +1051,24 @@ pub struct DatasetInfo {
     /// `dataset_anonymizationMethodUsed`). Surfaced for the BSI/G7
     /// SBOM-for-AI "Datasets" cluster provenance element.
     pub anonymization: Vec<String>,
+}
+
+impl DatasetInfo {
+    /// Whether a sensitivity classification or confidentiality label indicates
+    /// public / non-sensitive data rather than PII or restricted material.
+    #[must_use]
+    pub fn is_benign_sensitivity(label: &str) -> bool {
+        matches!(
+            label.trim().to_ascii_lowercase().as_str(),
+            "" | "none"
+                | "public"
+                | "clear"
+                | "non-sensitive"
+                | "unclassified"
+                | "tlp:clear"
+                | "tlp:white"
+        )
+    }
 }
 
 #[cfg(test)]

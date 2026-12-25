@@ -162,20 +162,22 @@ pub fn render_diff_compliance(frame: &mut Frame, area: Rect, ctx: &RenderContext
         return;
     }
 
+    // The footer + `?` help overlay already surface navigation keys; omitting
+    // the redundant inline help strip below keeps the compliance header card
+    // intact (never collapsing to 0 inner rows) and gives the violation list
+    // extra breathing room on 80x24 terminals.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Standard selector
-            Constraint::Length(3), // Compact compliance header
-            Constraint::Min(10),   // Violations / overview
-            Constraint::Length(2), // Help bar
+            Constraint::Length(3), // Compact compliance header (always 1 inner row)
+            Constraint::Min(6),    // Violations / overview
         ])
         .split(area);
 
     render_standard_selector(frame, chunks[0], ctx);
     render_compliance_header(frame, chunks[1], ctx);
     render_violations_panel(frame, chunks[2], ctx);
-    render_help_bar(frame, chunks[3], ctx);
 
     // Render detail overlay if active
     if ctx.compliance.show_detail
@@ -471,7 +473,7 @@ fn render_violations_panel(frame: &mut Frame, area: Rect, ctx: &RenderContext) {
 
     match mode {
         DiffComplianceViewMode::Overview => {
-            render_overview(frame, area, old, new);
+            render_overview(frame, area, old, new, ctx);
         }
         DiffComplianceViewMode::NewViolations => {
             let violations = filter_violations(compute_new_violations(old, new), sev_filter);
@@ -834,7 +836,13 @@ fn filter_violations(
 // Overview panel
 // ============================================================================
 
-fn render_overview(frame: &mut Frame, area: Rect, old: &ComplianceResult, new: &ComplianceResult) {
+fn render_overview(
+    frame: &mut Frame,
+    area: Rect,
+    old: &ComplianceResult,
+    new: &ComplianceResult,
+    ctx: &RenderContext,
+) {
     let new_violations = compute_new_violations(old, new);
     let resolved_violations = compute_resolved_violations(old, new);
 
@@ -973,17 +981,22 @@ fn render_overview(frame: &mut Frame, area: Rect, old: &ComplianceResult, new: &
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![Span::styled(
-        "    Press v to cycle through: Overview \u{2192} New violations \u{2192} Resolved \u{2192} Pre-existing \u{2192} New-SBOM report",
+        "  Press v to cycle: Overview \u{2192} New \u{2192} Resolved \u{2192} Pre-existing \u{2192} New-SBOM",
         Style::default().fg(colors().text_muted),
     )]));
+
+    let group_label = if ctx.compliance.group_by_element {
+        "Grouped"
+    } else {
+        "Flat"
+    };
+    let filter_label = ctx.compliance.severity_filter.label();
+    let title = format!(" Compliance Diff Overview [{group_label} \u{b7} {filter_label}] ");
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(colors().border))
-        .title(Span::styled(
-            " Compliance Diff Overview ",
-            Style::default().fg(colors().accent),
-        ));
+        .title(Span::styled(title, Style::default().fg(colors().accent)));
 
     let paragraph = Paragraph::new(lines).block(block);
     frame.render_widget(paragraph, area);
@@ -1278,85 +1291,6 @@ fn render_grouped_violation_table(
 }
 
 // ============================================================================
-// Help bar
-// ============================================================================
-
-fn render_help_bar(frame: &mut Frame, area: Rect, ctx: &RenderContext) {
-    // Stage names match the Overview's cycle description exactly; "New
-    // violations" (delta) vs "New-SBOM report" (full document) no longer
-    // differ only by the word "SBOM".
-    let mode_name = match ctx.compliance.view_mode {
-        DiffComplianceViewMode::Overview => "Overview",
-        DiffComplianceViewMode::NewViolations => "New violations",
-        DiffComplianceViewMode::ResolvedViolations => "Resolved",
-        DiffComplianceViewMode::OldViolations => "Pre-existing",
-        DiffComplianceViewMode::NewSbomViolations => "New-SBOM report",
-    };
-
-    let filter_label = ctx.compliance.severity_filter.label();
-    let violation_count = diff_compliance_violation_count(ctx);
-    // Same verb and capitalized state vocabulary as the View app's compliance
-    // help bar ("Flat"/"Grouped"), so the shared toggle reads identically.
-    let group_label = if ctx.compliance.group_by_element {
-        "Grouped"
-    } else {
-        "Flat"
-    };
-
-    // Compliance-specific keys only: the global footer one line below already
-    // shows search/export-dialog/help/quit, and duplicating "e export"-style
-    // hints with different meanings ('E' = instant JSON write) misled.
-    let mut hints: Vec<(&str, String)> = vec![
-        ("f", format!("filter [{filter_label}]")),
-        ("g", format!("group [{group_label}]")),
-        ("\u{2190}/\u{2192}", "switch standard".to_string()),
-        ("v", format!("cycle view [{mode_name}]")),
-    ];
-    // Overview renders no violation list; advertising "j/k navigate (0)"
-    // there promised navigation over nothing.
-    if ctx.compliance.view_mode != DiffComplianceViewMode::Overview {
-        hints.push(("j/k", format!("navigate ({violation_count})")));
-    }
-    hints.push(("E", "export report (JSON)".to_string()));
-
-    // Whole-hint fitting: drop trailing key+label pairs (with a visible "…")
-    // rather than let ratatui clip mid-token ("E export report" → bare "E").
-    let budget = area.width as usize;
-    let mut help: Vec<Span<'static>> = Vec::new();
-    let mut used = 0usize;
-    let mut dropped = false;
-    for (i, (key, label)) in hints.iter().enumerate() {
-        let gap = if i == 0 { 0 } else { 2 };
-        let w = gap + key.chars().count() + 1 + label.chars().count();
-        if used + w > budget {
-            dropped = true;
-            break;
-        }
-        if gap > 0 {
-            help.push(Span::raw("  "));
-        }
-        help.push(Span::styled(
-            (*key).to_string(),
-            Style::default().fg(colors().accent),
-        ));
-        help.push(Span::styled(
-            format!(" {label}"),
-            Style::default().fg(colors().text_muted),
-        ));
-        used += w;
-    }
-    if dropped && used + 2 <= budget {
-        help.push(Span::styled(
-            " \u{2026}",
-            Style::default().fg(colors().text_muted),
-        ));
-    }
-
-    let bar = Paragraph::new(Line::from(help)).style(Style::default());
-    frame.render_widget(bar, area);
-}
-
-// ============================================================================
 // Violation diff computation
 // ============================================================================
 
@@ -1438,58 +1372,128 @@ fn compute_resolved_violations(
 // Selected violation detail lookup
 // ============================================================================
 
-/// Resolve the group element name for the currently selected item in grouped mode.
-///
-/// Returns `Some(element)` if the selected row is a group header, `None` otherwise.
-pub fn resolve_selected_group_element(ctx: &RenderContext) -> Option<String> {
-    if !ctx.compliance.group_by_element {
-        return None;
-    }
-    let idx = ctx.compliance.selected_standard;
-    let old = ctx.old_compliance_results?.get(idx)?;
-    let new = ctx.new_compliance_results?.get(idx)?;
-    let sev_filter = ctx.compliance.severity_filter;
+/// What the cursor currently rests on in the diff compliance violation list
+/// (shared by rendering, detail modal, yank, and go-to-component).
+pub(crate) enum SelectedComplianceRow<'a> {
+    /// A component group header in grouped mode.
+    GroupHeader(String),
+    /// A concrete violation row (either flat or inside an expanded group).
+    Violation(&'a Violation),
+}
 
-    let violations = match ctx.compliance.view_mode {
-        DiffComplianceViewMode::Overview => return None,
-        DiffComplianceViewMode::NewViolations => {
-            filter_violations(compute_new_violations(old, new), sev_filter)
-        }
-        DiffComplianceViewMode::ResolvedViolations => {
-            filter_violations(compute_resolved_violations(old, new), sev_filter)
-        }
+/// Collect the filtered `&Violation` slice for the current diff compliance
+/// view mode and severity filter (in the same order the table renders).
+fn filtered_diff_violations<'a>(
+    old: &'a ComplianceResult,
+    new: &'a ComplianceResult,
+    mode: DiffComplianceViewMode,
+    sev_filter: ComplianceSeverityFilter,
+) -> Vec<&'a Violation> {
+    match mode {
+        DiffComplianceViewMode::Overview => Vec::new(),
+        DiffComplianceViewMode::NewViolations => diff_new_violations(old, new)
+            .into_iter()
+            .filter(|v| sev_filter.matches(v.severity))
+            .collect(),
+        DiffComplianceViewMode::ResolvedViolations => diff_resolved_violations(old, new)
+            .into_iter()
+            .filter(|v| sev_filter.matches(v.severity))
+            .collect(),
         DiffComplianceViewMode::OldViolations => old
             .violations
             .iter()
             .filter(|v| sev_filter.matches(v.severity))
-            .map(ViolationEntry::from_violation)
             .collect(),
         DiffComplianceViewMode::NewSbomViolations => new
             .violations
             .iter()
             .filter(|v| sev_filter.matches(v.severity))
-            .map(ViolationEntry::from_violation)
             .collect(),
-    };
+    }
+}
 
-    let groups = group_violations(violations);
-    let items = flatten_grouped(groups, &ctx.compliance.expanded_groups);
+/// Resolve the currently selected display row in diff compliance mode,
+/// honoring `view_mode`, `severity_filter`, and `group_by_element`.
+pub(crate) fn resolve_selected_compliance_row<'a>(
+    ctx: &'a RenderContext,
+) -> Option<SelectedComplianceRow<'a>> {
+    let idx = ctx.compliance.selected_standard;
+    let old = ctx.old_compliance_results?.get(idx)?;
+    let new = ctx.new_compliance_results?.get(idx)?;
+    let violations = filtered_diff_violations(
+        old,
+        new,
+        ctx.compliance.view_mode,
+        ctx.compliance.severity_filter,
+    );
     let selected = ctx.compliance.selected_violation;
 
-    items.get(selected).and_then(|item| match item {
-        GroupedItem::Header { element, .. } => Some(element.clone()),
-        GroupedItem::Violation(_) => None,
-    })
+    if !ctx.compliance.group_by_element {
+        return violations
+            .get(selected)
+            .copied()
+            .map(SelectedComplianceRow::Violation);
+    }
+
+    // Mirror `group_violations` + `flatten_grouped` insertion order exactly.
+    let mut groups: indexmap::IndexMap<String, Vec<&'a Violation>> = indexmap::IndexMap::new();
+    for v in violations {
+        let key = match v.element.as_deref() {
+            Some(el) if !el.is_empty() => el.to_string(),
+            _ => "Document".to_string(),
+        };
+        groups.entry(key).or_default().push(v);
+    }
+
+    let mut row_idx = 0usize;
+    for (element, group_vulns) in groups {
+        if row_idx == selected {
+            return Some(SelectedComplianceRow::GroupHeader(element));
+        }
+        row_idx += 1;
+        if ctx.compliance.expanded_groups.contains(&element) {
+            for v in group_vulns {
+                if row_idx == selected {
+                    return Some(SelectedComplianceRow::Violation(v));
+                }
+                row_idx += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the group element name for the currently selected item in grouped mode.
+///
+/// Returns `Some(element)` if the selected row is a group header, `None` otherwise.
+pub fn resolve_selected_group_element(ctx: &RenderContext) -> Option<String> {
+    match resolve_selected_compliance_row(ctx)? {
+        SelectedComplianceRow::GroupHeader(element) => Some(element),
+        SelectedComplianceRow::Violation(_) => None,
+    }
+}
+
+/// Resolve the yank text (`y` / `Ctrl+C`) for the currently selected row on the
+/// Diff Compliance tab, honoring `view_mode`, `severity_filter`, and grouping.
+pub(crate) fn selected_diff_compliance_yank_text(ctx: &RenderContext) -> Option<String> {
+    match resolve_selected_compliance_row(ctx)? {
+        SelectedComplianceRow::GroupHeader(element) => Some(element),
+        SelectedComplianceRow::Violation(v) => Some(v.message.clone()),
+    }
+}
+
+/// Resolve the target component name (`c`) for the currently selected row on
+/// the Diff Compliance tab, honoring `view_mode`, `severity_filter`, and grouping.
+pub(crate) fn selected_diff_compliance_component(ctx: &RenderContext) -> Option<String> {
+    match resolve_selected_compliance_row(ctx)? {
+        SelectedComplianceRow::GroupHeader(element) => (element != "Document").then_some(element),
+        SelectedComplianceRow::Violation(v) => v.element.clone(),
+    }
 }
 
 /// Resolve the `selected`-th violation of the given diff view mode, applying
 /// the severity filter so the index matches the filtered table rows.
-///
-/// Single source of truth for detail/event lookups: the render path
-/// (`get_selected_diff_violation`) and the event path ("go to component" in
-/// `events/compliance.rs`) both resolve through here, so they can never
-/// disagree with the table again (the previous copies keyed on message text
-/// and skipped the severity filter, selecting the wrong violation).
+#[cfg(test)]
 pub(crate) fn nth_diff_violation<'a>(
     old: &'a ComplianceResult,
     new: &'a ComplianceResult,
@@ -1497,41 +1501,17 @@ pub(crate) fn nth_diff_violation<'a>(
     sev_filter: ComplianceSeverityFilter,
     selected: usize,
 ) -> Option<&'a Violation> {
-    match mode {
-        DiffComplianceViewMode::Overview => None,
-        DiffComplianceViewMode::NewViolations => diff_new_violations(old, new)
-            .into_iter()
-            .filter(|v| sev_filter.matches(v.severity))
-            .nth(selected),
-        DiffComplianceViewMode::ResolvedViolations => diff_resolved_violations(old, new)
-            .into_iter()
-            .filter(|v| sev_filter.matches(v.severity))
-            .nth(selected),
-        DiffComplianceViewMode::OldViolations => old
-            .violations
-            .iter()
-            .filter(|v| sev_filter.matches(v.severity))
-            .nth(selected),
-        DiffComplianceViewMode::NewSbomViolations => new
-            .violations
-            .iter()
-            .filter(|v| sev_filter.matches(v.severity))
-            .nth(selected),
-    }
+    filtered_diff_violations(old, new, mode, sev_filter)
+        .get(selected)
+        .copied()
 }
 
 /// Get the actual Violation reference for the currently selected entry in diff mode.
 fn get_selected_diff_violation<'a>(ctx: &'a RenderContext) -> Option<&'a Violation> {
-    let idx = ctx.compliance.selected_standard;
-    let old = ctx.old_compliance_results?.get(idx)?;
-    let new = ctx.new_compliance_results?.get(idx)?;
-    nth_diff_violation(
-        old,
-        new,
-        ctx.compliance.view_mode,
-        ctx.compliance.severity_filter,
-        ctx.compliance.selected_violation,
-    )
+    match resolve_selected_compliance_row(ctx)? {
+        SelectedComplianceRow::Violation(v) => Some(v),
+        SelectedComplianceRow::GroupHeader(_) => None,
+    }
 }
 
 #[cfg(test)]

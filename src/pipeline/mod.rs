@@ -9,11 +9,22 @@ mod output;
 mod parse;
 mod report_stage;
 
+// The multi-SBOM commands (`cli/multi.rs`) load the ecosystem rules as `diff` does.
 pub use diff_stage::{
-    apply_post_diff_filters, compute_diff, graph_diff_config_from, validate_post_diff_filters,
+    DiffDiagnostics, MatchExplanation, apply_post_diff_filters, compute_diff,
+    compute_diff_with_diagnostics, graph_diff_config_from, validate_post_diff_filters,
 };
-pub use enrich::{AggregatedEnrichmentStats, enrich_sbom_full, enrich_sboms};
-pub use output::{OutputTarget, auto_detect_format, should_use_color, write_output};
+#[cfg(feature = "cli")]
+pub(crate) use diff_stage::{load_ecosystem_rules, load_matching_rules};
+#[cfg(feature = "enrichment")]
+pub use enrich::enrich_sbom_full_with;
+pub use enrich::{
+    AggregatedEnrichmentStats, EnrichmentEvent, EnrichmentSource, SourceOutcome, enrich_sbom_full,
+    enrich_sboms,
+};
+pub use output::{
+    OutputTarget, auto_detect_format, should_use_color, write_file, write_output, write_output_with,
+};
 pub use parse::{ParsedSbom, STDIN_PATH, is_stdin_path, parse_sbom_with_context, read_input};
 // The diff TUI (`cli/diff.rs`) resolves each side's run like the report stage.
 #[cfg(feature = "cli")]
@@ -22,8 +33,8 @@ pub use report_stage::{discover_cra_sidecar, output_report, output_report_with_s
 
 #[cfg(feature = "enrichment")]
 pub use parse::{
-    build_enrichment_config, enrich_eol, enrich_epss, enrich_huggingface, enrich_kev, enrich_sbom,
-    enrich_staleness, enrich_vex,
+    apply_vex, build_enrichment_config, enrich_eol, enrich_epss, enrich_huggingface, enrich_kev,
+    enrich_sbom, enrich_staleness, enrich_vex,
 };
 
 /// Structured pipeline error types for better diagnostics.
@@ -75,7 +86,8 @@ pub mod exit_codes {
     /// argument, I/O, parse, config, invalid flag values). `main()` maps
     /// every clap usage error and every `anyhow` error to this code.
     pub const ERROR: i32 = 3;
-    /// Introduced vulnerabilities lack VEX statements (--fail-on-vex-gap)
+    /// Vulnerabilities of the new SBOM, introduced or already there, lack VEX
+    /// statements (--fail-on-vex-gap)
     pub const VEX_GAPS_FOUND: i32 = 4;
     /// License policy violations found
     pub const LICENSE_VIOLATIONS: i32 = 5;
@@ -83,6 +95,9 @@ pub mod exit_codes {
     pub const KEV_INTRODUCED: i32 = 6;
     /// A supported ML performance metric regressed (--fail-on-ml-regression)
     pub const ML_REGRESSION: i32 = 7;
+    /// The new CBOM's cryptography is worse than the old one's
+    /// (--fail-on-crypto-regression)
+    pub const CRYPTO_REGRESSION: i32 = 8;
 
     // --- Per-command meanings (aliases preserving the numeric values above) ---
 

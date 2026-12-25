@@ -13,7 +13,7 @@ ENISA / industry guidance. Use it to:
 - **GRC / dashboards**: cross-reference the standard references of each
   finding to produce control-mapping reports: `standard_refs` in `-o json`,
   `properties.standardRefs` in SARIF (the compact `standardIds` and
-  `standardHelpUris` are deprecated and go in v0.5.0), the `standard-ref`
+  `standardHelpUris` went in v0.5.0), the `standard-ref`
   properties and `reference` links of each OSCAL observation.
 
 > Generated and maintained alongside the sbom-tools source tree.
@@ -215,7 +215,7 @@ of the deadline.
 | `CRA Annex I Part I (2)(f): Document signature/integrity`   | Annex I Part I (2)(f)    | —                   | a document signature with a value, or an attestation or certification reference on the product that carries a [valid](#hash-values) hash of the referenced document (a serial number does not count) |
 | `CRA Annex I Part I (2)(f): Component integrity information (hash)` | Annex I Part I (2)(f) | —                | a [valid](#hash-values) cryptographic hash (SHA-256+) per component |
 | `CRA Annex IV: EUCC reference (Common Criteria certificate)`| Annex IV                 | —                   | sidecar EUCC evidence fields, a `Certification`/`Attestation` external ref whose URL contains `eucc`, `common-criteria` or `commoncriteria` (any case; the keywords `SBOM-EUCC-CERTREF` and the conformity summary read too), or a [CDXA attestation](#attestation-evidence-cyclonedx-16-declarations) naming EUCC / Common Criteria |
-| `CRA Annex VII: Technical documentation`                    | Annex VII                | —                   | run `sbom-tools cra-docs <sbom> --output dossier/`     |
+| `CRA Annex VII: Technical documentation`                    | Annex VII                | —                   | run `sbom-tools cra-docs <sbom> -O dossier/`           |
 | `CRA Annex V: EU Declaration of Conformity reference`       | Annex V                  | —                   | `Attestation`/`Certification` external ref OR `ceMarkingReference` |
 | `CRA Annex VIII: <Module> certificate reference`            | Annex VIII (Module B+C/H/EUCC) | —             | `Certification` external ref (the notified-body or certification-body certificate; an `Attestation` ref does not count) |
 | `CRA prEN 40000-1-3 [PRE-8-RQ-02]: Hardware component inventory` | Annex I Part II   | PRE-8-RQ-02         | producer + identifier + firmware version on hardware    |
@@ -551,7 +551,7 @@ signature** in any tier.
 
 CSAF advisories ingest into `VexEnricher` alongside OpenVEX and
 CycloneDX VEX. Format auto-detection: `document.csaf_version` starts
-with `2.`. CSAF emit support: `sbom-tools vex export --format csaf`
+with `2.`. CSAF emit support: `sbom-tools vex export -o csaf`
 (see the [CLI cheat sheet](#cli-cheat-sheet)).
 
 | CSAF field                                | Internal mapping                              |
@@ -604,16 +604,16 @@ sbom-tools validate sbom.json --standard cra --fail-on SBOM-CRA-PRE-7-RQ-07-RE
 sbom-tools validate sbom.json --standard cra -o sarif -O compliance.sarif
 
 # Generate CRA conformity dossier (Annex V DoC + Annex VII technical documentation)
-sbom-tools cra-docs sbom.json --output dossier/ --cra-sidecar sbom.cra.yaml
+sbom-tools cra-docs sbom.json -O dossier/ --cra-sidecar sbom.cra.yaml
 
 # Curated standards-watch catalogue (prEN, BSI, CSAF, EUCC, …)
-sbom-tools cra-standards-watch --format json
+sbom-tools cra-standards-watch -o json
 
 # Apply CSAF advisories to enrich SBOM with VEX data
 sbom-tools vex apply sbom.json --vex advisory.csaf.json
 
 # Emit the SBOM's VEX state as a CSAF v2.0 advisory
-sbom-tools vex export sbom.json --format csaf -O advisory.csaf.json
+sbom-tools vex export sbom.json -o csaf -O advisory.csaf.json
 ```
 
 ## Sidecar example
@@ -670,8 +670,8 @@ stems also tried (`app.cdx.json` → `app.cra.json` works).
 - `rule_meta()` in `src/quality/compliance/registry/mod.rs`, over the
   rules the family modules beside it declare (via
   `Violation::registry_standard_refs()`) —
-  string → `(StandardKind, id)` mapping. Drives SARIF
-  `properties.standardIds`.
+  string → `(StandardKind, id)` mapping. Drives the references of a
+  finding (`standard_refs`, SARIF `properties.standardRefs`).
 - `rules_for_level()` in `src/quality/compliance/registry/mod.rs` — the rules
   each profile's checks can report (Phase 1, Phase 2 and the steward have
   lists of their own), read from the profile's entry in the standards table
@@ -682,7 +682,8 @@ stems also tried (`app.cdx.json` → `app.cra.json` works).
   remediation and per-format field advice.
 - `StandardKind::canonical_help_uri()` in `src/quality/compliance/standard_ref.rs` —
   `(StandardKind, id)` → URL. Drives SARIF `helpUri` (a rule links the
-  first of its references that has a URL) and `properties.standardHelpUris`.
+  first of its references that has a URL) and the `helpUri` of each entry
+  of `properties.standardRefs`.
 - `rule_help_uri()` in `src/reports/sarif/rules.rs` — rule-ID prefix → URL,
   the `runs[].tool.driver.rules[].helpUri` of a rule none of whose
   references has a URL, and of the rules outside the registry.

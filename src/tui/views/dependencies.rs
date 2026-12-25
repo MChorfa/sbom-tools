@@ -33,6 +33,10 @@ pub fn update_graph_cache(deps: &mut DependenciesState, data: &DataContext, mode
 }
 
 fn update_diff_mode_cache(deps: &mut DependenciesState, data: &DataContext) {
+    // The graph first: the row list below is built from its roots. Built
+    // in the other order, the list was one frame behind the graph.
+    refresh_diff_graph_cache(deps, data);
+
     // Always rebuild visible nodes and update total (needed for arrow key navigation + detail panel)
     let total = rebuild_visible_nodes(deps, data);
     deps.total = total;
@@ -58,7 +62,10 @@ fn update_diff_mode_cache(deps: &mut DependenciesState, data: &DataContext) {
     if deps.scroll_offset >= total {
         deps.scroll_offset = total.saturating_sub(1);
     }
+}
 
+/// Build the dependency graph cache from the diff, once.
+fn refresh_diff_graph_cache(deps: &mut DependenciesState, data: &DataContext) {
     // Fast path: once the cache is valid, skip entirely.
     // The diff_result is immutable during TUI operation, so the graph
     // structure never changes after the initial cache build.
@@ -923,13 +930,8 @@ fn find_component_in_sboms<'a>(
     id: &str,
     ctx: &'a RenderContext,
 ) -> Option<&'a crate::model::Component> {
-    // Try view-mode SBOM first, then diff-mode SBOMs
-    for sbom in ctx
-        .sbom
-        .iter()
-        .chain(ctx.new_sbom.iter())
-        .chain(ctx.old_sbom.iter())
-    {
+    // Try new SBOM first, then old SBOM
+    for sbom in ctx.new_sbom.iter().chain(ctx.old_sbom.iter()) {
         for (canonical_id, comp) in &sbom.components {
             if canonical_id.value() == id {
                 return Some(comp);
@@ -1082,7 +1084,8 @@ fn render_diff_tree_cached(
                 Style::default().fg(scheme.text)
             };
 
-            let short_source = resolve_display_name(source, display_names, max_width - 20);
+            let short_source =
+                resolve_display_name(source, display_names, max_width.saturating_sub(20));
             let mut spans = vec![
                 Span::styled(branch, Style::default().fg(scheme.border)),
                 Span::styled(expand_icon, Style::default().fg(scheme.accent)),

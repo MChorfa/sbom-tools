@@ -3,7 +3,7 @@
 //! Provides a compact, human-readable summary for terminal usage.
 
 use super::escape::sanitize_line;
-use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator};
+use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType};
 use crate::diff::DiffResult;
 use crate::model::NormalizedSbom;
 
@@ -143,6 +143,34 @@ impl ReportGenerator for SummaryReporter {
                 }
             ));
         }
+        // Renames are part of the modified count. They are named here
+        // because a rename is the matcher's judgement that two differently
+        // named components are one: worth a look, never to be buried in a
+        // count.
+        let renamed = result.summary.components_renamed;
+        if renamed > 0 {
+            const SHOWN: usize = 5;
+            let mut names: Vec<String> = result
+                .components
+                .modified
+                .iter()
+                .filter(|comp| comp.change_type != crate::diff::ChangeType::Unchanged)
+                .filter_map(|comp| {
+                    comp.renamed_from.as_deref().map(|old_name| {
+                        format!(
+                            "{} → {}",
+                            sanitize_line(old_name),
+                            sanitize_line(&comp.name)
+                        )
+                    })
+                })
+                .take(SHOWN)
+                .collect();
+            if renamed > SHOWN {
+                names.push(format!("and {} more", renamed - SHOWN));
+            }
+            lines.push(format!("     {renamed} renamed: {}", names.join(", ")));
+        }
         if added == 0 && removed == 0 && modified == 0 {
             lines.push(format!("  {}", self.color("No changes", "dim")));
         }
@@ -256,6 +284,37 @@ impl ReportGenerator for SummaryReporter {
             }
             if !impact_parts.is_empty() {
                 lines.push(format!("  By impact: {}", impact_parts.join(", ")));
+            }
+        }
+
+        // ML metric regressions (and AI-BOM provenance/PII signals)
+        if !result.ml_regressions.is_empty() {
+            lines.push(String::new());
+            lines.push(self.color(
+                &format!("ML Regressions ({}):", result.ml_regressions.len()),
+                "red",
+            ));
+            for reg in &result.ml_regressions {
+                lines.push(format!(
+                    "  {} {}: {} -> {}",
+                    sanitize_line(&reg.component),
+                    sanitize_line(&reg.metric),
+                    reg.previous_value,
+                    reg.new_value
+                ));
+            }
+        }
+
+        // Cryptographic downgrades between two CBOMs
+        if !result.crypto_regressions.is_empty() {
+            lines.push(String::new());
+            lines.push(self.color("Cryptographic downgrades:", "bold"));
+            for regression in &result.crypto_regressions {
+                lines.push(format!(
+                    "  {} {}",
+                    self.color("↓", "red"),
+                    sanitize_line(&regression.detail)
+                ));
             }
         }
 
@@ -431,6 +490,93 @@ impl ReportGenerator for SummaryReporter {
             }
         }
 
+        // AI-BOM summary (if ML model or dataset components exist)
+        let ml_models: Vec<_> = sbom
+            .components
+            .values()
+            .filter(|c| {
+                c.component_type == crate::model::ComponentType::MachineLearningModel
+                    || c.ml_model.is_some()
+            })
+            .collect();
+        let datasets: Vec<_> = sbom
+            .components
+            .values()
+            .filter(|c| c.dataset.is_some())
+            .collect();
+        if !ml_models.is_empty() || !datasets.is_empty() {
+            lines.push(String::new());
+            lines.push(self.color(
+                &format!(
+                    "AI-BOM: {} model(s), {} dataset(s)",
+                    ml_models.len(),
+                    datasets.len()
+                ),
+                "bold",
+            ));
+            let mut archs: Vec<String> = ml_models
+                .iter()
+                .filter_map(|c| {
+                    c.ml_model.as_ref().and_then(|m| {
+                        m.architecture_family
+                            .clone()
+                            .or_else(|| m.architecture_name.clone())
+                    })
+                })
+                .collect();
+            archs.sort();
+            archs.dedup();
+            if !archs.is_empty() {
+                let sanitized: Vec<_> = archs.iter().map(|a| sanitize_line(a)).collect();
+                lines.push(format!("  Architectures: {}", sanitized.join(", ")));
+            }
+            let pii_count = datasets
+                .iter()
+                .filter(|c| {
+                    c.dataset.as_ref().is_some_and(|d| {
+                        d.sensitivity_classifications.iter().any(|s| {
+                            let s = s.to_ascii_lowercase();
+                            s.contains("pii")
+                                || s.contains("personal")
+                                || s.contains("sensitive")
+                                || s.contains("confidential")
+                        })
+                    })
+                })
+                .count();
+            if pii_count > 0 {
+                lines.push(format!(
+                    "  {}",
+                    self.color(&format!("PII/sensitive datasets: {pii_count}"), "yellow")
+                ));
+            }
+            let ai_report =
+                crate::quality::QualityScorer::new(crate::quality::ScoringProfile::AiReadiness)
+                    .score(sbom);
+            if let Some(ai_m) = ai_report.ai_readiness_metrics.as_ref()
+                && !ai_m.is_not_applicable()
+            {
+                let color = if ai_report.overall_score >= 80.0 {
+                    "green"
+                } else if ai_report.overall_score >= 60.0 {
+                    "yellow"
+                } else {
+                    "red"
+                };
+                lines.push(format!(
+                    "  {}",
+                    self.color(
+                        &format!(
+                            "AI Readiness: {:.1}/100 (Grade {})",
+                            ai_report.overall_score,
+                            ai_report.grade.letter()
+                        ),
+                        color
+                    )
+                ));
+            }
+        }
+
         Ok(lines.join("\n"))
     }
 
@@ -476,7 +622,7 @@ impl ReportGenerator for TableReporter {
         result: &DiffResult,
         _old_sbom: &NormalizedSbom,
         _new_sbom: &NormalizedSbom,
-        _config: &ReportConfig,
+        config: &ReportConfig,
     ) -> Result<String, ReportError> {
         let mut lines = Vec::new();
 
@@ -520,13 +666,27 @@ impl ReportGenerator for TableReporter {
             let new_ver = sanitize_line(comp.new_version.as_deref().unwrap_or("-"));
             let (label, color) = if comp.change_type == crate::diff::ChangeType::Unchanged {
                 ("= Unchanged", "white")
+            } else if comp.renamed_from.is_some() {
+                ("→ Renamed", "yellow")
             } else {
                 ("~ Modified", "yellow")
+            };
+            // A rename shows both names; the row is not truncated, so
+            // neither name is cut off.
+            let name = match comp.renamed_from.as_deref() {
+                Some(old_name) => {
+                    format!(
+                        "{} → {}",
+                        sanitize_line(old_name),
+                        sanitize_line(&comp.name)
+                    )
+                }
+                None => truncate(&sanitize_line(&comp.name), 40),
             };
             lines.push(format!(
                 "{:<12} {:<40} {:<15} {:<15}",
                 self.color(label, color),
-                truncate(&sanitize_line(&comp.name), 40),
+                name,
                 old_ver,
                 new_ver
             ));
@@ -560,10 +720,93 @@ impl ReportGenerator for TableReporter {
             }
         }
 
+        // Dependency graph changes (`--graph-diff`)
+        if config.includes(ReportType::Dependencies) && !result.graph_changes.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "{:<12} {:<10} {:<40} {}",
+                self.color("GRAPH", "bold"),
+                self.color("IMPACT", "bold"),
+                self.color("COMPONENT", "bold"),
+                self.color("CHANGE", "bold")
+            ));
+            lines.push("─".repeat(85));
+
+            for change in &result.graph_changes {
+                let row = super::graph_changes::GraphChangeRow::of(change);
+                let impact = row.impact.to_uppercase();
+                let impact = match row.impact {
+                    "critical" => self.color(&impact, "red"),
+                    "high" => self.color(&impact, "yellow"),
+                    _ => impact,
+                };
+                // The change is last and is not cut: it names what moved
+                // where.
+                lines.push(format!(
+                    "{:<12} {:<10} {:<40} {}: {}",
+                    self.color("~ Graph", "yellow"),
+                    impact,
+                    truncate(&sanitize_line(row.component), 40),
+                    row.kind,
+                    sanitize_line(&row.details())
+                ));
+            }
+        }
+
+        // ML Metric Regressions
+        if !result.ml_regressions.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "{:<12} {:<30} {:<20} {:<12} {:<12}",
+                self.color("ML REGR", "bold"),
+                self.color("COMPONENT", "bold"),
+                self.color("METRIC", "bold"),
+                self.color("PREVIOUS", "bold"),
+                self.color("NEW", "bold")
+            ));
+            lines.push("─".repeat(85));
+            for reg in &result.ml_regressions {
+                lines.push(format!(
+                    "{:<12} {:<30} {:<20} {:<12} {:<12}",
+                    self.color("! REGRESS", "red"),
+                    truncate(&sanitize_line(&reg.component), 30),
+                    truncate(&sanitize_line(&reg.metric), 20),
+                    reg.previous_value,
+                    reg.new_value
+                ));
+            }
+        }
+
+        // Cryptographic downgrades between two CBOMs
+        if !result.crypto_regressions.is_empty() {
+            lines.push(String::new());
+            lines.push(format!(
+                "{:<12} {:<22} {}",
+                self.color("CRYPTO", "bold"),
+                self.color("KIND", "bold"),
+                self.color("DOWNGRADE", "bold")
+            ));
+            lines.push("─".repeat(85));
+            for regression in &result.crypto_regressions {
+                // The sentence is last and is not cut: it names both
+                // algorithms.
+                lines.push(format!(
+                    "{:<12} {:<22} {}",
+                    self.color("↓ Crypto", "red"),
+                    regression.kind.as_str(),
+                    sanitize_line(&regression.detail)
+                ));
+            }
+        }
+
         // Summary footer
         lines.push(String::new());
+        let renamed = match result.summary.components_renamed {
+            0 => String::new(),
+            count => format!(" ({count} renamed)"),
+        };
         lines.push(format!(
-            "Total: {} added, {} removed, {} modified | Vulns: {} new, {} resolved | Similarity: {:.1}%",
+            "Total: {} added, {} removed, {} modified{renamed} | Vulns: {} new, {} resolved | Similarity: {:.1}%",
             result.summary.components_added,
             result.summary.components_removed,
             result.summary.components_modified,

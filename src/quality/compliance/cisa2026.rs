@@ -251,7 +251,7 @@ impl ComplianceChecker {
         }
 
         // SBOM Timestamp (Error) — "date and time of the most recent update
-        // to the SBOM data". Parsers normalize timestamps to DateTime<Utc>
+        // to the SBOM data". Parsers normalize timestamps to Timestamp
         // and substitute the UNIX_EPOCH sentinel for a missing/unparseable
         // source value, so the check degrades to has_known_timestamp(): the
         // element's RFC 9557 source-syntax requirement is unverifiable
@@ -665,7 +665,7 @@ impl ComplianceChecker {
         // reference of BOM type is accepted as alternative evidence).
         // Dependency relationships between packages: crypto assets, files
         // and services need not join the graph.
-        if !ev.has_edges() && ctx.package_count() > 1 && !ev.has_bom_reference() {
+        if !ev.has_dependency_edges() && ctx.package_count() > 1 && !ev.has_bom_reference() {
             violations.push(Violation {
                 severity: ViolationSeverity::Error,
                 category: ViolationCategory::DependencyInfo,

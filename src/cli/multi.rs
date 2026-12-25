@@ -3,22 +3,25 @@
 //! Implements the `diff-multi`, `timeline`, and `matrix` subcommands.
 //! Uses the pipeline module for parsing and enrichment (shared with `diff`).
 
+use super::gates::{PairDirection, judge_diffs};
 use crate::config::{
-    FilterConfig, GraphAwareDiffConfig, MatchingRulesPathConfig, MatrixConfig, MultiDiffConfig,
-    TimelineConfig,
+    GraphAwareDiffConfig, MatchingRulesPathConfig, MatrixConfig, MultiDiffConfig, TimelineConfig,
 };
-use crate::diff::{DiffResult, MultiDiffEngine};
-use crate::matching::{FuzzyMatchConfig, MatchingRulesConfig};
+use crate::diff::MultiDiffEngine;
+use crate::matching::FuzzyMatchConfig;
 use crate::model::NormalizedSbom;
 use crate::pipeline::{
     OutputTarget, apply_post_diff_filters, auto_detect_format, enrich_sbom_full, enrich_sboms,
-    exit_codes, graph_diff_config_from, parse_sbom_with_context, validate_post_diff_filters,
-    write_output,
+    graph_diff_config_from, parse_sbom_with_context, validate_post_diff_filters, write_output,
 };
-use crate::reports::ReportFormat;
+use crate::reports::{ReportFormat, to_json_with_tool};
 use crate::tui::{App, run_tui};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
+
+/// The formats `diff-multi`, `timeline` and `matrix` render.
+pub const MULTI_OUTPUT_FORMATS: &[ReportFormat] =
+    &[ReportFormat::Auto, ReportFormat::Tui, ReportFormat::Json];
 
 /// How a multi-SBOM command should emit its result.
 enum MultiOutput {
@@ -28,50 +31,25 @@ enum MultiOutput {
     Json(OutputTarget),
 }
 
-/// Resolve and validate the output mode for a multi-SBOM command.
+/// Resolve and validate the output mode for the multi-SBOM command `command`.
 ///
 /// Multi-SBOM results only have two real renderers: the interactive TUI and
 /// pretty JSON. `auto` resolves to TUI on a terminal and JSON when piped/redirected.
 /// Any other explicitly requested format (summary, table, markdown, sarif, …) has
 /// no multi-SBOM renderer, so it is rejected with a clear error rather than
 /// silently emitting JSON.
-fn resolve_multi_output(output: &crate::config::OutputConfig) -> Result<MultiOutput> {
+fn resolve_multi_output(
+    command: &str,
+    output: &crate::config::OutputConfig,
+) -> Result<MultiOutput> {
+    super::ensure_output_format_supported(command, output.format, MULTI_OUTPUT_FORMATS)?;
     let target = OutputTarget::from_option(output.file.clone());
-    match output.format {
-        ReportFormat::Tui => Ok(MultiOutput::Tui),
-        ReportFormat::Json => Ok(MultiOutput::Json(target)),
-        ReportFormat::Auto => match auto_detect_format(ReportFormat::Auto, &target) {
-            ReportFormat::Tui => Ok(MultiOutput::Tui),
-            // Off-TTY `auto` resolves to summary in single-diff; multi has no
-            // summary renderer, so default the piped case to JSON.
-            _ => Ok(MultiOutput::Json(target)),
-        },
-        other => bail!(
-            "output format '{other}' is not supported for multi-SBOM commands \
-             (diff-multi/timeline/matrix); supported formats: tui, json"
-        ),
-    }
-}
-
-/// Load custom matching rules from a path config, mirroring the single-diff
-/// pipeline: a missing/invalid file is logged and skipped rather than aborting,
-/// and dry-run mode parses-but-skips application.
-fn load_multi_rules(rules: &MatchingRulesPathConfig) -> Option<MatchingRulesConfig> {
-    let path = rules.rules_file.as_ref()?;
-    match MatchingRulesConfig::from_file(path) {
-        Ok(loaded) => {
-            if rules.dry_run {
-                tracing::info!("Dry-run mode: matching rules parsed but not applied");
-                None
-            } else {
-                Some(loaded)
-            }
-        }
-        Err(e) => {
-            tracing::warn!("Failed to load matching rules: {e}");
-            None
-        }
-    }
+    // Off a terminal, `auto` is the summary of a single diff. There is none
+    // of several, so it is JSON here.
+    Ok(match auto_detect_format(output.format, &target) {
+        ReportFormat::Tui => MultiOutput::Tui,
+        _ => MultiOutput::Json(target),
+    })
 }
 
 /// Build a `MultiDiffEngine` with graph diffing and matching rules wired in
@@ -81,17 +59,21 @@ fn build_multi_engine(
     include_unchanged: bool,
     graph: &GraphAwareDiffConfig,
     rules: &MatchingRulesPathConfig,
-) -> MultiDiffEngine {
+    ecosystem_rules: &crate::config::EcosystemRulesConfig,
+) -> Result<MultiDiffEngine> {
     let mut engine = MultiDiffEngine::new()
         .with_fuzzy_config(fuzzy_config)
         .include_unchanged(include_unchanged);
     if graph.enabled {
         engine = engine.with_graph_diff(graph_diff_config_from(graph));
     }
-    if let Some(loaded) = load_multi_rules(rules) {
-        engine = engine.with_matching_rules(loaded);
+    if let Some(loaded) = crate::pipeline::load_matching_rules(rules)? {
+        engine = engine.with_matching_rules(loaded.into_config());
     }
-    engine
+    if let Some(loaded) = crate::pipeline::load_ecosystem_rules(ecosystem_rules)? {
+        engine = engine.with_ecosystem_rules(loaded);
+    }
+    Ok(engine)
 }
 
 /// Run the diff-multi command (1:N comparison), returning the desired exit code.
@@ -102,21 +84,21 @@ pub fn run_diff_multi(config: MultiDiffConfig) -> Result<i32> {
     // Validate output mode and filter values before doing work (parsing,
     // enrichment) so unsupported formats and unknown filter labels fail fast,
     // matching timeline/matrix.
-    let output_mode = resolve_multi_output(&config.output)?;
+    let output_mode = resolve_multi_output("diff-multi", &config.output)?;
     validate_post_diff_filters(&config.filtering, &config.graph_diff)?;
+
+    let gates = super::VulnGates::of(&config.behavior, &config.filtering);
 
     // Parse baseline
     let mut baseline_parsed = parse_sbom_with_context(&config.baseline, quiet)?;
     // Parse and optionally enrich targets
     let (target_sboms, target_stats) =
-        parse_and_enrich_sboms(&config.targets, &config.enrichment, &config.behavior, quiet)?;
+        parse_and_enrich_sboms(&config.targets, &config.enrichment, gates, quiet)?;
 
     // Enrich baseline
     let baseline_stats = enrich_sbom_full(baseline_parsed.sbom_mut(), &config.enrichment, quiet);
-    super::require_vuln_data(
-        config.behavior.fail_on_vuln,
-        baseline_stats.osv_missing(&config.enrichment),
-    )?;
+    super::require_gate_data(gates, &config.enrichment, &[&baseline_stats])?;
+    super::warn_no_vuln_data(gates, &config.enrichment, "the targets list", &target_sboms);
 
     tracing::info!(
         "Comparing baseline ({} components) against {} targets",
@@ -124,7 +106,7 @@ pub fn run_diff_multi(config: MultiDiffConfig) -> Result<i32> {
         target_sboms.len()
     );
 
-    let fuzzy_config = get_fuzzy_config(&config.matching.fuzzy_preset);
+    let fuzzy_config = crate::config::matcher_config(&config.matching, &config.ecosystem_rules);
 
     // Prepare display names, unique across the baseline AND all targets —
     // the engine keys spreads and the vulnerability matrix by these names.
@@ -150,7 +132,8 @@ pub fn run_diff_multi(config: MultiDiffConfig) -> Result<i32> {
         config.matching.include_unchanged,
         &config.graph_diff,
         &config.rules,
-    );
+        &config.ecosystem_rules,
+    )?;
 
     let mut result = engine.diff_multi(
         baseline_parsed.sbom(),
@@ -170,20 +153,26 @@ pub fn run_diff_multi(config: MultiDiffConfig) -> Result<i32> {
         result.summary.max_deviation * 100.0
     );
 
-    // Determine exit code
-    let exit_code = determine_multi_exit_code(
-        &config.behavior,
-        &config.filtering,
-        result.comparisons.iter().map(|c| &c.diff),
-        PairDirection::Ordered,
-    );
+    // A failed gate says why after a JSON report; the TUI takes the result,
+    // so there the gates are judged before it opens.
+    let judge = |result: &crate::diff::MultiDiffResult| {
+        judge_diffs(
+            &config.behavior,
+            &config.filtering,
+            result.comparisons.iter().map(|c| &c.diff),
+            PairDirection::Ordered,
+        )
+    };
 
     if let MultiOutput::Json(ref output_target) = output_mode {
-        let json = serde_json::to_string_pretty(&result)?;
+        let json = to_json_with_tool(&result)?;
         write_output(&json, output_target, quiet)?;
+        Ok(judge(&result))
     } else {
+        let exit_code = judge(&result);
         let mut app = App::new_multi_diff(result);
         app.export_template = config.output.export_template.clone();
+        app.sla_policy = config.output.sla_days;
 
         // Show enrichment warnings if any
         let all_warnings: Vec<_> = std::iter::once(&baseline_stats)
@@ -203,9 +192,8 @@ pub fn run_diff_multi(config: MultiDiffConfig) -> Result<i32> {
         }
 
         run_tui(&mut app, config.output.no_color)?;
+        Ok(exit_code)
     }
-
-    Ok(exit_code)
 }
 
 /// Run the timeline command, returning the desired exit code.
@@ -219,47 +207,49 @@ pub fn run_timeline(config: TimelineConfig) -> Result<i32> {
 
     // Validate output mode and filter values before doing work so unsupported
     // formats and unknown filter labels fail fast.
-    let output_mode = resolve_multi_output(&config.output)?;
+    let output_mode = resolve_multi_output("timeline", &config.output)?;
     validate_post_diff_filters(&config.filtering, &config.graph_diff)?;
     // The compliance trend checks every standard.
     config
         .compliance
         .warn_on_unmatched_rules(crate::quality::ComplianceLevel::all(), "the standards");
 
-    let (sboms, _enrich_stats) = parse_and_enrich_sboms(
-        &config.sbom_paths,
+    let gates = super::VulnGates::of(&config.behavior, &config.filtering);
+    let (sboms, _enrich_stats) =
+        parse_and_enrich_sboms(&config.sbom_paths, &config.enrichment, gates, quiet)?;
+    super::warn_no_vuln_data(
+        gates,
         &config.enrichment,
-        &config.behavior,
-        quiet,
-    )?;
+        "the later SBOMs list",
+        &sboms[1..],
+    );
 
     tracing::info!("Analyzing timeline of {} SBOMs", sboms.len());
 
     // Chronological argv order (oldest first) is a documented precondition;
     // a shuffled invocation silently inverts every Initial/Removed/Downgrade
-    // classification, so at least warn when document timestamps disagree.
-    if !quiet {
-        let out_of_order: Vec<usize> = sboms
-            .windows(2)
-            .enumerate()
-            .filter(|(_, w)| w[1].document.created < w[0].document.created)
-            .map(|(i, _)| i + 1)
-            .collect();
-        if !out_of_order.is_empty() {
-            eprintln!(
-                "Warning: SBOM document timestamps are not in chronological order \
-                 (position{} {}); timeline analysis assumes oldest-first argument order",
-                if out_of_order.len() == 1 { "" } else { "s" },
-                out_of_order
-                    .iter()
-                    .map(std::string::ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-        }
+    // classification, so at least warn when document timestamps disagree. A
+    // quiet run too: the result can be wrong.
+    let out_of_order: Vec<usize> = sboms
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[1].document.created < w[0].document.created)
+        .map(|(i, _)| i + 1)
+        .collect();
+    if !out_of_order.is_empty() {
+        eprintln!(
+            "Warning: SBOM document timestamps are not in chronological order \
+             (position{} {}); timeline analysis assumes oldest-first argument order",
+            if out_of_order.len() == 1 { "" } else { "s" },
+            out_of_order
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
-    let fuzzy_config = get_fuzzy_config(&config.matching.fuzzy_preset);
+    let fuzzy_config = crate::config::matcher_config(&config.matching, &config.ecosystem_rules);
 
     // Prepare SBOM references with names
     let sbom_data = prepare_sbom_refs(&sboms, &config.sbom_paths);
@@ -274,11 +264,19 @@ pub fn run_timeline(config: TimelineConfig) -> Result<i32> {
         config.matching.include_unchanged,
         &config.graph_diff,
         &config.rules,
-    );
-    // The compliance trend checks every SBOM with the run's inputs
-    // (`--as-of`, `--cra-product-class`, the PQC flags, `--rule`,
-    // `--include-excluded-scope`).
-    engine = engine.with_compliance(config.compliance.clone());
+        &config.ecosystem_rules,
+    )?;
+    // Resolve each SBOM's compliance run (shared CLI flags plus any adjacent
+    // CRA/AI sidecar next to that release) so high-risk AI sidecars are honored
+    // per timeline point instead of silently ignored.
+    let per_sbom_runs: Vec<_> = config
+        .sbom_paths
+        .iter()
+        .map(|path| crate::pipeline::side_compliance(&config.compliance, path))
+        .collect::<Result<Vec<_>>>()?;
+    engine = engine
+        .with_compliance(config.compliance.clone())
+        .with_per_sbom_compliance(per_sbom_runs);
     let mut result = engine.timeline(&sbom_refs)?;
 
     // Apply severity/VEX/graph-impact post-processing to each incremental diff.
@@ -295,23 +293,25 @@ pub fn run_timeline(config: TimelineConfig) -> Result<i32> {
         result.incremental_diffs.len()
     );
 
-    // Determine exit code
-    let exit_code = determine_multi_exit_code(
-        &config.behavior,
-        &config.filtering,
-        result.incremental_diffs.iter(),
-        PairDirection::Ordered,
-    );
+    let judge = |result: &crate::diff::TimelineResult| {
+        judge_diffs(
+            &config.behavior,
+            &config.filtering,
+            &result.incremental_diffs,
+            PairDirection::Ordered,
+        )
+    };
 
     if let MultiOutput::Json(ref output_target) = output_mode {
-        let json = serde_json::to_string_pretty(&result)?;
+        let json = to_json_with_tool(&result)?;
         write_output(&json, output_target, quiet)?;
+        Ok(judge(&result))
     } else {
+        let exit_code = judge(&result);
         let mut app = App::new_timeline(result);
         run_tui(&mut app, config.output.no_color)?;
+        Ok(exit_code)
     }
-
-    Ok(exit_code)
 }
 
 /// Run the matrix command (N×N comparison), returning the desired exit code.
@@ -325,15 +325,13 @@ pub fn run_matrix(config: MatrixConfig) -> Result<i32> {
 
     // Validate output mode and filter values before doing work so unsupported
     // formats and unknown filter labels fail fast.
-    let output_mode = resolve_multi_output(&config.output)?;
+    let output_mode = resolve_multi_output("matrix", &config.output)?;
     validate_post_diff_filters(&config.filtering, &config.graph_diff)?;
 
-    let (sboms, _enrich_stats) = parse_and_enrich_sboms(
-        &config.sbom_paths,
-        &config.enrichment,
-        &config.behavior,
-        quiet,
-    )?;
+    let gates = super::VulnGates::of(&config.behavior, &config.filtering);
+    let (sboms, _enrich_stats) =
+        parse_and_enrich_sboms(&config.sbom_paths, &config.enrichment, gates, quiet)?;
+    super::warn_no_vuln_data(gates, &config.enrichment, "the SBOMs list", &sboms);
 
     tracing::info!(
         "Computing {}x{} comparison matrix",
@@ -341,7 +339,7 @@ pub fn run_matrix(config: MatrixConfig) -> Result<i32> {
         sboms.len()
     );
 
-    let fuzzy_config = get_fuzzy_config(&config.matching.fuzzy_preset);
+    let fuzzy_config = crate::config::matcher_config(&config.matching, &config.ecosystem_rules);
 
     // Prepare SBOM references with names
     let sbom_data = prepare_sbom_refs(&sboms, &config.sbom_paths);
@@ -356,7 +354,8 @@ pub fn run_matrix(config: MatrixConfig) -> Result<i32> {
         config.matching.include_unchanged,
         &config.graph_diff,
         &config.rules,
-    );
+        &config.ecosystem_rules,
+    )?;
     let mut result = engine.matrix(&sbom_refs, Some(config.cluster_threshold))?;
 
     // Apply severity/VEX/graph-impact post-processing to each pairwise diff.
@@ -377,33 +376,35 @@ pub fn run_matrix(config: MatrixConfig) -> Result<i32> {
         );
     }
 
-    // Determine exit code
-    let exit_code = determine_multi_exit_code(
-        &config.behavior,
-        &config.filtering,
-        result.diffs.iter().flatten(),
-        PairDirection::Unordered,
-    );
+    let judge = |result: &crate::diff::MatrixResult| {
+        judge_diffs(
+            &config.behavior,
+            &config.filtering,
+            result.diffs.iter().flatten(),
+            PairDirection::Unordered,
+        )
+    };
 
     if let MultiOutput::Json(ref output_target) = output_mode {
-        let json = serde_json::to_string_pretty(&result)?;
+        let json = to_json_with_tool(&result)?;
         write_output(&json, output_target, quiet)?;
+        Ok(judge(&result))
     } else {
+        let exit_code = judge(&result);
         let mut app = App::new_matrix(result);
         run_tui(&mut app, config.output.no_color)?;
+        Ok(exit_code)
     }
-
-    Ok(exit_code)
 }
 
 /// Parse and optionally enrich multiple SBOMs.
 ///
-/// Fails when `--fail-on-vuln` is set and OSV enrichment was asked for but
+/// Fails when one of the vulnerability gates is set and a source it judges
 /// gave no data for one of them: the gate cannot be judged (exit 3).
 fn parse_and_enrich_sboms(
     paths: &[PathBuf],
     enrichment: &crate::config::EnrichmentConfig,
-    behavior: &crate::config::BehaviorConfig,
+    gates: super::VulnGates,
     quiet: bool,
 ) -> Result<(
     Vec<NormalizedSbom>,
@@ -415,101 +416,12 @@ fn parse_and_enrich_sboms(
         sboms.push(parsed.into_sbom());
     }
     let stats = enrich_sboms(&mut sboms, enrichment, quiet);
-    super::require_vuln_data(
-        behavior.fail_on_vuln,
-        stats.iter().any(|s| s.osv_missing(enrichment)),
-    )?;
+    // A build without the `enrichment` feature ran no source: say so once.
+    if let Some(first) = stats.first() {
+        super::warn_enrichment_unavailable(first);
+    }
+    super::require_gate_data(gates, enrichment, &stats.iter().collect::<Vec<_>>())?;
     Ok((sboms, stats))
-}
-
-/// Parse multiple SBOMs without enrichment.
-///
-/// Used by the query command where enrichment is handled separately.
-pub(crate) fn parse_multiple_sboms(paths: &[PathBuf]) -> Result<Vec<NormalizedSbom>> {
-    let mut sboms = Vec::with_capacity(paths.len());
-    for path in paths {
-        let parsed = parse_sbom_with_context(path, false)?;
-        sboms.push(parsed.into_sbom());
-    }
-    Ok(sboms)
-}
-
-/// How pairwise diffs should be interpreted when aggregating gate counts.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PairDirection {
-    /// Pairs have a meaningful old→new orientation (diff-multi: baseline vs
-    /// target; timeline: chronological order). Only vulnerabilities
-    /// introduced in that direction count.
-    Ordered,
-    /// Pairs are unordered (matrix: the engine computes only the i<j upper
-    /// triangle, so which side is "old" depends on argv order). A vuln
-    /// present in exactly one side of a pair counts regardless of direction:
-    /// `resolved` in diff(a,b) is `introduced` in diff(b,a), so both are
-    /// counted to make `--fail-on-vuln` symmetric — `matrix a b` and
-    /// `matrix b a` must agree.
-    Unordered,
-}
-
-/// Determine the exit code for a multi-SBOM command from its pairwise diffs.
-///
-/// Aggregates VEX gaps, introduced vulnerabilities, and total changes across
-/// every pairwise [`DiffResult`] the command produced. Priority mirrors the
-/// single-SBOM `diff` gate (highest code wins): VEX gaps (4) > vulns (2) >
-/// changes (1). `--fail-on-vex-gap` is checked first because it is the most
-/// specific signal a user can ask for.
-fn determine_multi_exit_code<'a, I>(
-    behavior: &crate::config::BehaviorConfig,
-    filtering: &FilterConfig,
-    diffs: I,
-    direction: PairDirection,
-) -> i32
-where
-    I: IntoIterator<Item = &'a DiffResult>,
-{
-    let mut total_introduced = 0usize;
-    let mut total_changes = 0usize;
-    let mut total_gaps = 0usize;
-    let mut introduced_gaps = 0usize;
-    let mut persistent_gaps = 0usize;
-
-    for diff in diffs {
-        total_introduced += diff.summary.vulnerabilities_introduced;
-        if direction == PairDirection::Unordered {
-            // Reverse-direction introductions surface as "resolved" in the
-            // single computed orientation of an unordered pair.
-            total_introduced += diff.summary.vulnerabilities_resolved;
-        }
-        total_changes += diff.summary.total_changes;
-        if filtering.fail_on_vex_gap {
-            let vex = diff.vulnerabilities.vex_summary();
-            introduced_gaps += vex.introduced_without_vex;
-            persistent_gaps += vex.persistent_without_vex;
-            total_gaps += vex.introduced_without_vex + vex.persistent_without_vex;
-        }
-    }
-
-    if filtering.fail_on_vex_gap && total_gaps > 0 {
-        eprintln!(
-            "VEX gap: {total_gaps} vulnerability(ies) lack VEX statements \
-             ({introduced_gaps} introduced, {persistent_gaps} persistent)",
-        );
-        return exit_codes::VEX_GAPS_FOUND;
-    }
-    if behavior.fail_on_vuln && total_introduced > 0 {
-        return exit_codes::VULNS_INTRODUCED;
-    }
-    if behavior.fail_on_change && total_changes > 0 {
-        return exit_codes::CHANGES_DETECTED;
-    }
-    exit_codes::SUCCESS
-}
-
-/// Get fuzzy matching config from preset name
-fn get_fuzzy_config(preset: &crate::config::FuzzyPreset) -> FuzzyMatchConfig {
-    FuzzyMatchConfig::from_preset(preset.as_str()).unwrap_or_else(|| {
-        // Enum guarantees valid preset, but from_preset may not know all variants
-        FuzzyMatchConfig::balanced()
-    })
 }
 
 /// Get SBOM name from path
@@ -600,18 +512,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_get_fuzzy_config_valid_presets() {
-        let config = get_fuzzy_config(&crate::config::FuzzyPreset::Strict);
-        assert!(config.threshold > 0.8);
-
-        let config = get_fuzzy_config(&crate::config::FuzzyPreset::Balanced);
-        assert!(config.threshold >= 0.7 && config.threshold <= 0.85);
-
-        let config = get_fuzzy_config(&crate::config::FuzzyPreset::Permissive);
-        assert!(config.threshold <= 0.70);
-    }
-
-    #[test]
     fn test_get_sbom_name() {
         let path = PathBuf::from("/path/to/my-sbom.cdx.json");
         assert_eq!(get_sbom_name(&path), "my-sbom.cdx");
@@ -684,11 +584,11 @@ mod tests {
     #[test]
     fn resolve_multi_output_accepts_tui_and_json() {
         assert!(matches!(
-            resolve_multi_output(&output_config(ReportFormat::Tui, None)).unwrap(),
+            resolve_multi_output("matrix", &output_config(ReportFormat::Tui, None)).unwrap(),
             MultiOutput::Tui
         ));
         assert!(matches!(
-            resolve_multi_output(&output_config(ReportFormat::Json, None)).unwrap(),
+            resolve_multi_output("matrix", &output_config(ReportFormat::Json, None)).unwrap(),
             MultiOutput::Json(_)
         ));
     }
@@ -698,7 +598,7 @@ mod tests {
         // Writing to a file is never a TTY, so `auto` must resolve to JSON.
         let cfg = output_config(ReportFormat::Auto, Some(PathBuf::from("/tmp/out.json")));
         assert!(matches!(
-            resolve_multi_output(&cfg).unwrap(),
+            resolve_multi_output("matrix", &cfg).unwrap(),
             MultiOutput::Json(_)
         ));
     }
@@ -714,93 +614,16 @@ mod tests {
             ReportFormat::Csv,
             ReportFormat::SideBySide,
         ] {
-            let result = resolve_multi_output(&output_config(fmt, None));
+            let result = resolve_multi_output("matrix", &output_config(fmt, None));
             let msg = match result {
                 Ok(_) => panic!("format {fmt} must be rejected"),
                 Err(e) => e.to_string(),
             };
             assert!(
-                msg.contains("not supported for multi-SBOM commands"),
+                msg.contains("not supported by `sbom-tools matrix`"),
                 "{msg}"
             );
-            assert!(msg.contains("tui, json"), "{msg}");
+            assert!(msg.contains("auto, tui, json"), "{msg}");
         }
-    }
-
-    #[test]
-    fn determine_multi_exit_code_change_gate() {
-        let mut diff = DiffResult::new();
-        diff.summary.total_changes = 3;
-        let behavior = crate::config::BehaviorConfig {
-            fail_on_change: true,
-            ..Default::default()
-        };
-        let filtering = FilterConfig::default();
-        assert_eq!(
-            determine_multi_exit_code(
-                &behavior,
-                &filtering,
-                std::iter::once(&diff),
-                PairDirection::Ordered
-            ),
-            exit_codes::CHANGES_DETECTED
-        );
-
-        // Without the gate flag, the same diff is success.
-        let behavior = crate::config::BehaviorConfig::default();
-        assert_eq!(
-            determine_multi_exit_code(
-                &behavior,
-                &filtering,
-                std::iter::once(&diff),
-                PairDirection::Ordered
-            ),
-            exit_codes::SUCCESS
-        );
-    }
-
-    /// Matrix pairs are unordered (the engine only computes the i<j upper
-    /// triangle), so `--fail-on-vuln` must fire when a vuln exists in either
-    /// side of a pair but not the other — otherwise `matrix a b` and
-    /// `matrix b a` disagree on the exit code.
-    #[test]
-    fn determine_multi_exit_code_vuln_gate_symmetric_for_unordered_pairs() {
-        let behavior = crate::config::BehaviorConfig {
-            fail_on_vuln: true,
-            ..Default::default()
-        };
-        let filtering = FilterConfig::default();
-
-        // `matrix a vuln.json` computes diff(a, vuln): vulns are "introduced".
-        let mut forward = DiffResult::new();
-        forward.summary.vulnerabilities_introduced = 1;
-        // `matrix vuln.json a` computes diff(vuln, a): same vulns are "resolved".
-        let mut reverse = DiffResult::new();
-        reverse.summary.vulnerabilities_resolved = 1;
-
-        for diff in [&forward, &reverse] {
-            assert_eq!(
-                determine_multi_exit_code(
-                    &behavior,
-                    &filtering,
-                    std::iter::once(diff),
-                    PairDirection::Unordered
-                ),
-                exit_codes::VULNS_INTRODUCED,
-                "matrix vuln gate must be argument-order independent"
-            );
-        }
-
-        // Ordered commands (diff-multi/timeline) keep directional semantics:
-        // a resolved vuln is progress, not a gate failure.
-        assert_eq!(
-            determine_multi_exit_code(
-                &behavior,
-                &filtering,
-                std::iter::once(&reverse),
-                PairDirection::Ordered
-            ),
-            exit_codes::SUCCESS
-        );
     }
 }

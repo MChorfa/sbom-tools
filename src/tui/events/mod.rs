@@ -28,7 +28,6 @@ use crate::tui::toggle_theme;
 use crossterm::event::{
     self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEvent,
 };
-use std::time::Duration;
 
 pub use mouse::handle_mouse_event;
 
@@ -45,38 +44,25 @@ pub enum Event {
     Resize(u16, u16),
 }
 
-/// Event handler
-pub struct EventHandler {
-    /// Tick rate in milliseconds
-    tick_rate: Duration,
-}
+/// Event-driven terminal event handler.
+///
+/// Blocks directly on `crossterm::event::read()` instead of busy-polling on a
+/// timer, so the Diff/Multi TUI performs zero idle wakeups and zero idle redraws.
+#[derive(Default)]
+pub struct EventHandler;
 
 impl EventHandler {
-    /// Create a new event handler
-    pub const fn new(tick_rate: u64) -> Self {
-        Self {
-            tick_rate: Duration::from_millis(tick_rate),
-        }
-    }
-
-    /// Poll for the next event
+    /// Block until the next actionable terminal event arrives.
     pub fn next(&self) -> Result<Event, std::io::Error> {
-        if event::poll(self.tick_rate)? {
+        loop {
             match event::read()? {
-                CrosstermEvent::Key(key) => Ok(Event::Key(key)),
-                CrosstermEvent::Mouse(mouse) => Ok(Event::Mouse(mouse)),
-                CrosstermEvent::Resize(width, height) => Ok(Event::Resize(width, height)),
-                _ => Ok(Event::Tick),
+                CrosstermEvent::Key(key) => return Ok(Event::Key(key)),
+                CrosstermEvent::Mouse(mouse) => return Ok(Event::Mouse(mouse)),
+                CrosstermEvent::Resize(width, height) => return Ok(Event::Resize(width, height)),
+                // Ignore focus/paste noise without triggering redundant redraws.
+                _ => {}
             }
-        } else {
-            Ok(Event::Tick)
         }
-    }
-}
-
-impl Default for EventHandler {
-    fn default() -> Self {
-        Self::new(250)
     }
 }
 
@@ -210,8 +196,10 @@ pub fn handle_key_event(app: &mut super::App, key: KeyEvent) {
         return;
     }
 
-    // Handle overlays (help, export, legend)
-    if app.has_overlay() {
+    // Handle global overlays (help, export, legend). Tab-local modals handle
+    // their own keys inside `dispatch_tab_key`, while `app.has_overlay()` still
+    // includes them so mouse clicks dismiss modals instead of bleeding through.
+    if app.overlays.has_active() {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => app.close_overlays(),
             // The single ?/K overlay toggles closed on the keys that open it.
@@ -313,10 +301,14 @@ fn dispatch_mode_key(app: &mut super::App, key: KeyEvent) -> bool {
 fn handle_global_fallback(app: &mut super::App, key: KeyEvent) {
     match key.code {
         KeyCode::Char('q') => {
-            // Save last active tab before quitting
-            let mut prefs = crate::config::TuiPreferences::load();
-            prefs.last_tab = Some(app.active_tab.as_str().to_string());
-            let _ = prefs.save();
+            // Save last active tab only in Diff mode (multi modes do not use
+            // `active_tab`, so saving it there would overwrite the preference
+            // with a stale hidden value).
+            if app.mode == super::AppMode::Diff {
+                let mut prefs = crate::config::TuiPreferences::load();
+                prefs.last_tab = Some(app.active_tab.as_str().to_string());
+                let _ = prefs.save();
+            }
             app.should_quit = true;
         }
         KeyCode::Char('?') => open_shortcuts_overlay(app),
@@ -332,17 +324,19 @@ fn handle_global_fallback(app: &mut super::App, key: KeyEvent) {
         }
         KeyCode::Char('T') => {
             // Toggle theme (dark -> light -> high-contrast) and save preference.
-            // Monochrome is sticky (NO_COLOR): the toggle is a no-op there, and
-            // skipping the save keeps the user's colored preference intact for
-            // sessions without NO_COLOR.
+            // Monochrome is sticky (NO_COLOR): explain why it didn't change
+            // instead of silently ignoring the keypress.
             let before = crate::tui::theme::current_theme_name();
             let theme_name = toggle_theme();
-            if theme_name != before
-                && let Ok(parsed) = theme_name.parse()
-            {
-                let mut prefs = TuiPreferences::load();
-                prefs.theme = parsed;
-                let _ = prefs.save();
+            if theme_name != before {
+                if let Ok(parsed) = theme_name.parse() {
+                    let mut prefs = TuiPreferences::load();
+                    prefs.theme = parsed;
+                    let _ = prefs.save();
+                }
+                app.set_status_message(format!("Theme: {theme_name}"));
+            } else {
+                app.set_status_message("Theme locked to monochrome (NO_COLOR)");
             }
         }
         // View switcher (V key in multi-comparison modes)
@@ -472,10 +466,16 @@ fn handle_global_fallback(app: &mut super::App, key: KeyEvent) {
     }
 }
 
-/// Get the text that would be copied for the current selection in diff mode.
+/// Get the text that would be copied for the current selection.
 ///
-/// Returns `None` if nothing is selected or the tab has no copyable item.
+/// Returns `None` if nothing is selected or the active view has no copyable item.
 pub fn get_yank_text(app: &super::App) -> Option<String> {
+    // Multi-comparison modes have no visible tab bar — dispatch on `app.mode`
+    // directly so stale persisted `active_tab` preferences never break yank.
+    if app.mode != super::AppMode::Diff {
+        return helpers::get_selected_component_name(app);
+    }
+
     match app.active_tab {
         super::TabKind::Components => helpers::get_selected_component_name(app),
         // Ctrl+C shares the same row resolution as the tab-local 'y' (in
@@ -488,15 +488,24 @@ pub fn get_yank_text(app: &super::App) -> Option<String> {
             }
         }
         super::TabKind::Vulnerabilities => {
-            let idx = app.vulnerabilities_state().selected;
-            let result = app.data.diff_result.as_ref()?;
-            let vulns: Vec<_> = result
-                .vulnerabilities
-                .introduced
-                .iter()
-                .chain(result.vulnerabilities.resolved.iter())
-                .collect();
-            vulns.get(idx).map(|v| v.id.clone())
+            // The row the table shows under the cursor: its list is
+            // filtered, sorted and, when grouped, interleaved with headers,
+            // so the cursor is not an index into the diff's own lists.
+            use super::app_impl_items::{GroupedVulnRow, grouped_vulnerability_row};
+
+            let state = app.vulnerabilities_state();
+            let items = app.vulnerability_rows();
+            if !state.group_by_component {
+                return items.get(state.selected).map(|item| item.vuln.id.clone());
+            }
+            match grouped_vulnerability_row(
+                &items,
+                |name| state.is_group_expanded(name),
+                state.selected,
+            )? {
+                GroupedVulnRow::Header(name) => Some(name),
+                GroupedVulnRow::Item(idx) => items.get(idx).map(|item| item.vuln.id.clone()),
+            }
         }
         super::TabKind::Dependencies => {
             // No copy target when the tree cursor sits on a placeholder
@@ -506,28 +515,17 @@ pub fn get_yank_text(app: &super::App) -> Option<String> {
             if node.starts_with("__") {
                 return None;
             }
-            let idx = app.dependencies_state().selected;
-            let result = app.data.diff_result.as_ref()?;
-            let deps: Vec<_> = result
-                .dependencies
-                .added
-                .iter()
-                .chain(result.dependencies.removed.iter())
-                .collect();
-            deps.get(idx)
-                .map(|dep| format!("{} → {}", dep.from, dep.to))
+            // The node says what the row is: a changed dependency is
+            // "from:+:to" or "from:-:to", a component is its id. The
+            // cursor's position counts header rows and components too, so
+            // it is not an index into the diff's own lists.
+            Some(
+                node.split_once(":+:")
+                    .or_else(|| node.split_once(":-:"))
+                    .map_or_else(|| node.to_string(), |(from, to)| format!("{from} → {to}")),
+            )
         }
-        super::TabKind::Licenses => {
-            let idx = app.licenses_state().selected;
-            let result = app.data.diff_result.as_ref()?;
-            let licenses: Vec<_> = result
-                .licenses
-                .new_licenses
-                .iter()
-                .chain(result.licenses.removed_licenses.iter())
-                .collect();
-            licenses.get(idx).map(|lic| lic.license.clone())
-        }
+        super::TabKind::Licenses => super::views::licenses::selected_license(app),
         super::TabKind::Quality => {
             let report = app
                 .data
@@ -540,23 +538,8 @@ pub fn get_yank_text(app: &super::App) -> Option<String> {
                 .map(|rec| rec.message.clone())
         }
         super::TabKind::Compliance => {
-            // Overview mode renders no violation list ("j/k navigate (0)"),
-            // so offering to copy an invisible violation would be a lie.
-            if app.diff_compliance_state().view_mode
-                == super::app_states::DiffComplianceViewMode::Overview
-            {
-                return None;
-            }
-            let results = app
-                .data
-                .new_compliance_results
-                .as_ref()
-                .or(app.data.old_compliance_results.as_ref())?;
-            let result = results.get(app.diff_compliance_state().selected_standard)?;
-            result
-                .violations
-                .get(app.diff_compliance_state().selected_violation)
-                .map(|v| v.message.clone())
+            let ctx = super::render_context::RenderContext::from_app(app);
+            super::views::selected_diff_compliance_yank_text(&ctx)
         }
         super::TabKind::Source => {
             let source = app.source_state();
@@ -593,6 +576,9 @@ pub fn get_yank_text(app: &super::App) -> Option<String> {
 
 /// Handle `y` / `Ctrl+C` to copy the focused item to clipboard.
 fn handle_yank(app: &mut super::App) {
+    if app.mode == super::AppMode::Diff && app.active_tab == super::TabKind::Compliance {
+        app.ensure_compliance_results();
+    }
     let Some(text) = get_yank_text(app) else {
         app.set_status_message("Nothing selected to copy");
         return;

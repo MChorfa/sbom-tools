@@ -15,7 +15,7 @@ use crate::model::{
     VulnerabilityRef, VulnerabilitySource,
 };
 use crate::parsers::traits::{FormatConfidence, FormatDetection, ParseError, SbomParser};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -324,11 +324,16 @@ impl Spdx3Parser {
         // Convert packages to components
         let mut id_map: HashMap<String, CanonicalId> = HashMap::new();
 
+        // The map of components grows once, not by doubling as they arrive:
+        // a doubling holds the old and the new table at once.
+        sbom.components
+            .reserve(packages.len() + files.len() + snippets.len());
+
         for (pkg, kind) in &packages {
             let mut comp = self.convert_package(pkg, *kind, &agent_map);
             let spdx_id = pkg.spdx_id.clone().unwrap_or_else(|| comp.name.clone());
             id_map.insert(spdx_id, sbom.claim_canonical_id(&mut comp));
-            sbom.add_component(comp);
+            sbom.add_component_deferred(comp);
         }
 
         // Convert files to components
@@ -336,7 +341,7 @@ impl Spdx3Parser {
             let mut comp = self.convert_file(file);
             let spdx_id = file.spdx_id.clone().unwrap_or_else(|| comp.name.clone());
             id_map.insert(spdx_id, sbom.claim_canonical_id(&mut comp));
-            sbom.add_component(comp);
+            sbom.add_component_deferred(comp);
         }
 
         // Convert snippets to components (Phase 2)
@@ -344,8 +349,12 @@ impl Spdx3Parser {
             let mut comp = self.convert_snippet(snippet);
             let spdx_id = snippet.spdx_id.clone().unwrap_or_else(|| comp.name.clone());
             id_map.insert(spdx_id, sbom.claim_canonical_id(&mut comp));
-            sbom.add_component(comp);
+            sbom.add_component_deferred(comp);
         }
+
+        // Every component is in: sort the value lists of those the document
+        // lists more than once (once, here, not at each repeat).
+        sbom.settle_duplicates();
 
         // Set primary component from rootElement. Canonical documents chain
         // SpdxDocument.rootElement → software_Sbom/Bom collection →
@@ -401,16 +410,6 @@ impl Spdx3Parser {
                 &vuln_map,
                 &mut vuln_records,
             );
-        }
-
-        // Vulnerabilities/VEX were attached after component conversion
-        // computed each content hash; recompute the affected hashes so
-        // vulnerability content is reflected in them (and in the SBOM hash
-        // below) — same rule as the CycloneDX parser.
-        for comp in sbom.components.values_mut() {
-            if !comp.vulnerabilities.is_empty() || comp.vex_status.is_some() {
-                comp.calculate_content_hash();
-            }
         }
 
         // Process annotations → attach to components (Phase 2)
@@ -481,7 +480,11 @@ impl Spdx3Parser {
         // scope CycloneDX states on the component.
         super::mark_non_runtime_components(&mut sbom);
 
-        sbom.calculate_content_hash();
+        // SPDX 3 states a package's licences, vulnerabilities, annotations
+        // and lifecycle scope in elements of their own, attached above after
+        // the package was converted and hashed. Hash what each component
+        // holds now.
+        sbom.refresh_content_hashes();
         sbom
     }
 
@@ -512,7 +515,7 @@ impl Spdx3Parser {
 
         // Deterministic fallback: a document with a missing or invalid
         // timestamp must hash identically on every parse (created is folded
-        // into the content hash; Utc::now() here made every parse of such a
+        // into the content hash; Timestamp::now() here made every parse of such a
         // document content-unique, defeating diff identity and the
         // incremental cache). Epoch is an honest "unknown" sentinel rather
         // than a fabricated parse time. An invalid value is kept, so the
@@ -669,7 +672,8 @@ impl Spdx3Parser {
                 // A package whose purpose is file, source or archive is
                 // still a package; software_File elements become `File`.
                 "file" | "source" | "archive" => ComponentType::Other(purpose.to_lowercase()),
-                "data" | "documentation" => ComponentType::Data,
+                "data" => ComponentType::Data,
+                "documentation" => ComponentType::Other("documentation".to_string()),
                 "model" => ComponentType::MachineLearningModel,
                 "platform" => ComponentType::Platform,
                 other => ComponentType::Other(other.to_string()),
@@ -762,13 +766,32 @@ impl Spdx3Parser {
                     .chain(pkg.ai_domain.clone().unwrap_or_default())
                     .collect();
 
-                // AI-009 ethical: standards compliance + sensitive-PII disclosure.
+                // AI-009 ethical: standards compliance + affirmative sensitive-PII disclosure.
+                // Guard against "no" / "noAssertion" so declaring non-use of PII never
+                // creates a bogus EthicalConsideration { name: Some("no") }.
+                let pii_disclosure = pkg
+                    .ai_use_sensitive_personal_information
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| {
+                        !v.is_empty()
+                            && !v.eq_ignore_ascii_case("no")
+                            && !v.eq_ignore_ascii_case("noassertion")
+                            && !v.eq_ignore_ascii_case("none")
+                    })
+                    .map(|v| {
+                        if v.eq_ignore_ascii_case("yes") {
+                            "Sensitive personal information: yes".to_string()
+                        } else {
+                            v.to_string()
+                        }
+                    });
                 let ethical: Vec<crate::model::EthicalConsideration> = pkg
                     .ai_standard_compliance
                     .clone()
                     .unwrap_or_default()
                     .into_iter()
-                    .chain(pkg.ai_use_sensitive_personal_information.clone())
+                    .chain(pii_disclosure)
                     .map(|text| crate::model::EthicalConsideration {
                         name: Some(text),
                         mitigation_strategy: None,
@@ -787,7 +810,7 @@ impl Spdx3Parser {
                     .map(spdx3_metric_to_entry)
                     .collect();
 
-                comp.ml_model = Some(crate::model::MlModelInfo {
+                comp.ml_model = Some(Box::new(crate::model::MlModelInfo {
                     // ai_typeOfModel is a free-string list; treat the first as the
                     // family (cross-format approximation — see metadata.rs docs).
                     architecture_family: pkg
@@ -809,7 +832,7 @@ impl Spdx3Parser {
                     // training_datasets are linked via TRAINED_ON relationships in
                     // SPDX (populated in process_relationship), not an inline field.
                     ..Default::default()
-                });
+                }));
             }
             PackageKind::Dataset => {
                 comp.component_type = ComponentType::Data;
@@ -857,7 +880,9 @@ impl Spdx3Parser {
             PackageKind::Software => {}
         }
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -884,7 +909,9 @@ impl Spdx3Parser {
         comp.copyright.clone_from(&file.copyright_text);
         comp.description.clone_from(&file.description);
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -922,7 +949,9 @@ impl Spdx3Parser {
 
         comp.copyright.clone_from(&snippet.copyright_text);
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -1113,7 +1142,7 @@ impl Spdx3Parser {
                 .unwrap_or_else(|| "unknown".to_string()),
             // Deterministic: annotations without timestamps must not make
             // serialized output differ run-to-run.
-            annotation_date: DateTime::UNIX_EPOCH,
+            annotation_date: Timestamp::UNIX_EPOCH,
             annotation_type: ann_type,
             comment: statement,
         });
@@ -1146,13 +1175,18 @@ impl Spdx3Parser {
 
         match normalized.as_str() {
             // Dependency relationships -> DependencyEdge
-            "DEPENDS_ON" | "DEPENDENCY_OF" => {
+            // Each arm takes the SPDX 3.0.1 `RelationshipType` name (camelCase
+            // in the document, UPPER_SNAKE here) beside the SPDX 2 spelling
+            // older documents carry. An SPDX 3 name whose `from`/`to` run
+            // the other way from the edge type is swapped: `hasVariant`
+            // runs original→variant, a `VariantOf` edge variant→original.
+            "DEPENDS_ON" | "DEPENDENCY_OF" | "HAS_PREREQUISITE" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::DependsOn, swap);
             }
             "DEV_DEPENDENCY_OF" | "DEV_DEPENDS_ON" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::DevDependsOn, swap);
             }
-            "BUILD_DEPENDENCY_OF" | "BUILD_DEPENDS_ON" | "BUILD_TOOL_OF" => {
+            "BUILD_DEPENDENCY_OF" | "BUILD_DEPENDS_ON" | "BUILD_TOOL_OF" | "USES_TOOL" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::BuildDependsOn, swap);
             }
             "TEST_DEPENDENCY_OF" | "TEST_DEPENDS_ON" | "TEST_TOOL_OF" => {
@@ -1161,7 +1195,7 @@ impl Spdx3Parser {
             "RUNTIME_DEPENDENCY_OF" | "RUNTIME_DEPENDS_ON" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::RuntimeDependsOn, swap);
             }
-            "OPTIONAL_DEPENDENCY_OF" | "OPTIONAL_DEPENDS_ON" => {
+            "OPTIONAL_DEPENDENCY_OF" | "OPTIONAL_DEPENDS_ON" | "HAS_OPTIONAL_DEPENDENCY" => {
                 self.add_dependency_edge(
                     rel,
                     id_map,
@@ -1170,7 +1204,7 @@ impl Spdx3Parser {
                     swap,
                 );
             }
-            "PROVIDED_DEPENDENCY_OF" => {
+            "PROVIDED_DEPENDENCY_OF" | "HAS_PROVIDED_DEPENDENCY" => {
                 self.add_dependency_edge(
                     rel,
                     id_map,
@@ -1191,10 +1225,18 @@ impl Spdx3Parser {
             "ANCESTOR_OF" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::AncestorOf, false);
             }
+            "DESCENDANT_OF" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::AncestorOf, true);
+            }
             "VARIANT_OF" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::VariantOf, false);
             }
-            "DISTRIBUTION_ARTIFACT" => {
+            "HAS_VARIANT" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::VariantOf, true);
+            }
+            // SPDX 3 names it `hasDistributionArtifact`; the bare form is
+            // the SPDX 2 spelling.
+            "HAS_DISTRIBUTION_ARTIFACT" | "DISTRIBUTION_ARTIFACT" => {
                 self.add_dependency_edge(
                     rel,
                     id_map,
@@ -1207,14 +1249,30 @@ impl Spdx3Parser {
                 // Both have from=patch, to=target (same direction per spec).
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::PatchFor, false);
             }
+            // `patchedBy` runs element→patch.
+            "PATCHED_BY" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::PatchFor, true);
+            }
             "COPY_OF" | "EXPANDED_FROM_ARCHIVE" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::CopyOf, false);
             }
-            "DYNAMIC_LINK" => {
+            // `copiedTo` runs original→copy, `expandsTo` archive→content.
+            "COPIED_TO" | "EXPANDS_TO" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::CopyOf, true);
+            }
+            "HAS_DYNAMIC_LINK" | "DYNAMIC_LINK" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::DynamicLink, false);
             }
-            "STATIC_LINK" => {
+            "HAS_STATIC_LINK" | "STATIC_LINK" => {
                 self.add_dependency_edge(rel, id_map, sbom, DependencyType::StaticLink, false);
+            }
+            // `hasAddedFile` and `hasDeletedFile` run element→file; the
+            // edges run file→element, as SPDX 2 FILE_ADDED/FILE_DELETED.
+            "HAS_ADDED_FILE" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::FileAdded, true);
+            }
+            "HAS_DELETED_FILE" => {
+                self.add_dependency_edge(rel, id_map, sbom, DependencyType::FileDeleted, true);
             }
 
             // License relationships -> populate Component.licenses
@@ -1327,6 +1385,15 @@ impl Spdx3Parser {
                         }
                     }
                 }
+                // Also record a graph edge so models and training datasets stay
+                // connected in `sbom.edges` (matching TESTED_ON / DEPENDS_ON).
+                self.add_dependency_edge(
+                    rel,
+                    id_map,
+                    sbom,
+                    DependencyType::Other("trained-on".to_string()),
+                    false,
+                );
             }
 
             _ => {
@@ -1410,18 +1477,25 @@ impl Spdx3Parser {
         };
 
         let mut vuln_ref = VulnerabilityRef::new(id, source);
+        // Every other vulnerability identifier the element carries names the
+        // same vulnerability in another database. `add_alias` skips the id
+        // chosen above.
+        for other in vuln.external_identifier.iter().flatten() {
+            if matches!(
+                other.external_identifier_type.as_deref(),
+                Some("cve" | "securityOther")
+            ) {
+                vuln_ref.add_alias(&other.identifier);
+            }
+        }
         vuln_ref.description = super::capped_description(&vuln.description);
 
         // Parse published/modified times
         if let Some(t) = &vuln.published_time {
-            vuln_ref.published = DateTime::parse_from_rfc3339(t)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
+            vuln_ref.published = crate::utils::time::parse_rfc3339(t).ok();
         }
         if let Some(t) = &vuln.modified_time {
-            vuln_ref.modified = DateTime::parse_from_rfc3339(t)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
+            vuln_ref.modified = crate::utils::time::parse_rfc3339(t).ok();
         }
 
         vuln_ref
@@ -1449,6 +1523,7 @@ impl SbomParser for Spdx3Parser {
 
     fn detect(&self, content: &str) -> FormatDetection {
         use crate::parsers::contains_json_key;
+        use std::cell::LazyCell;
 
         let content = super::strip_bom(content);
         let trimmed = content.trim();
@@ -1464,46 +1539,53 @@ impl SbomParser for Spdx3Parser {
         // two spdx.org/rdf/{3,v3} context URLs below, and the bare word was
         // the exact vector for an unrelated document (e.g. one that mentions
         // "spdx3" in a description or property) to be misrouted here.
+        //
+        // Each marker is a search of the whole document, and one that is not
+        // there is read to the end. A marker is looked for when the answer
+        // depends on it, and not before: a CycloneDX document is ruled out
+        // in two searches, not eight.
         let has_context = contains_json_key(content, "@context");
-        let has_spdx3_context =
-            content.contains("spdx.org/rdf/3") || content.contains("spdx.org/rdf/v3");
-        let has_type_spdx_document =
-            contains_json_key(content, "type") && content.contains("\"SpdxDocument\"");
+        let has_spdx3_context = LazyCell::new(|| {
+            content.contains("spdx.org/rdf/3") || content.contains("spdx.org/rdf/v3")
+        });
         let has_spdx_id = contains_json_key(content, "spdxId");
-        let has_creation_info = contains_json_key(content, "creationInfo");
-        let has_element = contains_json_key(content, "element");
-        let has_root_element = contains_json_key(content, "rootElement");
+        let has_type_spdx_document = LazyCell::new(|| {
+            contains_json_key(content, "type") && content.contains("\"SpdxDocument\"")
+        });
+        let has_creation_info = LazyCell::new(|| contains_json_key(content, "creationInfo"));
+        let has_element = LazyCell::new(|| contains_json_key(content, "element"));
+        let has_root_element = LazyCell::new(|| contains_json_key(content, "rootElement"));
 
         // Extract version
-        let version = Self::extract_spec_version(content);
+        let version = LazyCell::new(|| Self::extract_spec_version(content));
 
-        if has_context && has_spdx3_context {
+        if has_context && *has_spdx3_context {
             // Definitely SPDX 3.0 JSON-LD
             let mut detection =
                 FormatDetection::with_confidence(FormatConfidence::CERTAIN).variant("JSON-LD");
-            if let Some(v) = version {
-                detection = detection.version(&v);
+            if let Some(v) = version.as_deref() {
+                detection = detection.version(v);
             }
             return detection;
         }
 
-        if has_type_spdx_document && has_spdx_id {
+        if has_spdx_id && *has_type_spdx_document {
             // Very likely SPDX 3.0
             let mut detection =
                 FormatDetection::with_confidence(FormatConfidence::HIGH).variant("JSON-LD");
-            if let Some(v) = version {
-                detection = detection.version(&v);
+            if let Some(v) = version.as_deref() {
+                detection = detection.version(v);
             }
             return detection;
         }
 
-        if has_context && (has_creation_info || has_element || has_root_element) {
+        if has_context && (*has_creation_info || *has_element || *has_root_element) {
             // Might be SPDX 3.0
             let mut detection = FormatDetection::with_confidence(FormatConfidence::MEDIUM)
                 .variant("JSON-LD")
                 .warning("Missing SpdxDocument type marker");
-            if let Some(v) = version {
-                detection = detection.version(&v);
+            if let Some(v) = version.as_deref() {
+                detection = detection.version(v);
             }
             return detection;
         }
@@ -1673,6 +1755,7 @@ fn merge_vulnerability_data(record: &mut VulnerabilityRef, incoming: &Vulnerabil
     let VulnerabilityRef {
         // Both records were converted from the same Vulnerability element.
         id: _,
+        aliases,
         source: _,
         severity,
         cvss,
@@ -1710,6 +1793,9 @@ fn merge_vulnerability_data(record: &mut VulnerabilityRef, incoming: &Vulnerabil
         if !record.cwes.contains(cwe) {
             record.cwes.push(cwe.clone());
         }
+    }
+    for alias in aliases {
+        record.add_alias(alias);
     }
     fill(&mut record.remediation, remediation.as_ref());
     fill(&mut record.description, description.as_ref());
@@ -2915,6 +3001,74 @@ mod tests {
             .expect("component present")
     }
 
+    /// SPDX 3 spells the relationship `hasDistributionArtifact`; it must
+    /// reach the distribution-artifact edge, not the untyped fallback.
+    #[test]
+    fn has_distribution_artifact_is_a_distribution_artifact_edge() {
+        let json = r#"{"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+            {"type": "software_Package", "spdxId": "urn:pkg", "name": "app"},
+            {"type": "software_File", "spdxId": "urn:file", "name": "app.tar.gz",
+             "verifiedUsing": [{"type": "Hash", "algorithm": "sha512", "hashValue": "ab"}]},
+            {"type": "Relationship", "spdxId": "urn:rel", "from": "urn:pkg",
+             "relationshipType": "hasDistributionArtifact", "to": ["urn:file"]}
+        ]}"#;
+        let sbom = Spdx3Parser::new().parse_str(json).expect("parses");
+        assert_eq!(sbom.edges.len(), 1);
+        assert_eq!(
+            sbom.edges[0].relationship,
+            DependencyType::DistributionArtifact
+        );
+        let file = sbom.components.get(&sbom.edges[0].to).expect("the file");
+        assert_eq!(file.hashes.len(), 1);
+    }
+
+    /// Every SPDX 3.0.1 relationship name with a typed edge reaches it,
+    /// in the edge's direction (`a` is the relationship's `from`).
+    #[test]
+    fn spdx3_relationship_names_reach_their_typed_edges() {
+        use DependencyType as T;
+        // (relationshipType, edge type, whether the edge runs to→from)
+        let cases = [
+            ("dependsOn", T::DependsOn, false),
+            ("hasPrerequisite", T::DependsOn, false),
+            ("hasOptionalDependency", T::OptionalDependsOn, false),
+            ("hasProvidedDependency", T::ProvidedDependsOn, false),
+            ("usesTool", T::BuildDependsOn, false),
+            ("contains", T::Contains, false),
+            ("describes", T::Describes, false),
+            ("generates", T::Generates, false),
+            ("ancestorOf", T::AncestorOf, false),
+            ("descendantOf", T::AncestorOf, true),
+            ("hasVariant", T::VariantOf, true),
+            ("hasDistributionArtifact", T::DistributionArtifact, false),
+            ("patchedBy", T::PatchFor, true),
+            ("copiedTo", T::CopyOf, true),
+            ("expandsTo", T::CopyOf, true),
+            ("hasDynamicLink", T::DynamicLink, false),
+            ("hasStaticLink", T::StaticLink, false),
+            ("hasAddedFile", T::FileAdded, true),
+            ("hasDeletedFile", T::FileDeleted, true),
+        ];
+        for (name, expected, swapped) in cases {
+            let json = format!(
+                r#"{{"@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld", "@graph": [
+                    {{"type": "software_Package", "spdxId": "urn:a", "name": "a"}},
+                    {{"type": "software_Package", "spdxId": "urn:b", "name": "b"}},
+                    {{"type": "Relationship", "spdxId": "urn:rel", "from": "urn:a",
+                      "relationshipType": "{name}", "to": ["urn:b"]}}
+                ]}}"#
+            );
+            let sbom = Spdx3Parser::new().parse_str(&json).expect("parses");
+            assert_eq!(sbom.edges.len(), 1, "{name}");
+            let edge = &sbom.edges[0];
+            assert_eq!(edge.relationship, expected, "{name}");
+            let from = &sbom.components.get(&edge.from).expect("from").name;
+            let to = &sbom.components.get(&edge.to).expect("to").name;
+            let want = if swapped { ("b", "a") } else { ("a", "b") };
+            assert_eq!((from.as_str(), to.as_str()), want, "{name}");
+        }
+    }
+
     #[test]
     fn normalize_relationship_type_handles_camel_and_snake() {
         assert_eq!(normalize_relationship_type("dependsOn"), "DEPENDS_ON");
@@ -2932,7 +3086,7 @@ mod tests {
         assert!(!is_inverse_dependency("CONTAINS"));
     }
 
-    fn edge_between<'a>(sbom: &'a NormalizedSbom, from_name: &str, to_name: &str) -> bool {
+    fn edge_between(sbom: &NormalizedSbom, from_name: &str, to_name: &str) -> bool {
         let id = |name: &str| {
             sbom.components
                 .iter()
@@ -3386,9 +3540,7 @@ mod tests {
         assert_eq!(sbom.document.spec_version, "3.0.1");
         assert_eq!(
             sbom.document.created,
-            DateTime::parse_from_rfc3339("2026-07-10T15:23:05Z")
-                .expect("valid RFC3339")
-                .with_timezone(&Utc)
+            crate::utils::time::parse_rfc3339("2026-07-10T15:23:05Z").expect("valid RFC3339")
         );
         assert!(
             sbom.document
@@ -3962,5 +4114,84 @@ mod tests {
         // A bare `type` still names the metric when no key does.
         let typed = spdx3_metric_to_entry(serde_json::json!({ "type": "F1", "value": 0.9 }));
         assert_eq!(typed.metric_type.as_deref(), Some("F1"));
+    }
+
+    /// A vulnerability element may carry several identifiers. The first one
+    /// names the record, and the others are kept as aliases so that KEV,
+    /// EPSS and VEX can match on any of them.
+    #[test]
+    fn spdx3_other_vulnerability_identifiers_become_aliases() {
+        let doc = r#"{
+          "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+          "type": "SpdxDocument", "spdxId": "urn:doc",
+          "element": [
+            {"type": "software_Package", "spdxId": "urn:pkg:lib", "name": "lib",
+             "software_packageVersion": "1.0", "software_packageUrl": "pkg:npm/lib@1.0"},
+            {"type": "security_Vulnerability", "spdxId": "urn:vuln:ghsa",
+             "name": "prototype pollution",
+             "externalIdentifier": [
+               {"type": "ExternalIdentifier", "externalIdentifierType": "securityOther",
+                "identifier": "GHSA-jf85-cpcp-j695"},
+               {"type": "ExternalIdentifier", "externalIdentifierType": "cve",
+                "identifier": "CVE-2019-10744"},
+               {"type": "ExternalIdentifier", "externalIdentifierType": "other",
+                "identifier": "internal-42"}
+             ]},
+            {"type": "Relationship", "spdxId": "urn:rel:affects",
+             "relationshipType": "AFFECTS", "from": "urn:vuln:ghsa", "to": ["urn:pkg:lib"]}
+          ]
+        }"#;
+        let sbom = Spdx3Parser::new().parse_str(doc).expect("parse");
+        let lib = spdx3_component(&sbom, "lib");
+        assert_eq!(lib.vulnerabilities.len(), 1);
+        let record = &lib.vulnerabilities[0];
+        assert_eq!(record.id, "GHSA-jf85-cpcp-j695");
+        assert_eq!(
+            record.aliases,
+            ["CVE-2019-10744"],
+            "only vulnerability identifiers become aliases"
+        );
+    }
+
+    #[test]
+    fn spdx3_ai_pii_no_not_injected_trained_on_emits_edge_and_docs_not_data() {
+        let doc = r#"{
+          "@context": "https://spdx.org/rdf/3.0.1/spdx-context.jsonld",
+          "type": "SpdxDocument", "spdxId": "urn:doc:ai",
+          "element": [
+            {"type": "ai_AIPackage", "spdxId": "urn:pkg:m", "name": "model-a",
+             "ai_useSensitivePersonalInformation": "no"},
+            {"type": "dataset_DatasetPackage", "spdxId": "urn:pkg:d", "name": "corpus-a",
+             "dataset_datasetType": ["text"]},
+            {"type": "software_Package", "spdxId": "urn:pkg:doc", "name": "user-manual",
+             "primaryPurpose": "documentation"},
+            {"type": "Relationship", "spdxId": "urn:rel:train",
+             "relationshipType": "trainedOn", "from": "urn:pkg:m", "to": ["urn:pkg:d"]}
+          ]
+        }"#;
+        let sbom = Spdx3Parser::new().parse_str(doc).expect("parse");
+
+        let model = spdx3_component(&sbom, "model-a");
+        let ml = model.ml_model.as_ref().expect("ml_model");
+        assert!(
+            ml.ethical_considerations.is_empty(),
+            "ai_useSensitivePersonalInformation='no' must not fabricate an EthicalConsideration: {:?}",
+            ml.ethical_considerations
+        );
+        assert_eq!(ml.training_datasets.len(), 1);
+        assert!(
+            sbom.edges.iter().any(|e| {
+                e.from == model.canonical_id
+                    && matches!(&e.relationship, DependencyType::Other(s) if s == "trained-on")
+            }),
+            "TRAINED_ON must emit a graph edge in sbom.edges"
+        );
+
+        let manual = spdx3_component(&sbom, "user-manual");
+        assert_ne!(
+            manual.component_type,
+            ComponentType::Data,
+            "primaryPurpose=documentation must not classify as ComponentType::Data"
+        );
     }
 }

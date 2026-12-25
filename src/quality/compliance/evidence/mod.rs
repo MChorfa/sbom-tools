@@ -48,6 +48,7 @@
 mod ai;
 mod attestations;
 mod component;
+pub(crate) use component::has_plausible_nist_hash;
 mod crypto;
 mod document;
 mod graph;
@@ -61,7 +62,7 @@ mod tests;
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::shared::{ValueState, known_component_name, value_state};
 use crate::model::{
@@ -72,7 +73,8 @@ use crate::model::{
 
 pub(crate) use ai::AiFacts;
 pub(crate) use component::{
-    AuthoredHashFacts, AuthoredHashes, HashFacts, Hashes, IdKinds, Licenses, Placeholders, Producer,
+    AuthoredHashFacts, AuthoredHashes, DistributionHashes, HashFacts, Hashes, IdKinds, Licenses,
+    Placeholders, Producer,
 };
 use crypto::CryptoFacts;
 pub(crate) use document::DocumentFacts;
@@ -149,7 +151,7 @@ pub(crate) struct ComponentIx(usize);
 /// by every level of a run (see the module docs).
 pub(crate) struct SbomEvidence<'a> {
     sbom: &'a NormalizedSbom,
-    as_of: DateTime<Utc>,
+    as_of: Timestamp,
     document: OnceLock<DocumentFacts<'a>>,
     versions: OnceLock<Box<[ValueState]>>,
     producers: OnceLock<Box<[ValueState]>>,
@@ -160,6 +162,7 @@ pub(crate) struct SbomEvidence<'a> {
     package_counts: [OnceLock<usize>; 2],
     graph: OnceLock<GraphFacts<'a>>,
     cycle_count: OnceLock<usize>,
+    dependency_edges: OnceLock<bool>,
     lifecycle_property: OnceLock<bool>,
     manufacturer: OnceLock<ManufacturerFacts<'a>>,
     vulnerabilities: OnceLock<Box<[VulnFact<'a>]>>,
@@ -169,6 +172,7 @@ pub(crate) struct SbomEvidence<'a> {
     firmware_dependencies: OnceLock<Box<[bool]>>,
     non_spdx_licenses: OnceLock<Box<[Option<&'a str>]>>,
     authored_hashes: OnceLock<Box<[AuthoredHashFacts]>>,
+    distribution_hashes: OnceLock<Box<[Box<[&'a crate::model::Hash]>]>>,
     bom_reference: OnceLock<bool>,
     version_ranges: OnceLock<Box<[ValueState]>>,
     groups: OnceLock<Box<[ValueState]>>,
@@ -194,7 +198,7 @@ const _: fn() = || {
 impl<'a> SbomEvidence<'a> {
     /// The evidence of `sbom` judged at `as_of`. Derives nothing yet: each
     /// fact is derived the first time a check reads it.
-    pub(crate) const fn new(sbom: &'a NormalizedSbom, as_of: DateTime<Utc>) -> Self {
+    pub(crate) const fn new(sbom: &'a NormalizedSbom, as_of: Timestamp) -> Self {
         Self {
             sbom,
             as_of,
@@ -206,6 +210,7 @@ impl<'a> SbomEvidence<'a> {
             package_counts: [OnceLock::new(), OnceLock::new()],
             graph: OnceLock::new(),
             cycle_count: OnceLock::new(),
+            dependency_edges: OnceLock::new(),
             lifecycle_property: OnceLock::new(),
             manufacturer: OnceLock::new(),
             vulnerabilities: OnceLock::new(),
@@ -215,6 +220,7 @@ impl<'a> SbomEvidence<'a> {
             firmware_dependencies: OnceLock::new(),
             non_spdx_licenses: OnceLock::new(),
             authored_hashes: OnceLock::new(),
+            distribution_hashes: OnceLock::new(),
             bom_reference: OnceLock::new(),
             version_ranges: OnceLock::new(),
             groups: OnceLock::new(),
@@ -233,7 +239,7 @@ impl<'a> SbomEvidence<'a> {
     }
 
     /// The evaluation instant the facts are judged at.
-    pub(crate) const fn as_of(&self) -> DateTime<Utc> {
+    pub(crate) const fn as_of(&self) -> Timestamp {
         self.as_of
     }
 
@@ -298,9 +304,17 @@ impl<'a> SbomEvidence<'a> {
         })
     }
 
-    /// Whether the document declares any dependency relationship.
-    pub(crate) fn has_edges(&self) -> bool {
-        !self.sbom.edges.is_empty()
+    /// Whether the document declares any dependency relationship (see
+    /// [`crate::model::DependencyType::is_dependency`]). A relationship of
+    /// another kind, such as a package's distribution artifact or an
+    /// untyped one, is no dependency graph.
+    pub(crate) fn has_dependency_edges(&self) -> bool {
+        *self.dependency_edges.get_or_init(|| {
+            self.sbom
+                .edges
+                .iter()
+                .any(|e| e.relationship.is_dependency())
+        })
     }
 
     /// The dependency-graph facts.
@@ -454,6 +468,11 @@ impl<'a> SbomEvidence<'a> {
                 .map(|c| AuthoredHashFacts::of(&c.hashes))
                 .collect()
         })
+    }
+
+    fn distribution_hashes(&self) -> &[Box<[&'a crate::model::Hash]>] {
+        self.distribution_hashes
+            .get_or_init(|| component::distribution_hashes(self.sbom))
     }
 
     fn version_ranges(&self) -> &[ValueState] {
@@ -627,7 +646,7 @@ pub(crate) struct ComponentView<'e, 'a> {
     component: &'a Component,
 }
 
-impl<'a> ComponentView<'_, 'a> {
+impl<'e, 'a> ComponentView<'e, 'a> {
     /// The component's name, as read.
     pub(crate) fn name(&self) -> &'a str {
         &self.component.name
@@ -703,6 +722,12 @@ impl<'a> ComponentView<'_, 'a> {
         self.ev.graph().touched[self.ix.0]
     }
 
+    /// Whether the component appears in a non-training dependency relationship
+    /// (excluding `trained-on` dataset links).
+    pub(crate) fn touched_non_training(&self) -> bool {
+        self.ev.graph().touched_non_training[self.ix.0]
+    }
+
     /// Whether the component positively declares it has no dependencies.
     pub(crate) fn declares_no_dependencies(&self) -> bool {
         self.ev.graph().declares_no_dependencies[self.ix.0]
@@ -757,6 +782,16 @@ impl<'a> ComponentView<'_, 'a> {
     /// those enrichment added.
     pub(crate) fn authored_hashes(&self) -> AuthoredHashes<'a> {
         AuthoredHashes::new(&self.component.hashes, self.ev.authored_hashes()[self.ix.0])
+    }
+
+    /// The hashes the document carries for the component's distribution:
+    /// on its distribution references (CycloneDX `externalReferences[]` of
+    /// type `distribution`) and on the elements a distribution-artifact
+    /// relationship links it to (SPDX 3 `hasDistributionArtifact`). That
+    /// is where BSI TR-03183-2 v2.1.0 §8.2 puts the hash value of the
+    /// deployable component.
+    pub(crate) fn distribution_hashes(&self) -> DistributionHashes<'e, 'a> {
+        DistributionHashes::new(&self.ev.distribution_hashes()[self.ix.0])
     }
 
     /// Whether the component is the document's primary component: its id

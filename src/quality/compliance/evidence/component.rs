@@ -7,8 +7,8 @@ use super::super::shared::{
     plausible_digest, value_state,
 };
 use crate::model::{
-    Component, ComponentIdentifiers, ExternalRefType, Hash, HashAlgorithm, HashProvenance,
-    LicenseInfo,
+    Component, ComponentIdentifiers, DependencyType, ExternalRefType, Hash, HashAlgorithm,
+    HashProvenance, LicenseInfo, NormalizedSbom,
 };
 
 /// Which identifier kinds a component declares: a PURL, a CPE, a SWHID, a
@@ -185,6 +185,13 @@ impl HashFacts {
     }
 }
 
+/// Whether `hashes` contains at least one plausible NIST-approved digest
+/// (SHA-256+ / SHA-3-256+ / BLAKE2b / BLAKE3). Shared between BSI/G7
+/// SBOM-for-AI compliance and AI-Readiness `AI-010`.
+pub(crate) fn has_plausible_nist_hash(hashes: &[Hash]) -> bool {
+    HashFacts::of(hashes).plausible_nist_approved
+}
+
 /// Whether `algorithm` is SHA-256 or stronger.
 const fn is_strong(algorithm: &HashAlgorithm) -> bool {
     matches!(
@@ -300,8 +307,15 @@ pub(crate) struct AuthoredHashFacts {
 
 impl AuthoredHashFacts {
     pub(super) fn of(hashes: &[Hash]) -> Self {
+        Self::of_iter(hashes)
+    }
+
+    fn of_iter<'h>(hashes: impl IntoIterator<Item = &'h Hash>) -> Self {
         let mut facts = Self::default();
-        for hash in authored(hashes) {
+        for hash in hashes
+            .into_iter()
+            .filter(|h| h.provenance == HashProvenance::Authored)
+        {
             facts.present = true;
             let plausible = plausible_digest(&hash.algorithm, &hash.value);
             facts.plausible_sha512 |= hash.algorithm == HashAlgorithm::Sha512 && plausible;
@@ -315,6 +329,71 @@ impl AuthoredHashFacts {
                 );
         }
         facts
+    }
+}
+
+/// The hashes on `component`'s distribution references: CycloneDX
+/// `externalReferences[]` of type `distribution`, where BSI TR-03183-2
+/// v2.1.0 (§8.2) puts the hash value of the deployable component.
+fn distribution_reference_hashes(component: &Component) -> impl Iterator<Item = &Hash> {
+    component
+        .external_refs
+        .iter()
+        .filter(|r| r.ref_type == ExternalRefType::SourceDistribution)
+        .flat_map(|r| r.hashes.iter())
+}
+
+/// For each component of `sbom`, in inventory order, the authored hashes
+/// of its distribution: those on its distribution references (see
+/// [`distribution_reference_hashes`]), then those of every element a
+/// distribution-artifact relationship links it to (SPDX 3
+/// `hasDistributionArtifact`, where BSI TR-03183-2 v2.1.0 §8.2 maps the
+/// field to the `software_File` so linked). One pass over the edges.
+pub(super) fn distribution_hashes(sbom: &NormalizedSbom) -> Box<[Box<[&Hash]>]> {
+    let mut hashes: Vec<Vec<&Hash>> = sbom
+        .components
+        .values()
+        .map(|c| {
+            distribution_reference_hashes(c)
+                .filter(|h| h.provenance == HashProvenance::Authored)
+                .collect()
+        })
+        .collect();
+    for edge in &sbom.edges {
+        if edge.relationship != DependencyType::DistributionArtifact {
+            continue;
+        }
+        let Some(from) = sbom.components.get_index_of(&edge.from) else {
+            continue;
+        };
+        let Some(artifact) = sbom.components.get(&edge.to) else {
+            continue;
+        };
+        hashes[from].extend(authored(&artifact.hashes));
+    }
+    hashes.into_iter().map(Vec::into_boxed_slice).collect()
+}
+
+/// The hashes of a component's distribution (see [`distribution_hashes`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DistributionHashes<'e, 'a> {
+    /// Which of them count.
+    pub(crate) facts: AuthoredHashFacts,
+    hashes: &'e [&'a Hash],
+}
+
+impl<'e, 'a> DistributionHashes<'e, 'a> {
+    pub(super) fn new(hashes: &'e [&'a Hash]) -> Self {
+        Self {
+            facts: AuthoredHashFacts::of_iter(hashes.iter().copied()),
+            hashes,
+        }
+    }
+
+    /// The authored hashes as read, in document order, for a finding's
+    /// message.
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Hash> + 'e {
+        self.hashes.iter().copied()
     }
 }
 

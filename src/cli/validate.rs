@@ -2,6 +2,7 @@
 //!
 //! Implements the `validate` subcommand for validating SBOMs against compliance standards.
 
+use super::gates::plural;
 use crate::model::NormalizedSbom;
 use crate::pipeline::{
     OutputTarget, exit_codes, is_stdin_path, parse_sbom_with_context, write_output,
@@ -11,7 +12,7 @@ use crate::quality::{
 };
 use crate::reports::escape::sanitize_line;
 use crate::reports::{
-    AssessedSbom, ReportFormat, SarifOptions, generate_compliance_json_at,
+    AssessedSbom, ReportFormat, SarifOptions, Tool, generate_compliance_json_at,
     generate_compliance_sarif_with,
 };
 use anyhow::Result;
@@ -30,11 +31,12 @@ pub const VALIDATE_OUTPUT_FORMATS: &[ReportFormat] = &[
 ];
 
 /// Layout of `validate -o json` (`--json-schema`).
+///
+/// There is one. The pre-0.4 layout (`v1`: a bare result object for one
+/// standard, an array of them for several) was deprecated in v0.4 and
+/// removed in v0.5.0; the option stays for the layout that follows `v2`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum ValidateJsonSchema {
-    /// Deprecated pre-0.4 layout, removed in v0.5.0: a bare result object
-    /// for one standard, an array of them for several
-    V1,
     /// The `sbom-tools/compliance/v2` envelope: one object for any number
     /// of standards
     #[default]
@@ -156,48 +158,82 @@ pub fn run_validate(
         sarif,
     };
 
-    if !summary && output == ReportFormat::Json && json_schema == ValidateJsonSchema::V1 {
-        tracing::warn!(
-            "--json-schema v1 is deprecated and will be removed in v0.5.0; the default \
-             v2 envelope is described in docs/compliance-output.md"
-        );
-    }
-
-    if results.len() == 1 {
-        let result = &results[0];
-        if summary {
-            write_compliance_summary(result, output_file)?;
-        } else {
-            write_compliance_output(result, output, output_file, &provenance, json_schema)?;
-        }
+    if summary {
+        write_compliance_summary(&results, output_file)?;
+    } else if let [result] = &results[..] {
+        write_compliance_output(result, output, output_file, &provenance, json_schema)?;
     } else {
         // Multi-standard: merge results for output
-        if summary {
-            write_multi_compliance_summary(&results, output_file)?;
-        } else {
-            write_multi_compliance_output(&results, output, output_file, &provenance, json_schema)?;
-        }
+        write_multi_compliance_output(&results, output, output_file, &provenance, json_schema)?;
     }
 
-    let has_errors = results.iter().any(|r| r.error_count > 0);
-    let has_warnings = results.iter().any(|r| r.warning_count > 0);
-    // `--require-applicable`: a standard that did not evaluate the SBOM is
-    // a failed gate, not a pass.
-    let not_applicable = require_applicable && results.iter().any(|r| !r.is_applicable());
-    // `--fail-on`: a finding of a named rule fails the run whatever its
-    // severity, so a warning or an info finding exits 1 too.
-    let fail_on_hits = fail_on_findings(&results, fail_on);
-    for (rule_id, findings) in &fail_on_hits {
-        tracing::info!("--fail-on {rule_id}: {findings} finding(s); exiting 1");
+    // Every reason for exit 1 is given, each on its own line: the errors, a
+    // standard that did not evaluate the SBOM (a failed gate under
+    // `--require-applicable`, not a pass), and the findings of a `--fail-on`
+    // rule, which fail the run whatever their severity.
+    let mut failures = Vec::new();
+    failures.extend(counts_by_standard(&results, "error", "errors", |r| {
+        r.error_count
+    }));
+    if require_applicable {
+        failures.extend(results.iter().filter(|r| !r.is_applicable()).map(|r| {
+            format!(
+                "{} does not apply to this SBOM (--require-applicable)",
+                r.level.name()
+            )
+        }));
     }
-    if has_errors || not_applicable || !fail_on_hits.is_empty() {
+    failures.extend(
+        fail_on_findings(&results, fail_on)
+            .iter()
+            .map(|(rule_id, findings)| {
+                format!(
+                    "{} of {rule_id} (--fail-on)",
+                    plural(*findings, "finding", "findings")
+                )
+            }),
+    );
+    if !failures.is_empty() {
+        for reason in &failures {
+            super::gates::say("Compliance gate", reason);
+        }
         return Ok(exit_codes::COMPLIANCE_ERRORS);
     }
-    if fail_on_warning && has_warnings {
+    if fail_on_warning
+        && let Some(warnings) =
+            counts_by_standard(&results, "warning", "warnings", |r| r.warning_count)
+    {
+        super::gates::say(
+            "Compliance gate",
+            &format!("{warnings} (--fail-on-warning)"),
+        );
         return Ok(exit_codes::COMPLIANCE_WARNINGS);
     }
 
     Ok(exit_codes::SUCCESS)
+}
+
+/// How many findings of one severity each of `results` has, naming the
+/// standards that have any: `11 errors in NTIA Minimum Elements, 2 errors in
+/// CNSA 2.0`. `None` when none has one.
+fn counts_by_standard(
+    results: &[ComplianceResult],
+    one: &str,
+    many: &str,
+    count: impl Fn(&ComplianceResult) -> usize,
+) -> Option<String> {
+    let counts: Vec<String> = results
+        .iter()
+        .filter(|result| count(result) > 0)
+        .map(|result| {
+            format!(
+                "{} in {}",
+                plural(count(result), one, many),
+                result.level.name()
+            )
+        })
+        .collect();
+    (!counts.is_empty()).then(|| counts.join(", "))
 }
 
 /// The `fail_on` rules `results` report findings of, with how many each
@@ -267,7 +303,7 @@ struct OutputProvenance<'a> {
     /// of its file.
     assessed: AssessedSbom<'a>,
     /// The instant every standard was judged at.
-    judged_at: chrono::DateTime<chrono::Utc>,
+    judged_at: jiff::Timestamp,
     /// How `-o sarif` renders the results: the SBOM file they point into,
     /// their category and whether passed checks are listed.
     sarif: SarifOptions,
@@ -289,8 +325,6 @@ fn write_compliance_output(
                 &provenance.assessed,
                 provenance.judged_at,
             )?,
-            ValidateJsonSchema::V1 => serde_json::to_string_pretty(&v1_result(result))
-                .map_err(|e| anyhow::anyhow!("Failed to serialize compliance JSON: {e}"))?,
         },
         ReportFormat::Sarif => generate_compliance_sarif_with(result, &provenance.sarif)?,
         ReportFormat::OscalJson => crate::reports::oscal::generate_assessment_results_at(
@@ -305,15 +339,16 @@ fn write_compliance_output(
     Ok(())
 }
 
-/// `result` as the deprecated `--json-schema v1` layout prints it: the
-/// result's own serialization without the passed checks, which that layout
-/// predates. A passed check simply does not appear there (it used to be an
-/// Info violation). The checks not evaluated stay: they are a field of
-/// their own and change no other, so the layout keeps meaning what it did.
-fn v1_result(result: &ComplianceResult) -> ComplianceResult {
-    let mut v1 = result.clone();
-    v1.passed.clear();
-    v1
+/// What `--summary` writes: an entry for each standard, as `-o json` has a
+/// result for each. It was an object for one standard and a list for two.
+#[derive(serde::Serialize)]
+struct SummaryDocument<'a> {
+    tool: Tool,
+    /// The only entry, when there is one: its fields are at the top level
+    /// too, where a script for a badge reads them.
+    #[serde(flatten)]
+    only: Option<&'a ComplianceSummary>,
+    results: &'a [ComplianceSummary],
 }
 
 /// Compact summary for CI badge generation
@@ -364,11 +399,21 @@ fn compliance_summary(result: &ComplianceResult) -> ComplianceSummary {
     }
 }
 
-fn write_compliance_summary(result: &ComplianceResult, output_file: Option<PathBuf>) -> Result<()> {
+fn write_compliance_summary(
+    results: &[ComplianceResult],
+    output_file: Option<PathBuf>,
+) -> Result<()> {
     let target = OutputTarget::from_option(output_file);
-    let summary = compliance_summary(result);
-    let content = serde_json::to_string(&summary)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize summary: {e}"))?;
+    let results: Vec<ComplianceSummary> = results.iter().map(compliance_summary).collect();
+    let content = serde_json::to_string(&SummaryDocument {
+        tool: Tool::THIS,
+        only: match &results[..] {
+            [only] => Some(only),
+            _ => None,
+        },
+        results: &results,
+    })
+    .map_err(|e| anyhow::anyhow!("Failed to serialize summary: {e}"))?;
     write_output(&content, &target, false)?;
     Ok(())
 }
@@ -386,11 +431,6 @@ fn write_multi_compliance_output(
         ReportFormat::Json => match json_schema {
             ValidateJsonSchema::V2 => {
                 generate_compliance_json_at(results, &provenance.assessed, provenance.judged_at)?
-            }
-            ValidateJsonSchema::V1 => {
-                let v1: Vec<ComplianceResult> = results.iter().map(v1_result).collect();
-                serde_json::to_string_pretty(&v1)
-                    .map_err(|e| anyhow::anyhow!("Failed to serialize compliance JSON: {e}"))?
             }
         },
         ReportFormat::Sarif => {
@@ -410,19 +450,6 @@ fn write_multi_compliance_output(
         }
     };
 
-    write_output(&content, &target, false)?;
-    Ok(())
-}
-
-fn write_multi_compliance_summary(
-    results: &[ComplianceResult],
-    output_file: Option<PathBuf>,
-) -> Result<()> {
-    let target = OutputTarget::from_option(output_file);
-    let summaries: Vec<ComplianceSummary> = results.iter().map(compliance_summary).collect();
-
-    let content = serde_json::to_string(&summaries)
-        .map_err(|e| anyhow::anyhow!("Failed to serialize multi-standard summary: {e}"))?;
     write_output(&content, &target, false)?;
     Ok(())
 }
@@ -586,11 +613,6 @@ const fn severity_label(severity: ViolationSeverity) -> &'static str {
     }
 }
 
-/// `count` and the noun for it, singular for one.
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
 /// The `Suppressed by settings:` section of a result whose rule settings
 /// turned findings off: one line per rule, with how many findings it
 /// dropped and where the `off` setting comes from. It follows
@@ -612,25 +634,31 @@ fn suppressed_lines(result: &ComplianceResult) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// Run the engine's NtiaMinimum check with `compliance`'s inputs and print a
-/// compact PASSED/FAILED summary. Used by `view --validate-ntia`; gating
-/// errors are listed, each with a `fix:` line, and warnings go to the log.
-pub fn print_ntia_validation(sbom: &NormalizedSbom, compliance: &ComplianceRunConfig) {
+/// Run the engine's NtiaMinimum check with `compliance`'s inputs and write a
+/// compact PASSED/FAILED summary to `out`. Used by `view --validate-ntia`;
+/// gating errors are listed, each with a `fix:` line, and warnings go to the
+/// log. Returns whether the SBOM passes.
+pub fn print_ntia_validation(
+    sbom: &NormalizedSbom,
+    compliance: &ComplianceRunConfig,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<bool> {
     let result = compliance.check(ComplianceLevel::NtiaMinimum, sbom);
     for v in result.violations_by_severity(ViolationSeverity::Warning) {
         tracing::warn!("{}", v.message);
     }
     if result.is_compliant {
         tracing::info!("SBOM passes NTIA minimum elements validation");
-        println!("NTIA Validation: PASSED");
+        writeln!(out, "NTIA Validation: PASSED")?;
     } else {
         tracing::warn!("SBOM has {} NTIA validation errors", result.error_count);
-        println!("NTIA Validation: FAILED");
+        writeln!(out, "NTIA Validation: FAILED")?;
         for v in result.violations_by_severity(ViolationSeverity::Error) {
-            println!("  - {}", sanitize_line(&v.message));
-            println!("    fix: {}", sanitize_line(&v.remediation_guidance()));
+            writeln!(out, "  - {}", sanitize_line(&v.message))?;
+            writeln!(out, "    fix: {}", sanitize_line(&v.remediation_guidance()))?;
         }
     }
+    Ok(result.is_compliant)
 }
 
 #[cfg(test)]
@@ -639,8 +667,18 @@ mod tests {
     use std::borrow::Cow;
 
     #[test]
-    fn print_ntia_validation_does_not_panic_on_empty_sbom() {
-        print_ntia_validation(&NormalizedSbom::default(), &ComplianceRunConfig::default());
+    fn print_ntia_validation_says_and_returns_the_verdict() {
+        let mut out = Vec::new();
+        let passes = print_ntia_validation(
+            &NormalizedSbom::default(),
+            &ComplianceRunConfig::default(),
+            &mut out,
+        )
+        .expect("written");
+        assert!(!passes, "an empty SBOM has no minimum elements");
+        let out = String::from_utf8(out).expect("utf-8");
+        assert!(out.starts_with("NTIA Validation: FAILED\n  - "), "{out}");
+        assert!(out.contains("\n    fix: "), "{out}");
     }
 
     /// The text report counts passed checks under the status and lists none
@@ -679,9 +717,8 @@ mod tests {
 
     fn text_of(level: ComplianceLevel, sbom: &str) -> String {
         let sbom = crate::parse_sbom_str(sbom).expect("fixture parses");
-        let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc);
+        let as_of =
+            crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
         let result = crate::quality::ComplianceChecker::new(level)
             .with_as_of(as_of)
             .check(&sbom);

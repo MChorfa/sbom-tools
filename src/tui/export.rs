@@ -4,7 +4,7 @@
 
 use crate::diff::DiffResult;
 use crate::model::NormalizedSbom;
-use crate::reports::{ReportConfig, ReportFormat, ReportType, create_reporter};
+use crate::reports::{ReportConfig, ReportFormat, ReportType, create_reporter, to_json_with_tool};
 use crate::tui::ViewTab;
 use crate::tui::app::TabKind;
 use std::fs::File;
@@ -129,10 +129,10 @@ pub const fn view_tab_export_scope(tab: ViewTab) -> &'static str {
 /// - `{format}` → json, md, html, etc.
 /// - `{command}` → diff, view, compliance, matrix
 fn expand_template(template: &str, command: &str, format: &ExportFormat) -> String {
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     template
-        .replace("{date}", &now.format("%Y-%m-%d").to_string())
-        .replace("{time}", &now.format("%H%M%S").to_string())
+        .replace("{date}", &now.strftime("%Y-%m-%d").to_string())
+        .replace("{time}", &now.strftime("%H%M%S").to_string())
         .replace("{format}", format.extension())
         .replace("{command}", command)
 }
@@ -153,7 +153,7 @@ fn build_export_filename(
             format!("{expanded}.{}", format.extension())
         }
     } else {
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let timestamp = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
         format!("sbom_{command}_{timestamp}.{}", format.extension())
     };
     output_dir.map_or_else(
@@ -265,7 +265,7 @@ pub fn export_compliance(
     output_dir: Option<&str>,
     template: Option<&str>,
 ) -> ExportResult {
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let timestamp = jiff::ZonedDateTime::now().strftime("%Y%m%d_%H%M%S");
     let result = results.get(selected_standard);
 
     let (ext, content) = match format {
@@ -274,7 +274,7 @@ pub fn export_compliance(
             ("json", json)
         }
         ExportFormat::Sarif => {
-            let sarif = compliance_to_sarif(result);
+            let sarif = compliance_to_sarif(results, selected_standard);
             ("sarif.json", sarif)
         }
         ExportFormat::Markdown => {
@@ -378,13 +378,40 @@ fn not_applicable_reason(r: &crate::quality::ComplianceResult) -> Option<&str> {
 }
 
 /// Delegate to the proper SARIF generator in `reports::sarif`.
-fn compliance_to_sarif(result: Option<&crate::quality::ComplianceResult>) -> String {
-    let Some(result) = result else {
+/// When `selected` is out of range (export all standards), combines each
+/// standard's SARIF `runs` array into a single SARIF 2.1.0 document.
+fn compliance_to_sarif(results: &[crate::quality::ComplianceResult], selected: usize) -> String {
+    if let Some(single) = results.get(selected) {
+        return crate::reports::generate_compliance_sarif(single)
+            .unwrap_or_else(|e| format!(r#"{{"error": "{e}"}}"#));
+    }
+    if results.is_empty() {
         return r#"{"error": "no compliance result selected"}"#.to_string();
-    };
-
-    crate::reports::generate_compliance_sarif(result)
-        .unwrap_or_else(|e| format!(r#"{{"error": "{e}"}}"#))
+    }
+    let mut combined_runs = Vec::new();
+    let mut base_doc: Option<serde_json::Value> = None;
+    for r in results {
+        let Ok(raw) = crate::reports::generate_compliance_sarif(r) else {
+            continue;
+        };
+        if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(runs) = doc
+                .get_mut("runs")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                combined_runs.append(runs);
+            }
+            if base_doc.is_none() {
+                base_doc = Some(doc);
+            }
+        }
+    }
+    if let Some(mut doc) = base_doc {
+        doc["runs"] = serde_json::Value::Array(combined_runs);
+        serde_json::to_string_pretty(&doc).unwrap_or_default()
+    } else {
+        r#"{"error": "failed to generate SARIF"}"#.to_string()
+    }
 }
 
 /// Escape `|` in markdown table cell content so untrusted SBOM values
@@ -577,15 +604,24 @@ th { background: #313244; color: #89b4fa; font-weight: 600; }
 
 /// Export raw source content to a file.
 ///
-/// Detects XML vs JSON from content prefix and writes to `sbom-source-{label}.{ext}`.
-pub fn export_source_content(content: &str, label: &str) -> ExportResult {
-    let ext = if content.trim_start().starts_with('<') {
-        "xml"
+/// Detects XML vs JSON from content prefix and writes to `sbom-source-{label}.{ext}`
+/// (or expands `template` when `--export-template` is configured).
+pub fn export_source_content(content: &str, label: &str, template: Option<&str>) -> ExportResult {
+    let is_xml = content.trim_start().starts_with('<');
+    let ext = if is_xml { "xml" } else { "json" };
+    let path = if let Some(tmpl) = template {
+        let expanded = expand_template(tmpl, label, &ExportFormat::Json);
+        let base = if is_xml && expanded.ends_with(".json") {
+            format!("{}.xml", &expanded[..expanded.len() - 5])
+        } else if std::path::Path::new(&expanded).extension().is_some() {
+            expanded
+        } else {
+            format!("{expanded}.{ext}")
+        };
+        PathBuf::from(base)
     } else {
-        "json"
+        PathBuf::from(format!("sbom-source-{label}.{ext}"))
     };
-    let filename = format!("sbom-source-{label}.{ext}");
-    let path = PathBuf::from(&filename);
 
     match write_to_file(&path, content) {
         Ok(actual_path) => ExportResult {
@@ -601,9 +637,11 @@ pub fn export_source_content(content: &str, label: &str) -> ExportResult {
     }
 }
 
-/// Escape a value for CSV: double any embedded quotes.
+/// Escape a value for CSV, as the CSV report does: line breaks and control
+/// characters go, a value that a spreadsheet would run as a formula gets a
+/// leading quote, and embedded quotes are doubled.
 fn csv_escape(s: &str) -> String {
-    s.replace('"', "\"\"")
+    crate::reports::escape::sanitize_csv_field(s).replace('"', "\"\"")
 }
 
 /// Export multi-diff (1:N baseline comparison) results to a file.
@@ -643,7 +681,7 @@ fn export_serde_json_only<T: serde::Serialize>(
             message: format!("{command} export supports JSON only — press j"),
         };
     }
-    let content = serde_json::to_string_pretty(result).unwrap_or_default();
+    let content = to_json_with_tool(result).unwrap_or_default();
     match write_to_file(&path, &content) {
         Ok(actual_path) => ExportResult {
             message: format!("Exported to {}", display_path(&actual_path)),
@@ -694,7 +732,7 @@ pub fn export_matrix(
 }
 
 fn matrix_to_json(result: &crate::diff::MatrixResult) -> String {
-    serde_json::to_string_pretty(result).unwrap_or_default()
+    to_json_with_tool(result).unwrap_or_default()
 }
 
 fn matrix_to_csv(result: &crate::diff::MatrixResult) -> String {
@@ -773,7 +811,8 @@ th { background: #313244; color: #89b4fa; font-weight: 600; }
                 } else {
                     "low"
                 };
-                html.push_str(&format!("<td class=\"{class}\">{score:.1}%</td>"));
+                let pct = score * 100.0;
+                html.push_str(&format!("<td class=\"{class}\">{pct:.1}%</td>"));
             }
         }
         html.push_str("</tr>");
@@ -1062,6 +1101,28 @@ mod compliance_export_tests {
             !all.contains("\"COMPLIANT\""),
             "N/A standard must not emit a COMPLIANT row: {all}"
         );
+    }
+
+    /// A finding's element is a component name from the SBOM. The export
+    /// doubled its quotes and nothing else, so a name that starts with `=`
+    /// ran as a formula in the spreadsheet the file was opened in, and a
+    /// line break in it started a new row.
+    #[test]
+    fn csv_keeps_sbom_text_from_running_as_a_formula() {
+        let mut hostile = violation(RULE_ID, ViolationSeverity::Error);
+        hostile.element = Some("=cmd|' /C calc'!A0".to_string());
+        hostile.message = "+1+1\n\"second row\"".to_string();
+        let results = vec![ComplianceResult::new(
+            ComplianceLevel::BsiTr03183_2,
+            vec![hostile],
+        )];
+
+        let csv = compliance_to_csv(&results, 0);
+        let rows: Vec<&str> = csv.lines().collect();
+        assert_eq!(rows.len(), 2, "one header and one row: {csv}");
+        let row = rows[1];
+        assert!(row.contains("\"'=cmd|' /C calc'!A0\""), "{row}");
+        assert!(row.contains("\"'+1+1 \"\"second row\"\"\""), "{row}");
     }
 
     #[test]

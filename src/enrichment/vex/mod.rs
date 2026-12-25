@@ -53,13 +53,18 @@ impl VexEnricher {
     /// components) → OpenVEX (catch-all). Files are processed in order;
     /// later files override earlier entries for the same `(vuln_id, purl)`
     /// key.
+    ///
+    /// # Errors
+    ///
+    /// The first file that cannot be read or parsed, by name
+    /// ([`VexParseError::InFile`]).
     pub fn from_files(paths: &[PathBuf]) -> Result<Self, VexParseError> {
         let mut lookup = HashMap::new();
         let mut vuln_only = HashMap::new();
         let mut documents_loaded = 0;
         let mut statements_parsed = 0;
 
-        for path in paths {
+        let mut load = |path: &PathBuf| -> Result<(), VexParseError> {
             // Auto-detect format by peeking at file content
             let content = std::fs::read_to_string(path)?;
 
@@ -136,6 +141,13 @@ impl VexEnricher {
                     }
                 }
             }
+            Ok(())
+        };
+        for path in paths {
+            load(path).map_err(|source| VexParseError::InFile {
+                path: path.clone(),
+                source: Box::new(source),
+            })?;
         }
 
         Ok(Self {
@@ -157,8 +169,9 @@ impl VexEnricher {
 
     /// Enrich an SBOM by applying VEX status to matching vulnerabilities.
     ///
-    /// Matching priority:
-    /// 1. Exact `(vuln_id, component_purl)` match
+    /// Matching priority, each step tried for the vulnerability's id and
+    /// then for each of its aliases:
+    /// 1. Exact `(vuln_id, component_purl)` match, then `(vuln_id, bom-ref)`
     /// 2. Vuln-only match (no product scope)
     pub fn enrich_sbom(&mut self, sbom: &mut NormalizedSbom) -> VexEnrichmentStats {
         let mut vulns_matched = 0;
@@ -188,18 +201,33 @@ impl VexEnricher {
                     continue;
                 }
 
-                // Try scoped (vuln_id, purl) then (vuln_id, bom-ref) matches,
-                // then the vuln-only (document-wide) fallback.
-                let matched = comp_purl
-                    .as_ref()
-                    .and_then(|purl| self.lookup.get(&(vuln.id.clone(), purl.clone())))
+                // A statement may name the vulnerability by any identifier
+                // the record carries: OSV files an advisory under its GHSA id
+                // and lists the CVE as an alias, while VEX statements usually
+                // name the CVE. Scoped matches, (identifier, purl) then
+                // (identifier, bom-ref), are tried for every identifier
+                // before the document-wide fallback, so a product-scoped
+                // statement found through an alias still outranks an
+                // unscoped one found through the primary id.
+                let scoped = vuln.identifiers().find_map(|identifier| {
+                    comp_purl
+                        .as_ref()
+                        .and_then(|purl| self.lookup.get(&(identifier.to_string(), purl.clone())))
+                        .or_else(|| {
+                            (!comp_bom_ref.is_empty())
+                                .then(|| {
+                                    self.lookup
+                                        .get(&(identifier.to_string(), comp_bom_ref.clone()))
+                                })
+                                .flatten()
+                        })
+                });
+                let matched = scoped
                     .or_else(|| {
-                        (!comp_bom_ref.is_empty())
-                            .then(|| self.lookup.get(&(vuln.id.clone(), comp_bom_ref.clone())))
-                            .flatten()
+                        vuln.identifiers()
+                            .find_map(|identifier| self.vuln_only.get(identifier))
                     })
-                    .cloned()
-                    .or_else(|| self.vuln_only.get(&vuln.id).cloned());
+                    .cloned();
 
                 if let Some(status) = matched {
                     vuln.vex_status = Some(status);
@@ -498,5 +526,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn sbom_with_ghsa_vuln() -> NormalizedSbom {
+        let mut sbom = NormalizedSbom::default();
+        let mut comp = Component::new("lodash".to_string(), "lodash@4.17.11".to_string());
+        comp.identifiers.purl = Some("pkg:npm/lodash@4.17.11".to_string());
+        let mut vuln =
+            VulnerabilityRef::new("GHSA-jf85-cpcp-j695".to_string(), VulnerabilitySource::Osv);
+        vuln.add_alias("CVE-2019-10744");
+        comp.vulnerabilities.push(vuln);
+        sbom.add_component(comp);
+        sbom
+    }
+
+    /// OSV reports the advisory under its GHSA id; the VEX statement names
+    /// the CVE. The statement still applies, because the CVE is an alias.
+    #[test]
+    fn vuln_only_statement_matches_through_an_alias() {
+        let mut vuln_only = HashMap::new();
+        vuln_only.insert(
+            "CVE-2019-10744".to_string(),
+            VexStatus::new(VexState::NotAffected),
+        );
+        let mut enricher = VexEnricher {
+            lookup: HashMap::new(),
+            vuln_only,
+            stats: VexEnrichmentStats::default(),
+        };
+
+        let mut sbom = sbom_with_ghsa_vuln();
+        let stats = enricher.enrich_sbom(&mut sbom);
+        assert_eq!(stats.vulns_matched, 1);
+        let vuln = &sbom.components.values().next().unwrap().vulnerabilities[0];
+        assert_eq!(
+            vuln.vex_status.as_ref().map(|s| &s.status),
+            Some(&VexState::NotAffected)
+        );
+    }
+
+    /// A product-scoped statement found through an alias still outranks a
+    /// document-wide statement found through the primary id.
+    #[test]
+    fn scoped_alias_match_takes_priority_over_vuln_only_id_match() {
+        let mut lookup = HashMap::new();
+        lookup.insert(
+            (
+                "CVE-2019-10744".to_string(),
+                "pkg:npm/lodash@4.17.11".to_string(),
+            ),
+            VexStatus::new(VexState::NotAffected),
+        );
+        let mut vuln_only = HashMap::new();
+        vuln_only.insert(
+            "GHSA-jf85-cpcp-j695".to_string(),
+            VexStatus::new(VexState::Affected),
+        );
+        let mut enricher = VexEnricher {
+            lookup,
+            vuln_only,
+            stats: VexEnrichmentStats::default(),
+        };
+
+        let mut sbom = sbom_with_ghsa_vuln();
+        enricher.enrich_sbom(&mut sbom);
+        let vuln = &sbom.components.values().next().unwrap().vulnerabilities[0];
+        assert_eq!(
+            vuln.vex_status.as_ref().map(|s| &s.status),
+            Some(&VexState::NotAffected)
+        );
     }
 }

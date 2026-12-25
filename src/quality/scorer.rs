@@ -4,6 +4,7 @@
 //! into an overall quality assessment.
 
 use crate::model::{CompletenessDeclaration, NormalizedSbom, SbomFormat};
+use crate::utils::NamedValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,71 +34,67 @@ fn has_non_empty_pointer(raw: Option<&Value>, pointers: &[&str]) -> bool {
         })
 }
 
-/// Returns true if a component is connected to the vulnerability/exploitability
-/// tooling stack: it carries at least one vulnerability reference (which
-/// OSV/KEV/EPSS/VEX enrichment acts on) OR a security/advisory external
-/// reference an analyst can pivot on. This realizes the BSI thesis that an AI
-/// SBOM is only useful when linked to cybersecurity tooling.
-fn ml_has_exploitability_reference(component: &crate::model::Component) -> bool {
-    use crate::model::ExternalRefType;
-    if !component.vulnerabilities.is_empty() {
-        return true;
-    }
-    component.external_refs.iter().any(|r| {
-        matches!(
-            r.ref_type,
-            ExternalRefType::Advisories
-                | ExternalRefType::SecurityContact
-                | ExternalRefType::VulnerabilityAssertion
-                | ExternalRefType::ExploitabilityStatement
-        )
-    })
-}
-
 /// Scoring profile determines weights and thresholds.
 ///
-/// The `#[value(...)]` attributes are the single source of truth for the
-/// CLI spellings of `quality --profile` (help text, parse errors, shell
-/// completions) and for the config file's `compliance.profile` key, which
-/// parses through [`std::str::FromStr`] over the same table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+/// The spellings are in one table, the [`NamedValue`] one below: the config
+/// file's `compliance.profile` key and [`std::str::FromStr`] read it. The
+/// `value(...)` attributes give `quality --profile` the same spellings
+/// (help text, parse errors, shell completions) in a build with the `cli`
+/// feature, and a test holds the two together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[non_exhaustive]
 pub enum ScoringProfile {
     /// Minimal requirements - basic identification
-    #[value(name = "minimal")]
+    #[cfg_attr(feature = "cli", value(name = "minimal"))]
     Minimal,
     /// Standard requirements - recommended for most use cases
-    #[value(name = "standard")]
+    #[cfg_attr(feature = "cli", value(name = "standard"))]
     Standard,
     /// Security-focused - emphasizes vulnerability info and supply chain
-    #[value(name = "security")]
+    #[cfg_attr(feature = "cli", value(name = "security"))]
     Security,
     /// License-focused - emphasizes license compliance
-    #[value(name = "license-compliance", alias = "license")]
+    #[cfg_attr(feature = "cli", value(name = "license-compliance", alias = "license"))]
     LicenseCompliance,
     /// EU Cyber Resilience Act - emphasizes supply chain transparency and security disclosure
-    #[value(name = "cra", alias = "cyber-resilience")]
+    #[cfg_attr(feature = "cli", value(name = "cra", alias = "cyber-resilience"))]
     Cra,
     /// BSI TR-03183-2 v2.1.0 (German national CRA-aligned SBOM technical
     /// guideline). Stricter than CRA on formats and hashes (SHA-512);
     /// uses CRA-style weights.
-    #[value(
-        name = "bsi",
-        alias = "tr-03183",
-        alias = "tr03183",
-        alias = "bsi-tr-03183-2"
+    #[cfg_attr(
+        feature = "cli",
+        value(
+            name = "bsi",
+            alias = "tr-03183",
+            alias = "tr03183",
+            alias = "bsi-tr-03183-2"
+        )
     )]
     BsiTr03183_2,
     /// Comprehensive - all aspects equally weighted
-    #[value(name = "comprehensive", alias = "full")]
+    #[cfg_attr(feature = "cli", value(name = "comprehensive", alias = "full"))]
     Comprehensive,
     /// CBOM - cryptographic BOM focus (algorithm strength, PQC readiness, key/cert lifecycle)
-    #[value(name = "cbom", alias = "cryptographic")]
+    #[cfg_attr(feature = "cli", value(name = "cbom", alias = "cryptographic"))]
     Cbom,
     /// AI/ML readiness - evaluates model-card completeness for machine-learning components
-    #[value(name = "ai-readiness", alias = "ai_readiness")]
+    #[cfg_attr(feature = "cli", value(name = "ai-readiness", alias = "ai_readiness"))]
     AiReadiness,
 }
+
+crate::utils::named_values!(ScoringProfile {
+    Minimal => ["minimal"],
+    Standard => ["standard"],
+    Security => ["security"],
+    LicenseCompliance => ["license-compliance", "license"],
+    Cra => ["cra", "cyber-resilience"],
+    BsiTr03183_2 => ["bsi", "tr-03183", "tr03183", "bsi-tr-03183-2"],
+    Comprehensive => ["comprehensive", "full"],
+    Cbom => ["cbom", "cryptographic"],
+    AiReadiness => ["ai-readiness", "ai_readiness"],
+});
 
 impl std::fmt::Display for ScoringProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -108,23 +105,20 @@ impl std::fmt::Display for ScoringProfile {
 impl std::str::FromStr for ScoringProfile {
     type Err = String;
 
-    /// Case-insensitive parse through the same name/alias table clap uses.
+    /// Case-insensitive parse through the name and alias table.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
-        for variant in <Self as clap::ValueEnum>::value_variants() {
-            if clap::ValueEnum::to_possible_value(variant).is_some_and(|pv| pv.matches(s, true)) {
-                return Ok(*variant);
-            }
-        }
-        Err(format!(
-            "unknown scoring profile '{s}'. Valid values: {}",
-            Self::valid_values()
-        ))
+        Self::from_name(s).ok_or_else(|| {
+            format!(
+                "unknown scoring profile '{s}'. Valid values: {}",
+                Self::valid_values()
+            )
+        })
     }
 }
 
 impl ScoringProfile {
-    /// The canonical CLI spelling (the `#[value(name = ...)]`).
+    /// The canonical CLI spelling: the name of the value.
     #[must_use]
     pub const fn canonical_name(self) -> &'static str {
         match self {
@@ -143,11 +137,7 @@ impl ScoringProfile {
     /// Comma-separated list of every canonical value, for error messages.
     #[must_use]
     pub fn valid_values() -> String {
-        <Self as clap::ValueEnum>::value_variants()
-            .iter()
-            .map(|v| v.canonical_name())
-            .collect::<Vec<_>>()
-            .join(", ")
+        Self::valid_names()
     }
 
     /// Get the compliance level associated with this profile
@@ -163,7 +153,9 @@ impl ScoringProfile {
             // A CBOM is judged on its cryptography, not on package fields
             // (Comprehensive ran only generic package checks).
             Self::Cbom => ComplianceLevel::NistPqc,
-            Self::AiReadiness => ComplianceLevel::Comprehensive,
+            // An AI-BOM is judged on EU AI Act Annex IV readiness, not generic
+            // software-package Comprehensive rules.
+            Self::AiReadiness => ComplianceLevel::EuAiAct,
         }
     }
 
@@ -423,6 +415,30 @@ pub struct AiCheck {
     pub weight: f32,
 }
 
+impl AiCheck {
+    /// Extract `(passed, total)` component counts from `detail` when formatted
+    /// with the standard `"X/Y components passed..."` prefix.
+    #[must_use]
+    pub fn pass_fraction(&self) -> Option<(u32, u32)> {
+        let detail = self.detail.as_deref()?;
+        let fraction = detail.split_whitespace().next()?;
+        let (passed_s, total_s) = fraction.split_once('/')?;
+        let passed = passed_s.parse::<u32>().ok()?;
+        let total = total_s.parse::<u32>().ok()?;
+        (total > 0).then_some((passed.min(total), total))
+    }
+
+    /// Pass rate (`0.0..=100.0`) for this check, reflecting partial multi-model
+    /// pass counts when present and falling back to `100.0` / `0.0`.
+    #[must_use]
+    pub fn pass_rate_pct(&self) -> f32 {
+        if let Some((passed, total)) = self.pass_fraction() {
+            return (passed as f32 / total as f32) * 100.0;
+        }
+        if self.passed { 100.0 } else { 0.0 }
+    }
+}
+
 /// AI/ML model-card completeness metrics (populated only for the `AiReadiness` profile)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -609,14 +625,14 @@ impl QualityScorer {
     /// Art. 14 readiness, SBOM age, EUCC certificate expiry) evaluate against
     /// this instant instead of the wall clock — reproducible CI gates.
     #[must_use]
-    pub fn with_as_of(mut self, as_of: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn with_as_of(mut self, as_of: jiff::Timestamp) -> Self {
         self.compliance = self.compliance.with_as_of(as_of);
         self
     }
 
     /// The evaluation instant: the pinned clock, or the wall clock.
-    fn now(&self) -> chrono::DateTime<chrono::Utc> {
-        self.compliance.as_of().unwrap_or_else(chrono::Utc::now)
+    fn now(&self) -> jiff::Timestamp {
+        self.compliance.as_of().unwrap_or_else(jiff::Timestamp::now)
     }
 
     /// Score an SBOM
@@ -906,7 +922,7 @@ impl QualityScorer {
         ];
 
         // Renormalize the per-check weights so they sum to exactly 1.0. Without
-        // this the literals above total 1.12 and a fully documented model would
+        // this the 11 literals above total 1.24 and a fully documented model would
         // score >100 (before the .min(100.0) clamp), distorting partial scores.
         let weight_sum: f32 = CHECK_DEFS.iter().map(|(_, _, w)| *w).sum();
 
@@ -917,17 +933,32 @@ impl QualityScorer {
         let mut failing_components = vec![0_usize; CHECK_DEFS.len()];
 
         for component in &ml_components {
+            use super::compliance::ai_shared::{
+                declares_training_datasets, has_model_card_ref, is_meaningful_text,
+                ml_has_exploitability_reference,
+            };
             let ml = component.ml_model.as_ref();
             let raw = component.extensions.raw.as_ref();
 
             let results: [bool; 11] = [
-                // AI-001: model card URL
-                ml.and_then(|m| m.model_card_url.as_ref()).is_some(),
-                // AI-002: architecture family
-                ml.and_then(|m| m.architecture_family.as_ref()).is_some(),
+                // AI-001: model card URL — inline modelCard URL OR spec-valid
+                // `model-card` external reference (matching BSI-AI / EU AI Act).
+                ml.and_then(|m| m.model_card_url.as_deref())
+                    .is_some_and(is_meaningful_text)
+                    || has_model_card_ref(component),
+                // AI-002: architecture declared — family or name (matching compliance
+                // evidence and rejecting placeholders like TBD/N/A).
+                ml.is_some_and(|m| {
+                    m.architecture_family
+                        .as_deref()
+                        .is_some_and(is_meaningful_text)
+                        || m.architecture_name
+                            .as_deref()
+                            .is_some_and(is_meaningful_text)
+                }),
                 // AI-003: training datasets — modelParameters.datasets, or
                 // dataset-evidenced components nested under the model.
-                super::compliance::ai_shared::declares_training_datasets(sbom, component),
+                declares_training_datasets(sbom, component),
                 // AI-004: quantitative analysis — typed performance metrics, with
                 // a raw-pointer fallback for SBOMs parsed before typed extraction.
                 ml.is_some_and(|m| !m.performance_metrics.is_empty())
@@ -956,7 +987,7 @@ impl QualityScorer {
                 // AI-006: energy consumption
                 ml.and_then(|m| m.energy_kwh_training).is_some(),
                 // AI-007: use-cases
-                ml.is_some_and(|m| !m.use_cases.is_empty())
+                ml.is_some_and(|m| m.use_cases.iter().any(|u| is_meaningful_text(u)))
                     || has_non_empty_pointer(
                         raw,
                         &[
@@ -965,8 +996,9 @@ impl QualityScorer {
                             "/mlModel/considerations/useCases",
                         ],
                     ),
-                // AI-008: limitations
-                ml.and_then(|m| m.limitations.as_ref()).is_some(),
+                // AI-008: limitations (rejecting empty/placeholder values)
+                ml.and_then(|m| m.limitations.as_deref())
+                    .is_some_and(is_meaningful_text),
                 // AI-009: ethical considerations
                 ml.is_some_and(|m| !m.ethical_considerations.is_empty())
                     || has_non_empty_pointer(
@@ -977,11 +1009,10 @@ impl QualityScorer {
                             "/mlModel/considerations/ethicalConsiderations",
                         ],
                     ),
-                // AI-010: model weight hashes present. Integrity check — a
-                // MachineLearningModel component must carry at least one hash so
-                // its weights can be verified against tampering. Hashes typically
-                // arrive via HuggingFace enrichment (siblings[].lfs.sha256).
-                !component.hashes.is_empty(),
+                // AI-010: model weight hashes present. Integrity check — requires a
+                // plausible NIST-approved digest (SHA-256 or stronger), matching
+                // SBOM-AIBOM-010 and BSI-AI SBOM-BSIAI-MODEL-HASH-ALGO.
+                super::compliance::has_plausible_nist_hash(&component.hashes),
                 // AI-011: exploitability/advisory reference present. The model is
                 // only connected to the cybersecurity tooling stack (OSV/KEV/EPSS
                 // /VEX) when it carries at least one vulnerability reference OR a
@@ -1040,27 +1071,40 @@ impl QualityScorer {
         // Average across all ML components, scaled to 0-100.
         let overall_score = ((total_weighted_score / n as f32) * 100.0).min(100.0);
 
+        // Build recommendations weighted by actual recoverable score impact
+        // (`weight * 100 * affected / n`), assign accurate categories, and sort
+        // by descending impact BEFORE assigning priority tiers (so high-weight
+        // integrity/exploitability checks AI-010/AI-011 are P1/P2, not P4).
         let mut recommendations: Vec<Recommendation> = checks
             .iter()
             .zip(failing_components.iter())
             .filter(|(c, _)| !c.passed)
-            .enumerate()
-            .map(|(i, (chk, &affected_count))| Recommendation {
-                priority: (i as u8 / 3) + 1,
-                category: RecommendationCategory::Completeness,
-                message: format!("[{}] {}", chk.id, chk.name),
-                impact: chk.weight * 100.0,
-                affected_count,
+            .map(|(chk, &affected_count)| {
+                let category = match chk.id.as_str() {
+                    "AI-010" => RecommendationCategory::Integrity,
+                    "AI-011" => RecommendationCategory::Vulnerabilities,
+                    _ => RecommendationCategory::Completeness,
+                };
+                let impact = chk.weight * 100.0 * (affected_count as f32 / n as f32);
+                Recommendation {
+                    priority: 1,
+                    category,
+                    message: format!("[{}] {}", chk.id, chk.name),
+                    impact,
+                    affected_count,
+                }
             })
             .collect();
 
         recommendations.sort_by(|a, b| {
-            a.priority.cmp(&b.priority).then_with(|| {
-                b.impact
-                    .partial_cmp(&a.impact)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            b.impact
+                .partial_cmp(&a.impact)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.message.cmp(&b.message))
         });
+        for (idx, rec) in recommendations.iter_mut().enumerate() {
+            rec.priority = ((idx as u8 / 3) + 1).min(4);
+        }
 
         let metrics = AiReadinessMetrics {
             ml_component_count: n,
@@ -1183,15 +1227,20 @@ impl QualityScorer {
             });
         }
 
+        // The counts the completeness percentages were made from, and the
+        // number they are of. A percentage turned back into a count was one
+        // too many for about one SBOM in nine, and `total_components` counts
+        // the file entries the percentages leave out.
+        let packages = completeness.package_components.max(1) as f32;
+
         // Priority 1: Missing versions (critical for identification)
-        let missing_versions = total_components
-            - ((completeness.components_with_version / 100.0) * total_components as f32) as usize;
+        let missing_versions = completeness.missing_version;
         if missing_versions > 0 {
             recommendations.push(Recommendation {
                 priority: 1,
                 category: RecommendationCategory::Completeness,
                 message: "Add version information to all components".to_string(),
-                impact: (missing_versions as f32 / total_components.max(1) as f32) * 15.0,
+                impact: (missing_versions as f32 / packages) * 15.0,
                 affected_count: missing_versions,
             });
         }
@@ -1393,23 +1442,19 @@ impl QualityScorer {
         }
 
         // Priority 5: Missing supplier information
-        let missing_suppliers = total_components
-            - ((completeness.components_with_supplier / 100.0) * total_components as f32) as usize;
-        if missing_suppliers > 0
-            && (missing_suppliers as f32 / total_components.max(1) as f32) > 0.5
-        {
+        let missing_suppliers = completeness.missing_supplier;
+        if missing_suppliers > 0 && (missing_suppliers as f32 / packages) > 0.5 {
             recommendations.push(Recommendation {
                 priority: 5,
                 category: RecommendationCategory::Completeness,
                 message: "Add supplier information to components".to_string(),
-                impact: (missing_suppliers as f32 / total_components.max(1) as f32) * 8.0,
+                impact: (missing_suppliers as f32 / packages) * 8.0,
                 affected_count: missing_suppliers,
             });
         }
 
         // Priority 5: Missing hashes
-        let missing_hashes = total_components
-            - ((completeness.components_with_hashes / 100.0) * total_components as f32) as usize;
+        let missing_hashes = completeness.missing_hashes;
         if missing_hashes > 0
             && matches!(
                 self.profile,
@@ -1420,7 +1465,7 @@ impl QualityScorer {
                 priority: 5,
                 category: RecommendationCategory::Integrity,
                 message: "Add cryptographic hashes for integrity verification".to_string(),
-                impact: (missing_hashes as f32 / total_components.max(1) as f32) * 5.0,
+                impact: (missing_hashes as f32 / packages) * 5.0,
                 affected_count: missing_hashes,
             });
         }
@@ -1482,16 +1527,15 @@ mod tests {
         // scorer's clock on either side of the boundary must therefore change
         // the embedded compliance verdict — proving `--as-of` reaches the
         // checker instead of it silently using the wall clock.
-        use chrono::{TimeZone, Utc};
         let sbom = NormalizedSbom::default();
-        let score_at = |ts: chrono::DateTime<chrono::Utc>| {
+        let score_at = |ts: jiff::Timestamp| {
             QualityScorer::new(ScoringProfile::Cra)
                 .with_cra_product_class(crate::model::CraProductClass::ImportantClass2)
                 .with_as_of(ts)
                 .score(&sbom)
         };
-        let pre = score_at(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap());
-        let post = score_at(Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap());
+        let pre = score_at(crate::utils::time::utc(2026, 1, 1, 0, 0, 0));
+        let post = score_at(crate::utils::time::utc(2027, 1, 1, 0, 0, 0));
         assert!(
             post.compliance.error_count > pre.compliance.error_count,
             "post-deadline run must escalate Art. 14 findings: pre={} post={}",
@@ -1499,7 +1543,7 @@ mod tests {
             post.compliance.error_count
         );
         // Determinism: the same pinned clock yields the same verdict.
-        let pre2 = score_at(Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap());
+        let pre2 = score_at(crate::utils::time::utc(2026, 1, 1, 0, 0, 0));
         assert_eq!(pre.compliance.error_count, pre2.compliance.error_count);
         assert_eq!(pre.compliance.is_compliant, pre2.compliance.is_compliant);
     }
@@ -1520,7 +1564,7 @@ mod tests {
         );
         assert_eq!(
             ScoringProfile::AiReadiness.compliance_level(),
-            ComplianceLevel::Comprehensive
+            ComplianceLevel::EuAiAct
         );
     }
 
@@ -1582,13 +1626,13 @@ mod tests {
         // Add a weak crypto component (MD5 algorithm)
         let mut comp = Component::new("MD5".to_string(), "md5-ref".to_string());
         comp.component_type = ComponentType::Cryptographic;
-        comp.crypto_properties = Some(
+        comp.crypto_properties = Some(Box::new(
             CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(
                 AlgorithmProperties::new(CryptoPrimitive::Hash)
                     .with_algorithm_family("MD5".to_string())
                     .with_nist_quantum_security_level(0),
             ),
-        );
+        ));
         sbom.components
             .insert(CanonicalId::from_name_version("md5", None), comp);
 
@@ -1616,7 +1660,9 @@ mod tests {
         let mut sbom = NormalizedSbom::default();
         let mut comp = Component::new("tls-cert".to_string(), "cert-ref".to_string());
         comp.component_type = ComponentType::Cryptographic;
-        comp.crypto_properties = Some(CryptoProperties::new(CryptoAssetType::Certificate));
+        comp.crypto_properties = Some(Box::new(CryptoProperties::new(
+            CryptoAssetType::Certificate,
+        )));
         sbom.components
             .insert(CanonicalId::from_name_version("tls-cert", None), comp);
 
@@ -1685,7 +1731,7 @@ mod tests {
         let mut component =
             Component::new(name.to_string(), bom_ref.to_string()).with_version("1.0.0".to_string());
         component.component_type = ComponentType::MachineLearningModel;
-        component.ml_model = Some(ml);
+        component.ml_model = Some(Box::new(ml));
         component.extensions.raw = Some(raw);
         component
     }
@@ -1713,7 +1759,7 @@ mod tests {
         let mut component = Component::new("sentiment-model".to_string(), "ml-1".to_string())
             .with_version("1.0.0".to_string());
         component.component_type = ComponentType::Application;
-        component.ml_model = Some(MlModelInfo::default());
+        component.ml_model = Some(Box::new(MlModelInfo::default()));
         sbom.add_component(component);
 
         let report = QualityScorer::new(ScoringProfile::AiReadiness).score(&sbom);
@@ -2033,6 +2079,91 @@ mod tests {
         assert!(
             !ai011.passed,
             "AI-011 should fail when a model has no exploitability/advisory reference"
+        );
+    }
+
+    #[test]
+    fn test_ai_readiness_unifies_extref_arch_placeholders_nist_hash_and_rec_priority() {
+        use crate::model::{ExternalRefType, ExternalReference, Hash, HashAlgorithm};
+
+        let mut sbom = NormalizedSbom::new(DocumentMetadata::default());
+
+        // Model 1: model-card external ref only (no inline modelCard URL),
+        // architecture_name only, weak MD5 hash (must fail AI-010!), placeholder
+        // limitations "TBD" (must fail AI-008!).
+        let mut m1 = ml_component(
+            "ml-1",
+            "model-1",
+            MlModelInfo {
+                architecture_name: Some("LlamaForCausalLM".to_string()),
+                limitations: Some("TBD".to_string()),
+                use_cases: vec!["N/A".to_string()],
+                ..Default::default()
+            },
+            json!({}),
+        );
+        m1.external_refs.push(ExternalReference {
+            ref_type: ExternalRefType::ModelCard,
+            url: "https://huggingface.co/acme/model-1".to_string(),
+            comment: None,
+            hashes: Vec::new(),
+        });
+        m1.hashes
+            .push(Hash::new(HashAlgorithm::Md5, "a".repeat(32)));
+        sbom.add_component(m1);
+
+        let report = QualityScorer::new(ScoringProfile::AiReadiness).score(&sbom);
+        let metrics = report
+            .ai_readiness_metrics
+            .expect("AI readiness metrics should be present");
+        let check = |id: &str| {
+            metrics
+                .checks
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap_or_else(|| panic!("missing check {id}"))
+                .passed
+        };
+
+        assert!(check("AI-001"), "external model-card ref must pass AI-001");
+        assert!(check("AI-002"), "architecture_name must pass AI-002");
+        assert!(
+            !check("AI-007"),
+            "placeholder use_case 'N/A' must fail AI-007"
+        );
+        assert!(
+            !check("AI-008"),
+            "placeholder limitations 'TBD' must fail AI-008"
+        );
+        assert!(
+            !check("AI-010"),
+            "weak MD5 hash must fail AI-010 (requires SHA-256+)"
+        );
+
+        // Recommendations: AI-010 (Integrity) and AI-011 (Vulnerabilities) carry
+        // weight 0.12 and must be P1/P2 (never buried at P4 behind 0.09 AI-008).
+        let ai010_rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.message.contains("AI-010"))
+            .expect("AI-010 recommendation");
+        assert_eq!(ai010_rec.category, RecommendationCategory::Integrity);
+        assert!(
+            ai010_rec.priority <= 2,
+            "AI-010 priority should be P1/P2, got P{}",
+            ai010_rec.priority
+        );
+
+        let ai011_rec = report
+            .recommendations
+            .iter()
+            .find(|r| r.message.contains("AI-011"))
+            .expect("AI-011 recommendation");
+        assert_eq!(ai011_rec.category, RecommendationCategory::Vulnerabilities);
+        assert!(
+            ai011_rec.priority <= 2,
+            "AI-011 priority should be P1/P2, got P{}",
+            ai011_rec.priority
         );
     }
 }

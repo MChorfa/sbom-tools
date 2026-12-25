@@ -312,13 +312,17 @@ fn render_dependency_tree(
         } else {
             Style::default().fg(depth_color)
         };
+        let limit = inner_area.x + inner_area.width;
         for ch in display_name.chars() {
-            let w = UnicodeWidthChar::width(ch).unwrap_or(1);
-            if x + w as u16 <= inner_area.x + inner_area.width {
-                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                    cell.set_char(ch).set_style(name_style);
-                }
-                x += w as u16;
+            if !crate::tui::shared::text::write_cell_char(
+                frame.buffer_mut(),
+                &mut x,
+                y,
+                limit,
+                ch,
+                name_style,
+            ) {
+                break;
             }
         }
 
@@ -330,12 +334,15 @@ fn render_dependency_tree(
                 Style::default().fg(scheme.info)
             };
             for ch in rel_tag.chars() {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(1);
-                if x + w as u16 <= inner_area.x + inner_area.width {
-                    if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-                        cell.set_char(ch).set_style(tag_style);
-                    }
-                    x += w as u16;
+                if !crate::tui::shared::text::write_cell_char(
+                    frame.buffer_mut(),
+                    &mut x,
+                    y,
+                    limit,
+                    ch,
+                    tag_style,
+                ) {
+                    break;
                 }
             }
         }
@@ -909,15 +916,7 @@ fn render_dependency_stats(
 
             // Line 4: Hash (best available, truncated)
             if let Some(hash) = comp.hashes.first() {
-                let hash_display = if hash.value.len() > 16 {
-                    format!(
-                        "{}...{}",
-                        &hash.value[..8],
-                        &hash.value[hash.value.len() - 8..]
-                    )
-                } else {
-                    hash.value.clone()
-                };
+                let hash_display = crate::tui::shared::shorten_hash(&hash.value, 8, 8);
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("{}: ", hash.algorithm),

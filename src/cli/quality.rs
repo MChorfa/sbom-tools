@@ -25,7 +25,10 @@ pub const QUALITY_OUTPUT_FORMATS: &[ReportFormat] = &[
 /// Quality command configuration
 pub struct QualityConfig {
     pub sbom_path: PathBuf,
-    pub profile: ScoringProfile,
+    /// The scoring profile named for the run (`--profile`, or the config
+    /// file's `compliance.profile`). `None` scores a CBOM with the `cbom`
+    /// profile and anything else with `standard`.
+    pub profile: Option<ScoringProfile>,
     pub output: ReportFormat,
     pub output_file: Option<PathBuf>,
     pub show_recommendations: bool,
@@ -50,6 +53,7 @@ pub struct QualityConfig {
     /// Enrichment configuration (OSV / KEV / EOL / staleness / VEX). When any
     /// source is enabled the SBOM is enriched before scoring so the
     /// Lifecycle / `VulnDocs` categories reflect live data.
+    #[cfg_attr(not(feature = "enrichment"), allow(dead_code))]
     pub enrichment: EnrichmentConfig,
     /// Directory the SBOM path in `-o sarif` output is relative to
     /// (`--sarif-base`); the SBOM's repository root when `None`.
@@ -81,7 +85,7 @@ pub struct QualityConfig {
 #[allow(clippy::too_many_arguments)]
 pub fn run_quality(
     sbom_path: PathBuf,
-    profile: ScoringProfile,
+    profile: Option<ScoringProfile>,
     output: ReportFormat,
     output_file: Option<PathBuf>,
     show_recommendations: bool,
@@ -123,6 +127,18 @@ pub fn run_quality(
     run_quality_impl(config)
 }
 
+/// The profile of a run that names none: `cbom` for a CBOM, `standard`
+/// otherwise. The `standard` profile grades package fields (a version, a
+/// supplier, a license, a hash) that a cryptographic asset cannot have, and
+/// runs no cryptographic check, so its score says little about a CBOM.
+fn default_profile(sbom: &crate::model::NormalizedSbom) -> ScoringProfile {
+    if crate::model::BomProfile::detect(sbom) == crate::model::BomProfile::Cbom {
+        ScoringProfile::Cbom
+    } else {
+        ScoringProfile::Standard
+    }
+}
+
 fn run_quality_impl(config: QualityConfig) -> Result<i32> {
     super::ensure_output_format_supported("quality", config.output, QUALITY_OUTPUT_FORMATS)?;
     super::check_sarif_flags(
@@ -143,35 +159,30 @@ fn run_quality_impl(config: QualityConfig) -> Result<i32> {
         config.pqc,
         &config.rules,
     )?;
-    compliance.warn_on_unmatched_rules(
-        &[config.profile.compliance_level()],
-        "the profile's compliance checks",
-    );
-
-    #[cfg_attr(not(feature = "enrichment"), allow(unused_mut))]
     let mut parsed = parse_sbom_with_context(&config.sbom_path, false)?;
 
     // Enrich before scoring so Lifecycle (staleness/EOL) and VulnDocs (OSV/KEV)
     // categories reflect live data rather than only the static SBOM contents.
-    #[cfg(feature = "enrichment")]
-    {
-        let any_enrichment = config.enrichment.enabled
-            || config.enrichment.enable_eol
-            || config.enrichment.enable_kev
-            || config.enrichment.enable_epss
-            || config.enrichment.enable_staleness
-            || config.enrichment.enable_huggingface
-            || !config.enrichment.vex_paths.is_empty();
-        if any_enrichment {
-            let stats =
-                crate::pipeline::enrich_sbom_full(parsed.sbom_mut(), &config.enrichment, false);
-            for warning in &stats.warnings {
-                tracing::warn!("{warning}");
-            }
+    // A build without the `enrichment` feature runs no source and says so:
+    // the score is then of the SBOM as it was read.
+    if config.enrichment.any_source() {
+        let stats = crate::pipeline::enrich_sbom_full(parsed.sbom_mut(), &config.enrichment, false);
+        super::warn_enrichment_unavailable(&stats);
+        super::require_vex_documents(&config.enrichment, &[&stats])?;
+        #[cfg(feature = "enrichment")]
+        for warning in &stats.warnings {
+            tracing::warn!("{warning}");
         }
     }
 
-    let profile = config.profile;
+    // The profile named for the run, else the one the document calls for.
+    let profile = config
+        .profile
+        .unwrap_or_else(|| default_profile(parsed.sbom()));
+    compliance.warn_on_unmatched_rules(
+        &[profile.compliance_level()],
+        "the profile's compliance checks",
+    );
 
     tracing::info!("Running quality assessment with {:?} profile", profile);
 
@@ -213,7 +224,7 @@ fn run_quality_impl(config: QualityConfig) -> Result<i32> {
         }
         ReportFormat::SbomqsJson => crate::reports::sbomqs_compat::render_json(&sbomqs_input),
         _ => {
-            let sbomqs_table = (config.profile != ScoringProfile::AiReadiness)
+            let sbomqs_table = (profile != ScoringProfile::AiReadiness)
                 .then(|| crate::reports::sbomqs_compat::render_summary_table(&sbomqs_input));
             format_quality_report(&report, &config, sbomqs_table.as_deref())
         }
@@ -222,6 +233,22 @@ fn run_quality_impl(config: QualityConfig) -> Result<i32> {
     // Write output
     let output_target = OutputTarget::from_option(config.output_file);
     write_output(&output_text, &output_target, false)?;
+
+    // Helpful hint when running the default `standard` profile on a detected
+    // AI-BOM (in the log, so stdout/piped reports remain untouched and a quiet
+    // run does not show it).
+    if profile == ScoringProfile::Standard
+        && !matches!(
+            config.output,
+            ReportFormat::Json | ReportFormat::Sarif | ReportFormat::SbomqsJson
+        )
+        && crate::model::BomProfile::detect(parsed.sbom()) == crate::model::BomProfile::AiBom
+    {
+        tracing::info!(
+            "Tip: detected AI-BOM — re-run with '--profile ai-readiness' for ML model-card \
+             and weight-hash scoring."
+        );
+    }
 
     // An N/A AI-readiness report (no ML components) has no meaningful score
     // and no rendered compliance verdict (text and SARIF both show "N/A"),
@@ -236,10 +263,12 @@ fn run_quality_impl(config: QualityConfig) -> Result<i32> {
         && !ai_not_applicable
         && report.overall_score < threshold
     {
-        tracing::error!(
-            "Quality score {:.1} is below minimum threshold {:.1}",
-            report.overall_score,
-            threshold
+        super::gates::say(
+            "Quality gate",
+            &format!(
+                "the score {:.1} is below the minimum of {threshold:.1}",
+                report.overall_score
+            ),
         );
         return Ok(exit_codes::QUALITY_BELOW_THRESHOLD);
     }
@@ -255,10 +284,13 @@ fn run_quality_impl(config: QualityConfig) -> Result<i32> {
         && report.compliance.is_applicable()
         && !report.compliance.is_compliant
     {
-        tracing::error!(
-            "SBOM is non-compliant with {} ({} error(s))",
-            report.compliance.level.name(),
-            report.compliance.error_count
+        super::gates::say(
+            "Compliance gate",
+            &format!(
+                "{} in {}",
+                super::gates::plural(report.compliance.error_count, "error", "errors"),
+                report.compliance.level.name()
+            ),
         );
         return Ok(exit_codes::COMPLIANCE_ERRORS);
     }
@@ -287,7 +319,7 @@ fn format_quality_sarif(
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy(),
-            &config.profile.to_string(),
+            &report.profile.to_string(),
             score,
             grade,
             options,
@@ -308,7 +340,7 @@ fn format_quality_sarif(
             .file_name()
             .unwrap_or_default()
             .to_string_lossy(),
-        &config.profile.to_string(),
+        &report.profile.to_string(),
         options,
     )
     .unwrap_or_else(|_| {
@@ -327,7 +359,10 @@ fn format_quality_report(
     sbomqs_table: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
-    let use_color = !config.no_color && std::env::var("NO_COLOR").is_err();
+    // Only on a terminal, like every other report: the escape codes went into
+    // pipes and files too.
+    let use_color =
+        OutputTarget::from_option(config.output_file.clone()).use_color(config.no_color);
 
     // AI-readiness uses a dedicated report layout (per-check pass/fail, not the
     // standard 8 category scores).
@@ -349,7 +384,7 @@ fn format_quality_report(
 
     // Header
     lines.push(format!("SBOM Quality Report: {}", report_file_name(config)));
-    lines.push(format!("Profile: {}", config.profile));
+    lines.push(format!("Profile: {}", report.profile));
     lines.push(String::new());
 
     // Overall score
@@ -545,7 +580,7 @@ fn format_ai_readiness_report(
     let reset = if use_color { "\x1b[0m" } else { "" };
 
     lines.push(format!("SBOM Quality Report: {}", report_file_name(config)));
-    lines.push(format!("Profile: {}", config.profile));
+    lines.push(format!("Profile: {}", report.profile));
     lines.push(String::new());
 
     if metrics.is_not_applicable() {
@@ -617,6 +652,26 @@ fn format_ai_readiness_report(
         }
         lines.push(String::new());
     }
+
+    // Surface the embedded compliance verdict (EU AI Act Annex IV readiness)
+    // so `--fail-on-noncompliant` never gates on a hidden result.
+    let (comp_status, comp_color) = if !report.compliance.is_applicable() {
+        ("N/A", if use_color { "\x1b[33m" } else { "" })
+    } else if report.compliance.is_compliant {
+        ("COMPLIANT", if use_color { "\x1b[32m" } else { "" })
+    } else {
+        ("NON-COMPLIANT", if use_color { "\x1b[31m" } else { "" })
+    };
+    lines.push(format!(
+        "Compliance ({}): {}{}{} ({} errors, {} warnings)",
+        report.compliance.level.name(),
+        comp_color,
+        comp_status,
+        reset,
+        report.compliance.error_count,
+        report.compliance.warning_count
+    ));
+    lines.push(String::new());
 
     lines.join("\n")
 }
@@ -691,7 +746,7 @@ mod tests {
         ] {
             let err = run_quality(
                 PathBuf::from("/nonexistent/never-read.cdx.json"),
-                ScoringProfile::Standard,
+                Some(ScoringProfile::Standard),
                 format,
                 None,
                 false,
@@ -736,7 +791,7 @@ mod tests {
         let out_path = dir.path().join("out.json");
         let code = run_quality(
             sbom_path,
-            ScoringProfile::Standard,
+            Some(ScoringProfile::Standard),
             ReportFormat::SbomqsJson,
             Some(out_path.clone()),
             false,
@@ -783,7 +838,7 @@ mod tests {
         let out_path = dir.path().join("out.txt");
         let code = run_quality(
             sbom_path,
-            ScoringProfile::Standard,
+            Some(ScoringProfile::Standard),
             ReportFormat::Summary,
             Some(out_path.clone()),
             false,
@@ -825,7 +880,7 @@ mod tests {
         .unwrap();
         let err = run_quality(
             sbom_path,
-            ScoringProfile::Cra,
+            Some(ScoringProfile::Cra),
             ReportFormat::Summary,
             None,
             false,
@@ -866,7 +921,7 @@ mod tests {
         let sbom_path = write_minimal_sbom(dir.path());
         let code = run_quality(
             sbom_path,
-            ScoringProfile::AiReadiness,
+            Some(ScoringProfile::AiReadiness),
             ReportFormat::Summary,
             Some(dir.path().join("out.txt")),
             false,
@@ -900,7 +955,7 @@ mod tests {
         let sbom_path = write_minimal_sbom(dir.path());
         let code = run_quality(
             sbom_path,
-            ScoringProfile::Cra,
+            Some(ScoringProfile::Cra),
             ReportFormat::Summary,
             Some(dir.path().join("out.txt")),
             false,
@@ -930,7 +985,7 @@ mod tests {
         let sbom_path = write_minimal_sbom(dir.path());
         let err = run_quality(
             sbom_path,
-            ScoringProfile::Cra,
+            Some(ScoringProfile::Cra),
             ReportFormat::Summary,
             None,
             false,
@@ -961,7 +1016,7 @@ mod tests {
     fn invalid_as_of_is_a_hard_error_before_reading_the_sbom() {
         let err = run_quality(
             PathBuf::from("/nonexistent/never-read.cdx.json"),
-            ScoringProfile::Cra,
+            Some(ScoringProfile::Cra),
             ReportFormat::Summary,
             None,
             false,
@@ -998,7 +1053,7 @@ mod tests {
         std::fs::write(dir.path().join("app.cra.json"), "{ not json").unwrap();
         let err = run_quality(
             sbom_path,
-            ScoringProfile::Cra,
+            Some(ScoringProfile::Cra),
             ReportFormat::Json,
             Some(dir.path().join("out.json")),
             false,
@@ -1026,7 +1081,7 @@ mod tests {
     fn ai_config(output: ReportFormat, min_score: Option<f32>) -> QualityConfig {
         QualityConfig {
             sbom_path: PathBuf::from("model.cdx.json"),
-            profile: ScoringProfile::AiReadiness,
+            profile: Some(ScoringProfile::AiReadiness),
             output,
             output_file: None,
             show_recommendations: true,
@@ -1051,7 +1106,7 @@ mod tests {
         let mut component = Component::new("bert-base".to_string(), "ml-model-1".to_string())
             .with_version("1.0.0".to_string());
         component.component_type = ComponentType::MachineLearningModel;
-        component.ml_model = Some(MlModelInfo {
+        component.ml_model = Some(Box::new(MlModelInfo {
             architecture_family: Some("transformer".to_string()),
             training_datasets: vec![crate::model::DatasetRef {
                 reference: None,
@@ -1062,7 +1117,7 @@ mod tests {
             model_card_url: Some("https://example.test/model-card".to_string()),
             limitations: Some("Only validated for English text".to_string()),
             ..MlModelInfo::default()
-        });
+        }));
         // A weight hash satisfies the AI-010 integrity check.
         component.hashes.push(crate::model::Hash::new(
             crate::model::HashAlgorithm::Sha256,
@@ -1126,7 +1181,7 @@ mod tests {
         let sbom = NormalizedSbom::new(DocumentMetadata::default());
         let report = QualityScorer::new(ScoringProfile::Cra).score(&sbom);
         let mut config = ai_config(ReportFormat::Sarif, None);
-        config.profile = ScoringProfile::Cra;
+        config.profile = Some(ScoringProfile::Cra);
         let out = format_quality_sarif(&report, &config, &crate::reports::SarifOptions::new());
         let value: serde_json::Value = serde_json::from_str(&out).expect("valid SARIF JSON");
         let run = &value["runs"][0];

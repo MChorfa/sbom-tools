@@ -6,7 +6,7 @@
 
 use crate::tui::app_states::sidebyside::{AlignmentMode, SideBySideState};
 use crate::tui::traits::{EventResult, Shortcut, ViewContext, ViewState};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Status hint shown when a row-cursor action is pressed in Grouped mode,
 /// which has no row selection.
@@ -250,10 +250,6 @@ impl ViewState for SideBySideView {
         }
     }
 
-    fn handle_mouse(&mut self, _mouse: MouseEvent, _ctx: &mut ViewContext) -> EventResult {
-        EventResult::Ignored
-    }
-
     fn title(&self) -> &'static str {
         "Side-by-Side"
     }
@@ -271,6 +267,10 @@ impl ViewState for SideBySideView {
             Shortcut::new("A/r/m", "Toggle added/removed/modified"),
             Shortcut::new("x", "Show all changes"),
         ]
+    }
+
+    fn has_modal(&self) -> bool {
+        self.inner.show_detail_modal
     }
 }
 

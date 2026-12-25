@@ -5,7 +5,7 @@ use super::app::{
     VulnChangeType,
 };
 use super::events::{Event, EventHandler, handle_key_event, handle_mouse_event};
-use super::theme::{FooterHints, colors, render_footer_hints, set_theme};
+use super::theme::{FooterHints, colors, set_theme};
 use super::views;
 use super::widgets::{
     MIN_HEIGHT, MIN_WIDTH, check_terminal_size, render_mode_indicator, render_size_warning,
@@ -41,7 +41,7 @@ pub fn run_tui(app: &mut App, no_color: bool) -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     // Event handler
-    let events = EventHandler::default();
+    let events = EventHandler;
 
     // Main loop
     loop {
@@ -133,12 +133,13 @@ fn render(frame: &mut Frame, app: &mut App) {
         AppMode::Diff => {}
     }
 
-    // Main layout: header, tabs, content, status bar, footer
+    // Main layout: compact 1-line header + 2-line tab bar (text + bottom rule),
+    // reclaiming 2 rows of vertical breathing room on every terminal size.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Header
-            Constraint::Length(3), // Tabs
+            Constraint::Length(1), // Header
+            Constraint::Length(2), // Tabs + bottom rule
             Constraint::Min(10),   // Content
             Constraint::Length(1), // Status bar
             Constraint::Length(1), // Footer
@@ -151,42 +152,37 @@ fn render(frame: &mut Frame, app: &mut App) {
     // Render tabs with shortcuts
     render_tabs(frame, chunks[1], app);
 
-    // Record the side-by-side panel viewport height before the read-only
-    // RenderContext is built: content area minus context bar (2) and panel
-    // borders (2). The scroll clamp keeps the selected row inside this window.
-    if app.active_tab == TabKind::SideBySide {
-        let rows = chunks[2].height.saturating_sub(4) as usize;
-        app.side_by_side_state_mut().set_viewport_rows(rows);
+    // What depends on the size of the content area is brought up to date
+    // before the read-only RenderContext is built.
+    match app.active_tab {
+        // The side-by-side panel viewport height: content area minus context
+        // bar (2) and panel borders (2). The scroll clamp keeps the selected
+        // row inside this window.
+        TabKind::SideBySide => {
+            let rows = chunks[2].height.saturating_sub(4) as usize;
+            app.side_by_side_state_mut().set_viewport_rows(rows);
+        }
+        // The Source panels' row lists, selections and scroll positions.
+        TabKind::Source => views::prepare_source(chunks[2], app.source_state_mut()),
+        _ => {}
     }
 
-    // Render content based on active tab.
-    // Migrated tabs use RenderContext (read-only); unmigrated tabs still use &mut App.
-    match app.active_tab {
-        // --- Migrated to RenderContext ---
-        TabKind::Summary
-        | TabKind::Quality
-        | TabKind::GraphChanges
-        | TabKind::Compliance
-        | TabKind::Components
-        | TabKind::Licenses
-        | TabKind::SideBySide
-        | TabKind::Dependencies
-        | TabKind::Vulnerabilities => {
-            let ctx = super::render_context::RenderContext::from_app(app);
-            match app.active_tab {
-                TabKind::Summary => views::render_summary(frame, chunks[2], &ctx),
-                TabKind::Quality => views::render_quality(frame, chunks[2], &ctx),
-                TabKind::GraphChanges => views::render_graph_changes(frame, chunks[2], &ctx),
-                TabKind::Compliance => views::render_diff_compliance(frame, chunks[2], &ctx),
-                TabKind::Components => views::render_components(frame, chunks[2], &ctx),
-                TabKind::Licenses => views::render_licenses(frame, chunks[2], &ctx),
-                TabKind::SideBySide => views::render_sidebyside(frame, chunks[2], &ctx),
-                TabKind::Dependencies => views::render_dependencies(frame, chunks[2], &ctx),
-                TabKind::Vulnerabilities => views::render_vulnerabilities(frame, chunks[2], &ctx),
-                _ => unreachable!(),
-            }
+    // Render content based on active tab. Every tab draws from the
+    // read-only RenderContext.
+    {
+        let ctx = super::render_context::RenderContext::from_app(app);
+        match app.active_tab {
+            TabKind::Summary => views::render_summary(frame, chunks[2], &ctx),
+            TabKind::Quality => views::render_quality(frame, chunks[2], &ctx),
+            TabKind::GraphChanges => views::render_graph_changes(frame, chunks[2], &ctx),
+            TabKind::Compliance => views::render_diff_compliance(frame, chunks[2], &ctx),
+            TabKind::Components => views::render_components(frame, chunks[2], &ctx),
+            TabKind::Licenses => views::render_licenses(frame, chunks[2], &ctx),
+            TabKind::SideBySide => views::render_sidebyside(frame, chunks[2], &ctx),
+            TabKind::Dependencies => views::render_dependencies(frame, chunks[2], &ctx),
+            TabKind::Vulnerabilities => views::render_vulnerabilities(frame, chunks[2], &ctx),
+            TabKind::Source => views::render_source(frame, chunks[2], ctx.source),
         }
-        TabKind::Source => views::render_source(frame, chunks[2], app.source_state_mut()),
     }
 
     // Render status bar
@@ -276,6 +272,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         AppMode::Matrix => ("matrix", "Matrix Comparison".to_string()),
     };
 
+    #[cfg_attr(not(feature = "enrichment"), allow(unused_mut))]
     let mut spans = vec![
         Span::styled("sbom-tools", Style::default().fg(colors().primary).bold()),
         Span::styled(" ", Style::default()),
@@ -283,6 +280,27 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         Span::styled(" │ ", Style::default().fg(colors().muted)),
         Span::styled(subtitle, Style::default().fg(colors().text)),
     ];
+
+    // Surface [CBOM] / [AI-BOM] profile identity in Diff header (matching ViewApp).
+    if app.mode == AppMode::Diff {
+        use crate::quality::ScoringProfile;
+        let profile_badge = match (
+            app.data.old_quality.as_ref().map(|q| q.profile),
+            app.data.new_quality.as_ref().map(|q| q.profile),
+        ) {
+            (Some(ScoringProfile::Cbom), _) | (_, Some(ScoringProfile::Cbom)) => {
+                Some(("[CBOM]", colors().primary))
+            }
+            (Some(ScoringProfile::AiReadiness), _) | (_, Some(ScoringProfile::AiReadiness)) => {
+                Some(("[AI-BOM]", colors().accent))
+            }
+            _ => None,
+        };
+        if let Some((label, color)) = profile_badge {
+            spans.push(Span::styled(" │ ", Style::default().fg(colors().muted)));
+            spans.push(Span::styled(label, Style::default().fg(color).bold()));
+        }
+    }
 
     // Enrichment status indicator (item 1.6)
     #[cfg(feature = "enrichment")]
@@ -369,8 +387,6 @@ pub(crate) fn diff_tab_label(key: &str, title: &str) -> String {
 }
 
 fn render_tabs(frame: &mut Frame, area: Rect, app: &mut App) {
-    use unicode_width::UnicodeWidthStr;
-
     let tabs_data = diff_tab_entries(app);
 
     // Derive selection from the actual entry order (handles the variable
@@ -380,57 +396,11 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &mut App) {
         .position(|(kind, _, _)| *kind == app.active_tab)
         .unwrap_or(0);
 
-    // Window the entries against the real width. The ratatui Tabs widget
-    // truncated silently, hiding half the tabs at 80 cols with no indicator.
-    let widths: Vec<u16> = tabs_data
+    let pairs: Vec<(String, &str)> = tabs_data
         .iter()
-        .map(|(_, key, title)| UnicodeWidthStr::width(diff_tab_label(key, title).as_str()) as u16)
+        .map(|(_, key, title)| ((*key).to_string(), *title))
         .collect();
-    let window = crate::tui::shared::tab_window(&widths, 3, selected_idx, area.width);
-    app.tab_window = window;
-
-    let mut spans: Vec<Span> = Vec::new();
-    if window.clipped_left {
-        spans.push(Span::styled(
-            "\u{ab} ",
-            Style::default().fg(colors().accent).bold(),
-        ));
-    }
-    for (i, (kind, key, title)) in tabs_data[window.start..window.end].iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(
-                " \u{2502} ",
-                Style::default().fg(colors().muted),
-            ));
-        }
-        let is_active = *kind == app.active_tab;
-        let key_style = if is_active {
-            Style::default().fg(colors().accent).bold()
-        } else {
-            Style::default().fg(colors().muted)
-        };
-        let title_style = if is_active {
-            Style::default().fg(colors().accent).bold()
-        } else {
-            Style::default().fg(colors().text_muted)
-        };
-        spans.push(Span::styled(format!("[{key}]"), key_style));
-        spans.push(Span::styled(format!(" {title} "), title_style));
-    }
-    if window.clipped_right {
-        spans.push(Span::styled(
-            " \u{bb}",
-            Style::default().fg(colors().accent).bold(),
-        ));
-    }
-
-    let tabs = Paragraph::new(Line::from(spans)).block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(colors().border)),
-    );
-
-    frame.render_widget(tabs, area);
+    app.tab_window = crate::tui::shared::render_windowed_tab_bar(frame, area, &pairs, selected_idx);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
@@ -470,6 +440,18 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map_or(0, crate::model::NormalizedSbom::component_count);
 
+    let is_cbom_diff = app.mode == AppMode::Diff
+        && (app
+            .data
+            .old_quality
+            .as_ref()
+            .is_some_and(|q| q.profile == crate::quality::ScoringProfile::Cbom)
+            || app
+                .data
+                .new_quality
+                .as_ref()
+                .is_some_and(|q| q.profile == crate::quality::ScoringProfile::Cbom));
+
     let mut spans = vec![
         Span::styled(" Components: ", Style::default().fg(colors().text_muted)),
         Span::styled(
@@ -482,17 +464,59 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
             change_count.to_string(),
             Style::default().fg(colors().primary).bold(),
         ),
-        Span::styled(" │ ", Style::default().fg(colors().muted)),
-        Span::styled("New vulns: ", Style::default().fg(colors().text_muted)),
-        Span::styled(
-            vuln_count.to_string(),
-            if vuln_count > 0 {
-                Style::default().fg(colors().error).bold()
-            } else {
-                Style::default().fg(colors().success)
-            },
-        ),
     ];
+
+    if is_cbom_diff && vuln_count == 0 {
+        if let (Some(old_m), Some(new_m)) = (
+            app.data.old_crypto_metrics.as_ref(),
+            app.data.new_crypto_metrics.as_ref(),
+        ) {
+            let fmt_q = |m: &crate::quality::CryptographyMetrics| {
+                m.quantum_readiness_score()
+                    .map_or_else(|| "n/a".to_string(), |q| format!("{q:.0}%"))
+            };
+            let q_color = match (
+                old_m.quantum_readiness_score(),
+                new_m.quantum_readiness_score(),
+            ) {
+                (Some(o), Some(n)) if n > o => colors().success,
+                (Some(o), Some(n)) if n < o => colors().error,
+                (_, Some(n)) if n >= 80.0 => colors().success,
+                (_, Some(n)) if n >= 40.0 => colors().warning,
+                (_, Some(_)) => colors().error,
+                _ => colors().text_muted,
+            };
+            spans.push(Span::styled(" │ ", Style::default().fg(colors().muted)));
+            spans.push(Span::styled(
+                "Quantum: ",
+                Style::default().fg(colors().text_muted),
+            ));
+            spans.push(Span::styled(
+                format!("{}\u{2192}{}", fmt_q(old_m), fmt_q(new_m)),
+                Style::default().fg(q_color).bold(),
+            ));
+            if new_m.weak_algorithm_count > 0 {
+                spans.push(Span::styled(" │ ", Style::default().fg(colors().muted)));
+                spans.push(Span::styled(
+                    format!("Weak: {}", new_m.weak_algorithm_count),
+                    Style::default().fg(colors().critical).bold(),
+                ));
+            }
+        }
+    } else {
+        spans.extend([
+            Span::styled(" │ ", Style::default().fg(colors().muted)),
+            Span::styled("New vulns: ", Style::default().fg(colors().text_muted)),
+            Span::styled(
+                vuln_count.to_string(),
+                if vuln_count > 0 {
+                    Style::default().fg(colors().error).bold()
+                } else {
+                    Style::default().fg(colors().success)
+                },
+            ),
+        ]);
+    }
 
     if critical_count > 0 {
         spans.push(Span::styled(
@@ -546,19 +570,6 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    // Show status message if set, otherwise show tab-specific hints
-    if let Some(ref msg) = app.status_message {
-        let status_line = Line::from(vec![
-            Span::styled("ℹ ", Style::default().fg(colors().accent)),
-            Span::styled(msg.as_str(), Style::default().fg(colors().accent).bold()),
-        ]);
-        let footer = Paragraph::new(status_line)
-            .alignment(Alignment::Center)
-            .style(Style::default());
-        frame.render_widget(footer, area);
-        return;
-    }
-
     // Tab-specific hints come from the active tab's ViewState::shortcuts()
     // primaries — the same source that feeds the ?/K overlay, so the footer
     // and the help surface can no longer drift.
@@ -591,54 +602,18 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
     hints.extend(FooterHints::global());
 
-    // Budget the row: reserve the yank preview's width, keep the global
-    // ?/q tail intact by dropping tab-specific hints (marked with a leading
-    // ellipsis), and sacrifice the yank preview before the globals.
-    let yank_text = super::events::get_yank_text(app);
-    let yank_suffix = yank_text.map(|t| {
-        if t.len() > 30 {
-            let end = super::shared::floor_char_boundary(&t, 27);
-            format!("{}...", &t[..end])
-        } else {
-            t
-        }
-    });
-    let yank_width = yank_suffix.as_ref().map_or(0, |t| {
-        use unicode_width::UnicodeWidthStr;
-        // " [y] copy " + text
-        10 + UnicodeWidthStr::width(t.as_str()) as u16
-    });
-
-    let (mut kept, mut elided) =
-        crate::tui::theme::fit_footer_hints(&hints, area.width.saturating_sub(yank_width));
-    // If even the surviving hints plus the yank preview overflow, drop the
-    // yank FIRST and re-offer its width to the tab-specific hints.
-    let elision_w = if elided { 2 } else { 0 };
-    let yank_suffix =
-        if crate::tui::theme::footer_hints_width(&kept) + elision_w + yank_width > area.width {
-            let refit = crate::tui::theme::fit_footer_hints(&hints, area.width);
-            kept = refit.0;
-            elided = refit.1;
-            None
-        } else {
-            yank_suffix
-        };
-    let mut footer_spans = render_footer_hints(&kept, elided);
-
-    if let Some(truncated) = yank_suffix {
-        footer_spans.push(Span::styled(" ", Style::default()));
-        footer_spans.push(Span::styled("[y]", Style::default().fg(colors().accent)));
-        footer_spans.push(Span::styled(
-            format!(" copy {truncated}"),
-            Style::default().fg(colors().text_muted),
-        ));
-    }
-
-    let footer = Paragraph::new(Line::from(footer_spans))
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(colors().text_muted));
-
-    frame.render_widget(footer, area);
+    let yank_text = app
+        .status_message
+        .is_none()
+        .then(|| super::events::get_yank_text(app))
+        .flatten();
+    crate::tui::shared::render_budgeted_footer(
+        frame,
+        area,
+        app.status_message.as_deref(),
+        &hints,
+        yank_text,
+    );
 }
 
 fn render_search_overlay(frame: &mut Frame, area: Rect, search_state: &DiffSearchState) {
@@ -704,11 +679,23 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, search_state: &DiffSearc
         )]));
     }
 
-    // Results
+    // Results (scroll window follows selection across all up-to-50 results)
     if !search_state.results.is_empty() {
         lines.push(Line::from(""));
 
-        for (i, result) in search_state.results.iter().take(10).enumerate() {
+        let max_visible = 10usize;
+        let scroll = search_state
+            .selected
+            .saturating_sub(max_visible.saturating_sub(1));
+
+        for (offset, result) in search_state
+            .results
+            .iter()
+            .skip(scroll)
+            .take(max_visible)
+            .enumerate()
+        {
+            let i = scroll + offset;
             let is_selected = i == search_state.selected;
             let prefix = if is_selected { "▶ " } else { "  " };
 
@@ -845,16 +832,16 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, search_state: &DiffSearc
 }
 
 fn render_legend_overlay(frame: &mut Frame, area: Rect) {
-    let popup_area = centered_rect(50, 60, area);
-    frame.render_widget(Clear, popup_area);
-
     // Legend with accessibility patterns (symbols + colors)
-    let legend_text = vec![
-        Line::styled(
-            "━━━ Color & Symbol Legend ━━━",
-            Style::default().fg(colors().accent).bold(),
-        ),
-        Line::from(""),
+    let compact = area.height <= 26;
+    let mut legend_text = vec![Line::styled(
+        "━━━ Color & Symbol Legend ━━━",
+        Style::default().fg(colors().accent).bold(),
+    )];
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "Change Status",
             Style::default().fg(colors().primary).bold(),
@@ -880,7 +867,11 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
                 Style::default().fg(colors().text_muted),
             ),
         ]),
-        Line::from(""),
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "Vulnerability Severity",
             Style::default().fg(colors().primary).bold(),
@@ -905,7 +896,11 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
             Span::styled("Low      ", Style::default().fg(colors().text)),
             Span::styled("(CVSS 0.1-3.9)", Style::default().fg(colors().text_muted)),
         ]),
-        Line::from(""),
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "License Categories",
             Style::default().fg(colors().primary).bold(),
@@ -965,12 +960,24 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
                 Style::default().fg(colors().text_muted),
             ),
         ]),
-        Line::from(""),
-        Line::styled(
-            "Press any key to close",
-            Style::default().fg(colors().text_muted),
-        ),
-    ];
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.push(Line::styled(
+        "Press any key to close",
+        Style::default().fg(colors().text_muted),
+    ));
+
+    let popup_h = (legend_text.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let popup_w = 52u16.min(area.width.saturating_sub(4));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_w) / 2,
+        y: area.y + area.height.saturating_sub(popup_h) / 2,
+        width: popup_w,
+        height: popup_h,
+    };
+    frame.render_widget(Clear, popup_area);
 
     let legend = Paragraph::new(legend_text).block(
         Block::default()
@@ -1004,11 +1011,23 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-/// Render the export dialog in the multi-comparison modes. Without this the
-/// global 'e' opened an invisible modal that silently swallowed every key.
+/// Render the export dialog in the multi-comparison modes, advertising only
+/// the formats each mode actually supports (JSON for MultiDiff/Timeline;
+/// JSON/CSV/HTML for Matrix).
 fn render_multi_mode_export_dialog(frame: &mut Frame, area: Rect, app: &App) {
     if app.overlays.show_export {
-        super::shared::export::render_export_dialog(frame, area, "Report", centered_rect);
+        let allowed: &[&str] = match app.mode {
+            AppMode::Matrix => &["j", "c", "h"],
+            AppMode::MultiDiff | AppMode::Timeline => &["j"],
+            AppMode::Diff => &["j", "s", "c", "m", "h"],
+        };
+        super::shared::export::render_export_dialog_with_formats(
+            frame,
+            area,
+            "Report",
+            allowed,
+            centered_rect,
+        );
     }
 }
 

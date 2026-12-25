@@ -19,6 +19,7 @@ use sbom_tools::ffi::{
     SbomToolsErrorCode, sbom_tools_rule_catalog_json, sbom_tools_score_sbom_with_options_json,
     sbom_tools_validate_json,
 };
+use sbom_tools::utils::time::TimestampExt as _;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,21 +40,20 @@ type AbiResult = Result<String, (SbomToolsErrorCode, String)>;
 fn validate(sbom: &str, options: &Value) -> AbiResult {
     let sbom = into_c_string(sbom);
     let options = into_c_string(&options.to_string());
-    consume_result(sbom_tools_validate_json(sbom.as_ptr(), options.as_ptr()))
+    consume_result(unsafe { sbom_tools_validate_json(sbom.as_ptr(), options.as_ptr()) })
 }
 
 fn rule_catalog(filter: &Value) -> AbiResult {
     let filter = into_c_string(&filter.to_string());
-    consume_result(sbom_tools_rule_catalog_json(filter.as_ptr()))
+    consume_result(unsafe { sbom_tools_rule_catalog_json(filter.as_ptr()) })
 }
 
 fn score(sbom: &str, options: &Value) -> AbiResult {
     let sbom = into_c_string(sbom);
     let options = into_c_string(&options.to_string());
-    consume_result(sbom_tools_score_sbom_with_options_json(
-        sbom.as_ptr(),
-        options.as_ptr(),
-    ))
+    consume_result(unsafe {
+        sbom_tools_score_sbom_with_options_json(sbom.as_ptr(), options.as_ptr())
+    })
 }
 
 fn json(text: &str) -> Value {
@@ -289,9 +289,9 @@ fn validate_states_the_bytes_and_the_instant_it_judged() {
     // The same document with other bytes is another subject.
     let reformatted = format!("{content}\n\n");
     for bytes in [&content, &reformatted] {
-        let before = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let before = jiff::Timestamp::now().trunc_subsecs();
         let envelope = json(&validate(bytes, &json!({})).expect("validates"));
-        let after = chrono::Utc::now();
+        let after = jiff::Timestamp::now();
         let digest: String = Sha256::digest(bytes.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -299,9 +299,7 @@ fn validate_states_the_bytes_and_the_instant_it_judged() {
         assert_eq!(envelope["subject"]["sha256"], digest.as_str());
         assert!(envelope["subject"].get("file_name").is_none(), "{envelope}");
         let as_of = envelope["as_of"].as_str().expect("as_of");
-        let judged = chrono::DateTime::parse_from_rfc3339(as_of)
-            .expect("RFC 3339")
-            .with_timezone(&chrono::Utc);
+        let judged = sbom_tools::utils::time::parse_rfc3339(as_of).expect("RFC 3339");
         assert!(before <= judged && judged <= after, "{as_of}");
         assert!(!as_of.contains('.'), "to the second: {as_of}");
     }
@@ -457,7 +455,7 @@ fn invalid_options_are_validation_errors() {
     for text in ["{", "", "null"] {
         let options = into_c_string(text);
         let (code, message) =
-            consume_result(sbom_tools_validate_json(sbom.as_ptr(), options.as_ptr()))
+            consume_result(unsafe { sbom_tools_validate_json(sbom.as_ptr(), options.as_ptr()) })
                 .expect_err("not an options object");
         assert_eq!(code, SbomToolsErrorCode::Validation, "{text:?}: {message}");
     }
@@ -467,7 +465,7 @@ fn invalid_options_are_validation_errors() {
 fn null_pointers_and_unparseable_sboms_fail() {
     let options = into_c_string("{}");
     let (code, message) =
-        consume_result(sbom_tools_validate_json(std::ptr::null(), options.as_ptr()))
+        consume_result(unsafe { sbom_tools_validate_json(std::ptr::null(), options.as_ptr()) })
             .expect_err("null sbom");
     assert_eq!(code, SbomToolsErrorCode::Validation);
     assert!(
@@ -476,13 +474,14 @@ fn null_pointers_and_unparseable_sboms_fail() {
     );
 
     let sbom = into_c_string(&fixture("cyclonedx/minimal.cdx.json"));
-    let (code, message) = consume_result(sbom_tools_validate_json(sbom.as_ptr(), std::ptr::null()))
-        .expect_err("null options");
+    let (code, message) =
+        consume_result(unsafe { sbom_tools_validate_json(sbom.as_ptr(), std::ptr::null()) })
+            .expect_err("null options");
     assert_eq!(code, SbomToolsErrorCode::Validation);
     assert!(message.contains("options_json"), "{message}");
 
-    let (code, _) =
-        consume_result(sbom_tools_rule_catalog_json(std::ptr::null())).expect_err("null filter");
+    let (code, _) = consume_result(unsafe { sbom_tools_rule_catalog_json(std::ptr::null()) })
+        .expect_err("null filter");
     assert_eq!(code, SbomToolsErrorCode::Validation);
 
     let (code, _) = validate("this is not an SBOM", &json!({})).expect_err("no SBOM");

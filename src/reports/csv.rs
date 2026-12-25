@@ -4,8 +4,9 @@
 //! suitable for spreadsheet import and data analysis pipelines.
 
 use super::escape::sanitize_csv_field;
-use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator};
-use crate::diff::{DiffResult, SlaStatus, VulnerabilityDetail};
+use super::graph_changes::GraphChangeRow;
+use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType};
+use crate::diff::{DiffResult, SlaPolicy, SlaStatus, VulnerabilityDetail};
 use crate::model::NormalizedSbom;
 use std::fmt::Write;
 
@@ -31,7 +32,7 @@ impl ReportGenerator for CsvReporter {
         result: &DiffResult,
         _old_sbom: &NormalizedSbom,
         _new_sbom: &NormalizedSbom,
-        _config: &ReportConfig,
+        config: &ReportConfig,
     ) -> Result<String, ReportError> {
         // Pre-allocate based on estimated output size
         let estimated_lines = result.components.total()
@@ -43,7 +44,10 @@ impl ReportGenerator for CsvReporter {
 
         // Components CSV
         content.push_str("# Components\n");
-        content.push_str("Change,Name,Old Version,New Version,Ecosystem\n");
+        // `Renamed From` is last so the earlier columns keep their position.
+        // A rename stays a `Modified` row: a filter on that label must not
+        // lose it.
+        content.push_str("Change,Name,Old Version,New Version,Ecosystem,Renamed From\n");
 
         for comp in &result.components.added {
             write_component_line(&mut content, "Added", comp);
@@ -67,15 +71,52 @@ impl ReportGenerator for CsvReporter {
         content.push_str("Status,ID,Severity,Type,SLA,Component,Description,VEX\n");
 
         for vuln in &result.vulnerabilities.introduced {
-            write_vuln_line(&mut content, "Introduced", vuln);
+            write_vuln_line(&mut content, "Introduced", vuln, &config.sla);
         }
 
         for vuln in &result.vulnerabilities.resolved {
-            write_vuln_line(&mut content, "Resolved", vuln);
+            write_vuln_line(&mut content, "Resolved", vuln, &config.sla);
         }
 
         for vuln in &result.vulnerabilities.persistent {
-            write_vuln_line(&mut content, "Persistent", vuln);
+            write_vuln_line(&mut content, "Persistent", vuln, &config.sla);
+        }
+
+        // Graph changes, when graph diffing ran: a run without it keeps the
+        // two sections it always had.
+        if result.graph_summary.is_some() && config.includes(ReportType::Dependencies) {
+            content.push_str("\n# Graph Changes\n");
+            content.push_str("Impact,Change,Component,Dependency,From,To\n");
+            for change in &result.graph_changes {
+                let row = GraphChangeRow::of(change);
+                let _ = writeln!(
+                    content,
+                    "{},{},\"{}\",\"{}\",\"{}\",\"{}\"",
+                    row.impact,
+                    row.kind,
+                    escape_csv(row.component),
+                    escape_csv_opt(row.dependency),
+                    escape_csv_opt(row.from.as_deref()),
+                    escape_csv_opt(row.to.as_deref()),
+                );
+            }
+        }
+
+        // ML metric regressions (only appended when regressions exist so
+        // non-AI diff CSVs keep their exact existing section layout).
+        if !result.ml_regressions.is_empty() {
+            content.push_str("\n# ML Regressions\n");
+            content.push_str("Component,Metric,Previous,New\n");
+            for reg in &result.ml_regressions {
+                let _ = writeln!(
+                    content,
+                    "\"{}\",\"{}\",{},{}",
+                    escape_csv(&reg.component),
+                    escape_csv(&reg.metric),
+                    reg.previous_value,
+                    reg.new_value,
+                );
+            }
         }
 
         Ok(content)
@@ -90,7 +131,7 @@ impl ReportGenerator for CsvReporter {
         let mut content = String::with_capacity(sbom.components.len() * 150 + 100);
 
         content.push_str(
-            "Name,Version,Ecosystem,Type,PURL,Licenses,Vulnerabilities,EOL Status,EOL Date,Crypto Asset Type,Algorithm Family,Quantum Level\n",
+            "Name,Version,Ecosystem,Type,PURL,Licenses,Vulnerabilities,EOL Status,EOL Date,Crypto Asset Type,Algorithm Family,Quantum Level,ML Architecture,ML Task,Dataset Sensitivity\n",
         );
 
         for (_, comp) in &sbom.components {
@@ -112,11 +153,13 @@ impl ReportGenerator for CsvReporter {
                 .and_then(|e| e.eol_date.map(|d| d.to_string()));
             let eol_date = eol_date.as_deref().unwrap_or("-");
 
+            let component_type = escape_csv(&comp.component_type.to_string());
+
             // Crypto fields
             let crypto_type = comp
                 .crypto_properties
                 .as_ref()
-                .map(|cp| cp.asset_type.to_string())
+                .map(|cp| escape_csv(&cp.asset_type.to_string()))
                 .unwrap_or_default();
             let algo_family = comp
                 .crypto_properties
@@ -137,13 +180,40 @@ impl ReportGenerator for CsvReporter {
                 })
                 .unwrap_or_default();
 
+            // AI/ML & Dataset fields
+            let ml_arch = comp
+                .ml_model
+                .as_ref()
+                .and_then(|m| {
+                    match (
+                        m.architecture_family.as_deref(),
+                        m.architecture_name.as_deref(),
+                    ) {
+                        (Some(f), Some(n)) => Some(escape_csv(&format!("{f}/{n}"))),
+                        (Some(v), None) | (None, Some(v)) => Some(escape_csv(v)),
+                        (None, None) => None,
+                    }
+                })
+                .unwrap_or_default();
+            let ml_task = comp
+                .ml_model
+                .as_ref()
+                .and_then(|m| m.task.as_deref().map(escape_csv))
+                .unwrap_or_default();
+            let ds_sens = comp
+                .dataset
+                .as_ref()
+                .filter(|d| !d.sensitivity_classifications.is_empty())
+                .map(|d| escape_csv(&d.sensitivity_classifications.join("; ")))
+                .unwrap_or_default();
+
             let _ = writeln!(
                 content,
-                "\"{}\",\"{}\",\"{}\",\"{:?}\",\"{}\",\"{}\",{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"",
+                "\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"",
                 escape_csv(&comp.name),
                 escape_csv_opt(comp.version.as_deref()),
                 ecosystem,
-                comp.component_type,
+                component_type,
                 escape_csv_opt(comp.identifiers.purl.as_deref()),
                 escape_csv(&licenses),
                 vuln_count,
@@ -152,6 +222,9 @@ impl ReportGenerator for CsvReporter {
                 crypto_type,
                 algo_family,
                 quantum_level,
+                ml_arch,
+                ml_task,
+                ds_sens,
             );
         }
 
@@ -171,22 +244,31 @@ fn write_component_line(
 ) {
     let _ = writeln!(
         content,
-        "{},\"{}\",\"{}\",\"{}\",\"{}\"",
+        "{},\"{}\",\"{}\",\"{}\",\"{}\",\"{}\"",
         change_type,
         escape_csv(&comp.name),
         escape_csv_opt(comp.old_version.as_deref()),
         escape_csv_opt(comp.new_version.as_deref()),
-        escape_csv_opt(comp.ecosystem.as_deref())
+        escape_csv_opt(comp.ecosystem.as_deref()),
+        comp.renamed_from
+            .as_deref()
+            .map(escape_csv)
+            .unwrap_or_default()
     );
 }
 
-fn write_vuln_line(content: &mut String, status: &str, vuln: &VulnerabilityDetail) {
+fn write_vuln_line(
+    content: &mut String,
+    status: &str,
+    vuln: &VulnerabilityDetail,
+    policy: &SlaPolicy,
+) {
     let depth_label = match vuln.component_depth {
         Some(1) => "Direct",
         Some(_) => "Transitive",
         None => "-",
     };
-    let sla_display = format_sla_csv(vuln);
+    let sla_display = format_sla_csv(vuln, policy);
     let desc = vuln
         .description
         .as_deref()
@@ -229,8 +311,8 @@ fn escape_csv_opt(s: Option<&str>) -> String {
     s.map_or_else(|| "-".to_string(), escape_csv)
 }
 
-fn format_sla_csv(vuln: &VulnerabilityDetail) -> String {
-    match vuln.sla_status() {
+fn format_sla_csv(vuln: &VulnerabilityDetail, policy: &SlaPolicy) -> String {
+    match vuln.sla_status(policy) {
         SlaStatus::Overdue(days) => format!("{days}d late"),
         SlaStatus::DueSoon(days) | SlaStatus::OnTrack(days) => format!("{days}d left"),
         SlaStatus::NoDueDate => vuln

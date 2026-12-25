@@ -11,8 +11,10 @@
 //! parsing PDF version histories. The CLI is informational — it does not
 //! mutate any project state.
 
+use crate::pipeline::{OutputTarget, write_output};
 use anyhow::Result;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// One tracked artefact in the CRA standards landscape.
@@ -145,12 +147,24 @@ impl WatchOutputFormat {
     }
 }
 
-/// Run the `cra-standards-watch` command.
+/// Run the `cra-standards-watch` command. The catalogue goes to
+/// `output_file`, or to standard output.
 pub fn run_cra_standards_watch(
     format: WatchOutputFormat,
     check_online: bool,
     timeout_secs: u64,
+    output_file: Option<PathBuf>,
 ) -> Result<()> {
+    // `--check-online` requests every catalogue URL: offline mode forbids
+    // it. The catalogue itself is compiled in and is listed either way.
+    #[cfg(feature = "enrichment")]
+    if check_online && crate::enrichment::source::is_offline() {
+        return Err(crate::watch::WatchError::NetworkOptionOffline {
+            option: "--check-online",
+            does: "requests the URL of each tracked standard",
+        }
+        .into());
+    }
     let entries = CATALOGUE.to_vec();
     let online_status = if check_online {
         Some(probe_urls(&entries, Duration::from_secs(timeout_secs)))
@@ -158,44 +172,46 @@ pub fn run_cra_standards_watch(
         None
     };
 
-    match format {
-        WatchOutputFormat::Json => {
-            let payload = serde_json::json!({
-                "tool": "sbom-tools",
-                "version": env!("CARGO_PKG_VERSION"),
-                "catalogue": entries,
-                "online_status": online_status,
-            });
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-        }
-        WatchOutputFormat::Table => {
-            println!("CRA standards watch — last-known versions");
-            println!("{}", "=".repeat(60));
-            for s in &entries {
-                println!("\n[{}] {}", s.id, s.title);
-                println!("  Body:        {}", s.body);
-                println!("  Status:      {}", s.status);
-                println!(
-                    "  Version:     {} ({})",
-                    s.last_known_version, s.last_known_date
-                );
-                println!("  URL:         {}", s.url);
-                println!("  Watch:       {}", s.watch_reason);
-                if let Some(ref probes) = online_status
-                    && let Some(probe) = probes.iter().find(|p| p.id == s.id)
-                {
-                    println!("  HTTP status: {}", probe.status);
-                }
-            }
-            println!();
-            println!(
-                "Catalogue is curated and shipped with sbom-tools v{}; \
-                 update via PR when standards bodies publish new versions.",
-                env!("CARGO_PKG_VERSION")
-            );
+    let catalogue = match format {
+        WatchOutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+            "tool": "sbom-tools",
+            "version": env!("CARGO_PKG_VERSION"),
+            "catalogue": entries,
+            "online_status": online_status,
+        }))?,
+        WatchOutputFormat::Table => catalogue_text(&entries, online_status.as_deref())?,
+    };
+    write_output(&catalogue, &OutputTarget::from_option(output_file), false)
+}
+
+/// The catalogue for a person, with the status of each URL that was probed.
+fn catalogue_text(entries: &[TrackedStandard], probes: Option<&[OnlineProbe]>) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(out, "CRA standards watch — last-known versions")?;
+    writeln!(out, "{}", "=".repeat(60))?;
+    for s in entries {
+        writeln!(out, "\n[{}] {}", s.id, s.title)?;
+        writeln!(out, "  Body:        {}", s.body)?;
+        writeln!(out, "  Status:      {}", s.status)?;
+        writeln!(
+            out,
+            "  Version:     {} ({})",
+            s.last_known_version, s.last_known_date
+        )?;
+        writeln!(out, "  URL:         {}", s.url)?;
+        writeln!(out, "  Watch:       {}", s.watch_reason)?;
+        if let Some(probe) = probes.and_then(|all| all.iter().find(|p| p.id == s.id)) {
+            writeln!(out, "  HTTP status: {}", probe.status)?;
         }
     }
-    Ok(())
+    writeln!(
+        out,
+        "\nCatalogue is curated and shipped with sbom-tools v{}; \
+         update via PR when standards bodies publish new versions.",
+        env!("CARGO_PKG_VERSION")
+    )?;
+    Ok(out)
 }
 
 /// Result of a single URL probe against the CRA standards catalogue.
@@ -207,12 +223,27 @@ pub struct OnlineProbe {
     pub status: String,
 }
 
+/// The status of an entry that was not requested because offline mode is on.
+#[cfg(feature = "enrichment")]
+const OFFLINE_NOT_PROBED: &str = "offline: not probed";
+
 /// Fire HEAD requests at each catalogue URL with the supplied timeout.
 /// Best-effort — many of these endpoints don't accept HEAD; we report
 /// the resulting status string verbatim. No retries, no caching.
 fn probe_urls(entries: &[TrackedStandard], timeout: Duration) -> Vec<OnlineProbe> {
     #[cfg(feature = "enrichment")]
     {
+        // No request in offline mode, whoever asks: the commands refuse the
+        // option before they get here, a library caller is told per entry.
+        if crate::enrichment::source::is_offline() {
+            return entries
+                .iter()
+                .map(|s| OnlineProbe {
+                    id: s.id,
+                    status: OFFLINE_NOT_PROBED.to_string(),
+                })
+                .collect();
+        }
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("sbom-tools/", env!("CARGO_PKG_VERSION")))

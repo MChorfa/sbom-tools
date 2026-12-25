@@ -151,6 +151,7 @@ mod license_data;
 use crate::model::{
     CanonicalId, Component, ComponentType, CreatorType, NormalizedSbom, SbomFormat,
 };
+use crate::utils::time::TimestampExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -319,8 +320,7 @@ pub fn build_report(input: &SbomqsCompatInput<'_>) -> SbomqsReport {
         avg_score: avg,
         num_components: comps.len(),
         creation_time: if doc.has_known_timestamp() {
-            doc.created
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            doc.created.to_rfc3339_secs()
         } else {
             String::new()
         },
@@ -331,7 +331,7 @@ pub fn build_report(input: &SbomqsCompatInput<'_>) -> SbomqsReport {
 
     SbomqsReport {
         run_id: uuid::Uuid::new_v4().to_string(),
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        timestamp: jiff::Timestamp::now().to_rfc3339_secs(),
         creation_info: SbomqsCreationInfo {
             name: "sbom-tools".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -709,8 +709,7 @@ fn timestamp_check(sbom: &NormalizedSbom) -> SbomqsScoreEntry {
             10.0,
             format!(
                 "doc has creation timestamp {}",
-                doc.created
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                doc.created.to_rfc3339_secs()
             ),
         )
     } else {
@@ -2197,9 +2196,11 @@ mod tests {
 
     #[test]
     fn spdx_file_components_are_excluded_from_denominators() {
-        let mut doc = DocumentMetadata::default();
-        doc.format = SbomFormat::Spdx;
-        doc.spec_version = "2.3".to_string();
+        let doc = DocumentMetadata {
+            format: SbomFormat::Spdx,
+            spec_version: "2.3".to_string(),
+            ..Default::default()
+        };
         let mut sbom = NormalizedSbom::new(doc);
         let pkg = Component::new("pkg".to_string(), "SPDXRef-pkg".to_string())
             .with_version("1.0".to_string());
@@ -2222,9 +2223,11 @@ mod tests {
 
     /// An SPDX document of `spec_version` with the given components.
     fn spdx_sbom(spec_version: &str, comps: Vec<Component>) -> NormalizedSbom {
-        let mut doc = DocumentMetadata::default();
-        doc.format = SbomFormat::Spdx;
-        doc.spec_version = spec_version.to_string();
+        let doc = DocumentMetadata {
+            format: SbomFormat::Spdx,
+            spec_version: spec_version.to_string(),
+            ..Default::default()
+        };
         let mut sbom = NormalizedSbom::new(doc);
         for c in comps {
             sbom.add_component(c);

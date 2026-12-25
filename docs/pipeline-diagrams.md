@@ -93,7 +93,7 @@ flowchart TD
     H -->|no| Z5
 
     G --> G1[Jaro-Winkler + Levenshtein, weighted]
-    G1 --> G2["max with token similarity and 0.85x phonetic similarity"]
+    G1 --> G2["max with token similarity"]
     G2 --> G3[Version match boost]
     G3 --> G4[Cap at 0.99 when names differ]
 ```
@@ -138,8 +138,9 @@ flowchart TD
 ```
 
 `create_reporter_with_options(format, use_color)` honours `use_color` for every
-colored format (Summary, Table, SideBySide) — `--no-color`, `NO_COLOR`, and a
-non-TTY destination all reach the reporter through this one flag.
+colored format (Summary, Table, SideBySide). `OutputTarget::use_color` decides
+it for `diff`, `view` and `quality`: only for stdout on a terminal, and without
+`--no-color` or `NO_COLOR`. A file (`-O`) never gets escape codes.
 
 `SbomqsJson` has no diff/view renderer and falls back to `JsonReporter` here; it
 is a `quality`-command format, routed before this factory:

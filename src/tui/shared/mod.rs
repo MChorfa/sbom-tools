@@ -47,21 +47,33 @@ pub(crate) fn install_panic_hook() {
 }
 
 /// Find the largest byte index <= `index` that is on a UTF-8 char boundary.
-///
-/// Equivalent to `str::floor_char_boundary` (stabilized in Rust 1.94,
-/// but our MSRV is 1.88).
 pub(crate) const fn floor_char_boundary(s: &str, index: usize) -> usize {
-    if index >= s.len() {
-        s.len()
-    } else {
-        let bytes = s.as_bytes();
-        let mut i = index;
-        // Walk backwards to find a leading byte (0xxxxxxx or 11xxxxxx).
-        while i > 0 && bytes[i] & 0b1100_0000 == 0b1000_0000 {
-            i -= 1;
-        }
-        i
+    s.floor_char_boundary(index)
+}
+
+/// A hash value shortened for a detail panel: its first `head` characters,
+/// `...`, and its last `tail` characters. A value of no more than `head +
+/// tail` characters is shown whole.
+///
+/// A digest is hex, but the value is whatever text the document holds, so
+/// it is cut by characters: a cut by bytes panics inside a character that
+/// takes more than one.
+pub(crate) fn shorten_hash(value: &str, head: usize, tail: usize) -> String {
+    let count = value.chars().count();
+    if count <= head + tail {
+        return value.to_string();
     }
+    let byte_at = |place: usize| {
+        value
+            .char_indices()
+            .nth(place)
+            .map_or(value.len(), |(at, _)| at)
+    };
+    format!(
+        "{}...{}",
+        &value[..byte_at(head)],
+        &value[byte_at(count - tail)..]
+    )
 }
 
 /// RAII guard that switches the terminal into raw + alternate-screen mode on
@@ -77,14 +89,34 @@ pub(crate) struct TerminalGuard;
 
 impl TerminalGuard {
     /// Enter raw + alternate-screen mode with mouse capture.
+    ///
+    /// Fails early without writing escape sequences when stdin or stdout is not
+    /// an interactive terminal (e.g. explicit `--output tui` on a piped stream).
     pub(crate) fn enter() -> std::io::Result<Self> {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(std::io::Error::other(
+                "TUI requires an interactive terminal (use --output summary or --output json when piped)",
+            ));
+        }
+        if std::env::var("TERM")
+            .ok()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
+        {
+            return Err(std::io::Error::other(
+                "TUI is unsupported on TERM=dumb (use --output summary or --output json)",
+            ));
+        }
         crossterm::terminal::enable_raw_mode()?;
+        // Construct the guard right after enabling raw mode so Drop still
+        // restores the terminal if entering alternate screen fails.
+        let guard = Self;
         crossterm::execute!(
             std::io::stdout(),
             crossterm::terminal::EnterAlternateScreen,
             crossterm::event::EnableMouseCapture
         )?;
-        Ok(Self)
+        Ok(guard)
     }
 }
 
@@ -225,9 +257,197 @@ pub fn tab_bar_hit_windowed(
     TabHit::Miss
 }
 
+/// Render a windowed `[key] title ` tab bar with bottom rule and `«`/`»` overflow
+/// indicators, returning the computed [`TabWindow`] so mouse hit-testing stays
+/// strictly in sync with what was painted.
+///
+/// Shared by both Diff (`tui::ui`) and View (`tui::view::ui`) modes.
+pub(crate) fn render_windowed_tab_bar(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    tabs: &[(String, &str)],
+    selected_idx: usize,
+) -> TabWindow {
+    use crate::tui::theme::colors;
+    use ratatui::{
+        style::Style,
+        text::{Line, Span},
+        widgets::{Block, Borders, Paragraph},
+    };
+    use unicode_width::UnicodeWidthStr;
+
+    let widths: Vec<u16> = tabs
+        .iter()
+        .map(|(key, title)| UnicodeWidthStr::width(format!("[{key}] {title} ").as_str()) as u16)
+        .collect();
+    let window = tab_window(&widths, 3, selected_idx, area.width);
+
+    let mut spans: Vec<Span> = Vec::new();
+    if window.clipped_left {
+        spans.push(Span::styled(
+            "\u{ab} ",
+            Style::default().fg(colors().accent).bold(),
+        ));
+    }
+    for (rel, (idx, (key, title))) in tabs
+        .iter()
+        .enumerate()
+        .skip(window.start)
+        .take(window.end - window.start)
+        .enumerate()
+    {
+        if rel > 0 {
+            spans.push(Span::styled(
+                " \u{2502} ",
+                Style::default().fg(colors().muted),
+            ));
+        }
+        let is_active = idx == selected_idx;
+        let key_style = if is_active {
+            Style::default().fg(colors().accent).bold()
+        } else {
+            Style::default().fg(colors().muted)
+        };
+        let title_style = if is_active {
+            Style::default().fg(colors().accent).bold()
+        } else {
+            Style::default().fg(colors().text_muted)
+        };
+        spans.push(Span::styled(format!("[{key}]"), key_style));
+        spans.push(Span::styled(format!(" {title} "), title_style));
+    }
+    if window.clipped_right {
+        spans.push(Span::styled(
+            " \u{bb}",
+            Style::default().fg(colors().accent).bold(),
+        ));
+    }
+
+    let bar = Paragraph::new(Line::from(spans)).block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(colors().border)),
+    );
+    frame.render_widget(bar, area);
+    window
+}
+
+/// Render the centered 1-line footer bar shared by Diff and View TUIs:
+/// - When `status_message` is `Some`, paints a prominent `ℹ <msg>` notice.
+/// - Otherwise budgets `hints` against `area.width`, reserving room for the
+///   optional `[y] copy <preview>` suffix (sacrificed before global hints if
+///   narrow).
+pub(crate) fn render_budgeted_footer(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    status_message: Option<&str>,
+    hints: &[(&str, &str)],
+    yank_text: Option<String>,
+) {
+    use crate::tui::theme::{colors, fit_footer_hints, footer_hints_width, render_footer_hints};
+    use ratatui::{
+        layout::Alignment,
+        style::Style,
+        text::{Line, Span},
+        widgets::Paragraph,
+    };
+    use unicode_width::UnicodeWidthStr;
+
+    if let Some(msg) = status_message {
+        let status_line = Line::from(vec![
+            Span::styled("ℹ ", Style::default().fg(colors().accent)),
+            Span::styled(msg, Style::default().fg(colors().accent).bold()),
+        ]);
+        let footer = Paragraph::new(status_line)
+            .alignment(Alignment::Center)
+            .style(Style::default());
+        frame.render_widget(footer, area);
+        return;
+    }
+
+    let yank_suffix = yank_text.map(|t| {
+        if t.len() > 30 {
+            let end = floor_char_boundary(&t, 27);
+            format!("{}...", &t[..end])
+        } else {
+            t
+        }
+    });
+    let yank_width = yank_suffix
+        .as_ref()
+        .map_or(0, |t| 10 + UnicodeWidthStr::width(t.as_str()) as u16);
+
+    let (mut kept, mut elided) = fit_footer_hints(hints, area.width.saturating_sub(yank_width));
+    let elision_w = if elided { 2 } else { 0 };
+    let yank_suffix = if footer_hints_width(&kept) + elision_w + yank_width > area.width {
+        let refit = fit_footer_hints(hints, area.width);
+        kept = refit.0;
+        elided = refit.1;
+        None
+    } else {
+        yank_suffix
+    };
+    let mut footer_spans = render_footer_hints(&kept, elided);
+
+    if let Some(truncated) = yank_suffix {
+        footer_spans.push(Span::styled(" ", Style::default()));
+        footer_spans.push(Span::styled("[y]", Style::default().fg(colors().accent)));
+        footer_spans.push(Span::styled(
+            format!(" copy {truncated}"),
+            Style::default().fg(colors().text_muted),
+        ));
+    }
+
+    let footer = Paragraph::new(Line::from(footer_spans))
+        .alignment(Alignment::Center)
+        .style(Style::default().fg(colors().text_muted));
+    frame.render_widget(footer, area);
+}
+
 #[cfg(test)]
 mod tab_window_tests {
-    use super::{TabHit, TabWindow, tab_bar_hit_windowed, tab_window};
+    use super::{
+        TabHit, TabWindow, render_budgeted_footer, render_windowed_tab_bar, tab_bar_hit_windowed,
+        tab_window,
+    };
+
+    #[test]
+    fn shared_tab_bar_and_footer_render_cleanly() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tabs = vec![
+            ("1".to_string(), "Overview"),
+            ("2".to_string(), "Components"),
+            ("3".to_string(), "Vulnerabilities"),
+            ("4".to_string(), "Compliance"),
+            ("5".to_string(), "Source"),
+        ];
+        let mut term = Terminal::new(TestBackend::new(40, 3)).expect("test terminal");
+        let mut win = TabWindow::default();
+        term.draw(|frame| {
+            let area = frame.area();
+            win = render_windowed_tab_bar(
+                frame,
+                ratatui::layout::Rect::new(0, 0, area.width, 2),
+                &tabs,
+                2,
+            );
+            render_budgeted_footer(
+                frame,
+                ratatui::layout::Rect::new(0, 2, area.width, 1),
+                Some("Theme: light"),
+                &[("q", "quit")],
+                Some("pkg".to_string()),
+            );
+        })
+        .expect("draw");
+        assert!(win.clipped_left || win.clipped_right);
+        let row2: String = (0..40)
+            .map(|x| term.backend().buffer()[(x, 2)].symbol())
+            .collect();
+        assert!(row2.contains("Theme: light"));
+    }
 
     const W: &[u16] = &[12, 14, 16, 12, 18, 11, 14, 8, 9, 9]; // 10 tabs
 

@@ -181,10 +181,8 @@ fn assert_context_package_rules_agree(sbom: &NormalizedSbom, at: &str) {
 }
 
 /// The pinned evaluation instant (tests/common/clock.rs).
-fn as_of() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-        .expect("valid instant")
-        .with_timezone(&chrono::Utc)
+fn as_of() -> jiff::Timestamp {
+    crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant")
 }
 
 fn component(name: &str) -> Component {
@@ -479,6 +477,51 @@ fn identifier_kinds_are_presence_only() {
     assert!(!view(&ev, "none").ids().any());
 }
 
+/// Only a relationship that says one component depends on, links or
+/// includes another is a dependency relationship.
+#[test]
+fn only_dependency_relationships_are_dependency_edges() {
+    use DependencyType as T;
+    let cases = [
+        (T::DependsOn, true),
+        (T::OptionalDependsOn, true),
+        (T::DevDependsOn, true),
+        (T::BuildDependsOn, true),
+        (T::TestDependsOn, true),
+        (T::RuntimeDependsOn, true),
+        (T::ProvidedDependsOn, true),
+        (T::Contains, true),
+        (T::DynamicLink, true),
+        (T::StaticLink, true),
+        (T::Provides, true),
+        (T::Describes, false),
+        (T::Generates, false),
+        (T::AncestorOf, false),
+        (T::VariantOf, false),
+        (T::DistributionArtifact, false),
+        (T::PatchFor, false),
+        (T::CopyOf, false),
+        (T::FileAdded, false),
+        (T::FileDeleted, false),
+        (T::FileModified, false),
+        (T::Other("hasTest".to_string()), false),
+    ];
+    for (relationship, expected) in cases {
+        let app = component("app");
+        let lib = component("lib");
+        let mut sbom = sbom_of(vec![app.clone(), lib.clone()]);
+        sbom.add_edge(DependencyEdge::new(
+            app.canonical_id.clone(),
+            lib.canonical_id.clone(),
+            relationship.clone(),
+        ));
+        let ev = SbomEvidence::new(&sbom, as_of());
+        assert_eq!(ev.has_dependency_edges(), expected, "{relationship:?}");
+    }
+    let empty = sbom_of(vec![component("app")]);
+    assert!(!SbomEvidence::new(&empty, as_of()).has_dependency_edges());
+}
+
 #[test]
 fn graph_facts_follow_the_inventory_and_ignore_unknown_ids() {
     let app = component("app");
@@ -496,7 +539,7 @@ fn graph_facts_follow_the_inventory_and_ignore_unknown_ids() {
     sbom.add_edge(edge(&lib, &lib));
     let ev = SbomEvidence::new(&sbom, as_of());
 
-    assert!(ev.has_edges());
+    assert!(ev.has_dependency_edges());
     assert!(view(&ev, "app").touched() && view(&ev, "lib").touched());
     assert!(!view(&ev, "leaf").touched() && !view(&ev, "lone").touched());
     assert!(view(&ev, "leaf").declares_no_dependencies());
@@ -1208,10 +1251,10 @@ fn vulnerability_hook_references_count_on_any_component() {
 fn the_creation_timestamp_is_read_as_parsed() {
     // The parsers write the Unix epoch for a missing timestamp.
     let mut sbom = sbom_of(vec![]);
-    sbom.document.created = chrono::DateTime::UNIX_EPOCH;
+    sbom.document.created = jiff::Timestamp::UNIX_EPOCH;
     let ev = SbomEvidence::new(&sbom, as_of());
     assert!(!ev.document().has_known_timestamp);
-    assert_eq!(ev.document().created, chrono::DateTime::UNIX_EPOCH);
+    assert_eq!(ev.document().created, jiff::Timestamp::UNIX_EPOCH);
 
     sbom.document.created = as_of();
     let ev = SbomEvidence::new(&sbom, as_of());
@@ -1538,11 +1581,7 @@ fn declarations_supporting(requirements: &[(&str, &str)]) -> AttestationDeclarat
         raw: raw.to_string(),
         resolution,
     };
-    let at = |instant: &str| {
-        chrono::DateTime::parse_from_rfc3339(instant)
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc)
-    };
+    let at = |instant: &str| crate::utils::time::parse_rfc3339(instant).expect("valid instant");
     AttestationDeclarations {
         claims: vec![DeclaredClaim {
             bom_ref: Some("claim".to_string()),
@@ -1627,9 +1666,7 @@ fn attestations_are_judged_once_and_read_by_family() {
     }
 
     // Evidence that has expired at the instant supports nothing.
-    let later = chrono::DateTime::parse_from_rfc3339("2027-06-01T00:00:00Z")
-        .expect("valid instant")
-        .with_timezone(&chrono::Utc);
+    let later = crate::utils::time::parse_rfc3339("2027-06-01T00:00:00Z").expect("valid instant");
     let expired = SbomEvidence::new(&sbom, later);
     assert!(supported_ids(&expired, AttestationRuleFamily::Ssdf).is_empty());
 
@@ -1749,19 +1786,19 @@ fn a_crypto_reference_names_the_last_component_with_that_bom_ref() {
 
 #[test]
 fn a_component_is_classified_once_as_the_crypto_checks_classify_it() {
-    use super::super::crypto::{Declared, classify_crypto_component};
+    use super::super::crypto::{Declared, crypto_component_identity};
     use crate::model::{
         AlgorithmClass, AlgorithmProperties, CryptoAssetType, CryptoPrimitive, CryptoProperties,
     };
     let mut aes = component("AES-GCM");
     aes.component_type = ComponentType::Cryptographic;
-    aes.crypto_properties = Some(
+    aes.crypto_properties = Some(Box::new(
         CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(
             AlgorithmProperties::new(CryptoPrimitive::Ae)
                 .with_algorithm_family("AES".to_string())
                 .with_classical_security_level(256),
         ),
-    );
+    ));
     // A component without crypto properties is classified by its name, as
     // the target of a crypto reference is.
     let sbom = sbom_of(vec![
@@ -1793,7 +1830,10 @@ fn a_component_is_classified_once_as_the_crypto_checks_classify_it() {
     );
     assert_eq!(view(&ev, "lib").algorithm().class, AlgorithmClass::Unknown);
     for (c, comp) in ev.components().zip(sbom.components.values()) {
-        assert_eq!(c.algorithm(), &classify_crypto_component(comp));
+        assert_eq!(
+            c.algorithm(),
+            &crypto_component_identity(comp).classification
+        );
         assert_eq!(
             format!("{:?}", c.algorithm_declared()),
             format!("{:?}", Declared::of(comp))
@@ -1811,7 +1851,7 @@ fn the_ai_scope_lists_models_datasets_and_suspects_by_position() {
     let lib = typed("lib", ComponentType::Library);
     let model = typed("model", ComponentType::MachineLearningModel);
     let mut described = typed("described", ComponentType::Application);
-    described.ml_model = Some(MlModelInfo::default());
+    described.ml_model = Some(Box::new(MlModelInfo::default()));
     let mut dataset = typed("dataset", ComponentType::Data);
     dataset.dataset = Some(DatasetInfo::default());
     // A model with dataset evidence is in both lists and counts once.
@@ -1860,14 +1900,14 @@ fn a_model_declares_training_datasets_in_its_card_or_by_nesting_one() {
     let depending = typed("depending", ComponentType::MachineLearningModel);
     let config_only = typed("config-only", ComponentType::MachineLearningModel);
     let mut carded = typed("carded", ComponentType::MachineLearningModel);
-    carded.ml_model = Some(MlModelInfo {
+    carded.ml_model = Some(Box::new(MlModelInfo {
         training_datasets: vec![DatasetRef {
             reference: Some("ds".to_string()),
             name: None,
             purl: None,
         }],
         ..MlModelInfo::default()
-    });
+    }));
     let mut data = typed("data", ComponentType::Data);
     data.dataset = Some(DatasetInfo::default());
     let config = typed("config", ComponentType::Data);
@@ -1896,7 +1936,7 @@ fn each_ai_profile_keeps_its_own_documentation_reading() {
     let model = |name: &str, ml: MlModelInfo| {
         let mut c = component(name);
         c.component_type = ComponentType::MachineLearningModel;
-        c.ml_model = Some(ml);
+        c.ml_model = Some(Box::new(ml));
         c
     };
     let ethics = model(
@@ -3116,13 +3156,17 @@ fn document_graph_and_manufacturer_facts_agree_on_every_fixture() {
 
 #[test]
 fn crypto_facts_agree_with_the_classifier_and_the_index_on_every_fixture() {
-    use super::super::crypto::{Declared, classical_bits_of, classify_crypto_component};
+    use super::super::crypto::{Declared, classical_bits_of, crypto_component_identity};
     for (path, sbom) in fixtures() {
         let at = path.display();
         let ev = SbomEvidence::new(&sbom, as_of());
         for (view, comp) in ev.components().zip(sbom.components.values()) {
             let at = format!("{at}: {}", comp.canonical_id.value());
-            assert_eq!(view.algorithm(), &classify_crypto_component(comp), "{at}");
+            assert_eq!(
+                view.algorithm(),
+                &crypto_component_identity(comp).classification,
+                "{at}"
+            );
             assert_eq!(
                 format!("{:?}", view.algorithm_declared()),
                 format!("{:?}", Declared::of(comp)),
@@ -3131,7 +3175,7 @@ fn crypto_facts_agree_with_the_classifier_and_the_index_on_every_fixture() {
             assert_eq!(view.classical_bits(), classical_bits_of(comp), "{at}");
             assert_eq!(
                 view.crypto_properties().map(std::ptr::from_ref),
-                comp.crypto_properties.as_ref().map(std::ptr::from_ref),
+                comp.crypto_properties.as_deref().map(std::ptr::from_ref),
                 "{at}"
             );
         }

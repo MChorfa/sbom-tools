@@ -1,6 +1,7 @@
 //! Report type definitions.
 
-use clap::ValueEnum;
+use crate::model::Severity;
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -10,13 +11,14 @@ use serde::{Deserialize, Serialize};
 /// so a hand-written config file can use the same values the CLI documents.
 /// The historical PascalCase variant names are kept as aliases so existing
 /// config files (`format: Json`) keep loading.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum ReportFormat {
-    /// Auto-detect: TUI if TTY, summary otherwise
+    /// The default of each command: for most, the TUI on a terminal and text
+    /// otherwise
     #[default]
     #[serde(alias = "Auto")]
     Auto,
@@ -24,7 +26,7 @@ pub enum ReportFormat {
     #[serde(alias = "Tui")]
     Tui,
     /// Side-by-side terminal diff (like difftastic)
-    #[value(alias = "side-by-side")]
+    #[cfg_attr(feature = "cli", value(alias = "side-by-side"))]
     #[serde(alias = "SideBySide")]
     SideBySide,
     /// Structured JSON output
@@ -45,7 +47,7 @@ pub enum ReportFormat {
     /// Brief summary output
     #[serde(alias = "Summary")]
     Summary,
-    /// Compact table for terminal (colored)
+    /// Compact table for a terminal
     #[serde(alias = "Table")]
     Table,
     /// CSV for spreadsheet import
@@ -82,9 +84,9 @@ impl std::fmt::Display for ReportFormat {
 }
 
 /// Types of reports that can be generated
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum ReportType {
     /// All report types
     #[default]
@@ -112,26 +114,29 @@ impl MinSeverity {
     /// Parse severity from string. Returns None for unrecognized values.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "critical" => Some(Self::Critical),
-            _ => None,
+        match Severity::threshold(s)? {
+            Severity::Low => Some(Self::Low),
+            Severity::Medium => Some(Self::Medium),
+            Severity::High => Some(Self::High),
+            Severity::Critical => Some(Self::Critical),
+            Severity::Info | Severity::None | Severity::Unknown => None,
         }
     }
 
-    /// Check if a severity string meets this minimum threshold
+    /// Whether this threshold keeps a vulnerability whose severity reads
+    /// `severity`: a rating at or above it, or no rating at all (see
+    /// [`Severity::meets_minimum`](crate::model::Severity::meets_minimum)).
+    /// `info` and `none` are ratings below `low`.
     #[must_use]
     pub fn meets_threshold(&self, severity: &str) -> bool {
-        let sev = match severity.to_lowercase().as_str() {
-            "critical" => Self::Critical,
-            "high" => Self::High,
-            "medium" => Self::Medium,
-            "low" => Self::Low,
-            _ => return true, // Unknown severities are included
+        let minimum = match self {
+            Self::Low => Severity::Low,
+            Self::Medium => Severity::Medium,
+            Self::High => Severity::High,
+            Self::Critical => Severity::Critical,
         };
-        sev >= *self
+        let Ok(severity) = severity.parse::<Severity>();
+        severity.meets_minimum(&minimum)
     }
 }
 
@@ -167,6 +172,15 @@ pub struct ReportConfig {
     /// `sbom-tools/view/`, and the cap on the number of results.
     #[serde(skip)]
     pub sarif: crate::reports::SarifOptions,
+    /// Write every CRA finding into the `cra_compliance` block of a JSON
+    /// diff report, where it otherwise carries a summary.
+    #[serde(default)]
+    pub cra_violations: bool,
+    /// The days a remediation deadline allows by severity (the
+    /// `output.sla_days` config block): what dates the SLA of every
+    /// vulnerability in the report.
+    #[serde(default)]
+    pub sla: crate::diff::SlaPolicy,
 }
 
 impl Default for ReportConfig {
@@ -183,6 +197,8 @@ impl Default for ReportConfig {
             new_cra_compliance: None,
             view_cra_compliance: None,
             sarif: crate::reports::SarifOptions::default(),
+            cra_violations: false,
+            sla: crate::diff::SlaPolicy::default(),
         }
     }
 }
@@ -345,5 +361,19 @@ mod tests {
             let round: ReportFormat = serde_json::from_str(&serialized).unwrap();
             assert_eq!(round, format);
         }
+    }
+
+    #[test]
+    fn a_threshold_keeps_what_is_rated_at_or_above_it_and_what_nobody_rated() {
+        let high = MinSeverity::High;
+        assert!(high.meets_threshold("Critical"));
+        assert!(high.meets_threshold("high"));
+        assert!(!high.meets_threshold("medium"));
+        // Ratings below `low`
+        assert!(!MinSeverity::Low.meets_threshold("info"));
+        assert!(!MinSeverity::Low.meets_threshold("None"));
+        // No rating
+        assert!(MinSeverity::Critical.meets_threshold("Unknown"));
+        assert!(MinSeverity::Critical.meets_threshold(""));
     }
 }

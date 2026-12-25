@@ -3,10 +3,11 @@
 //! Implements the `view` subcommand for viewing a single SBOM.
 
 use crate::config::ViewConfig;
-use crate::model::{BomProfile, CanonicalId, NormalizedSbom, Severity};
+use crate::model::{
+    BomProfile, CanonicalId, Ecosystem, NormalizedSbom, Severity, VulnerabilityRef,
+};
 use crate::pipeline::{
-    OutputTarget, ParsedSbom, auto_detect_format, parse_sbom_with_context, should_use_color,
-    write_output,
+    OutputTarget, ParsedSbom, auto_detect_format, parse_sbom_with_context, write_output,
 };
 use crate::quality::{ComplianceLevel, ComplianceRunConfig};
 use crate::reports::{ReportConfig, ReportFormat, create_reporter_with_options};
@@ -17,25 +18,11 @@ use std::collections::HashSet;
 /// Run the view command
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_view(config: ViewConfig) -> Result<i32> {
-    // `view` renders every format except OSCAL (which is compliance-
-    // assessment output produced by `validate`); reject it up front instead
-    // of silently emitting plain JSON.
-    if config.output.format == ReportFormat::OscalJson {
-        anyhow::bail!(
-            "output format 'oscal-json' is not supported by `sbom-tools view`; \
-             use `sbom-tools validate -o oscal-json` for OSCAL assessment results"
-        );
-    }
-    // Same reasoning for the sbomqs comparison view: it is a `quality`
-    // renderer, and falling through to the JSON reporter emitted ordinary
-    // view JSON under a format the caller did not ask for.
-    if config.output.format == ReportFormat::SbomqsJson {
-        anyhow::bail!(
-            "output format 'sbomqs-json' is not supported by `sbom-tools view`; \
-             use `sbom-tools quality -o sbomqs-json` for sbomqs-comparable scores"
-        );
-    }
-
+    super::ensure_output_format_supported(
+        "view",
+        config.output.format,
+        super::REPORT_OUTPUT_FORMATS,
+    )?;
     super::check_sarif_flags(
         config.output.format,
         config.output.sarif_base.as_deref(),
@@ -44,9 +31,11 @@ pub fn run_view(config: ViewConfig) -> Result<i32> {
 
     // Validate --severity before any parsing or (network) enrichment work so
     // a typo fails fast instead of after expensive I/O.
-    if let Some(s) = config.min_severity.as_deref() {
-        parse_severity(s)?;
-    }
+    let floor = config
+        .min_severity
+        .as_deref()
+        .map(parse_severity)
+        .transpose()?;
 
     // Resolve the compliance inputs once for the TUI, the reports and
     // `--validate-ntia`, exactly as `validate` does (the TUI used to drop the
@@ -55,165 +44,35 @@ pub fn run_view(config: ViewConfig) -> Result<i32> {
 
     let mut parsed = parse_sbom_with_context(&config.sbom_path, false)?;
 
-    // Enrich with OSV vulnerability data if enabled
-    #[cfg(feature = "enrichment")]
-    let mut enrichment_warnings: Vec<&str> = Vec::new();
+    // Enrich with every source the configuration asks for, the way every
+    // command does. A source that failed has said why on stderr.
+    let enrichment =
+        crate::pipeline::enrich_sbom_full(parsed.sbom_mut(), &config.enrichment, false);
+    super::warn_enrichment_unavailable(&enrichment);
+    super::require_vex_documents(&config.enrichment, &[&enrichment])?;
+    // `--fail-on-vuln` is not judged on a vulnerability list that is
+    // missing or short (exit 3).
+    super::require_vuln_data(
+        super::VulnGates::vuln_only(config.fail_on_vuln),
+        enrichment.osv_missing(&config.enrichment),
+    )?;
 
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enabled {
-        let osv_config = crate::pipeline::build_enrichment_config(&config.enrichment);
-        let stats = crate::pipeline::enrich_sbom(parsed.sbom_mut(), &osv_config, false);
-        // `enrich_sbom` has already printed the cause to stderr.
-        super::require_vuln_data(
-            config.fail_on_vuln,
-            stats
-                .as_ref()
-                .is_none_or(crate::enrichment::EnrichmentStats::is_incomplete),
-        )?;
-        if stats.is_none() {
-            enrichment_warnings.push("OSV vulnerability enrichment failed");
-        }
-    }
+    super::warn_no_vuln_data(
+        super::VulnGates::vuln_only(config.fail_on_vuln),
+        &config.enrichment,
+        "the SBOM lists",
+        [parsed.sbom()],
+    );
 
-    // Enrich with end-of-life data if enabled
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enable_eol {
-        let eol_config = crate::enrichment::EolClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::eol_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache: config.enrichment.bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if crate::pipeline::enrich_eol(parsed.sbom_mut(), &eol_config, false).is_none() {
-            enrichment_warnings.push("EOL enrichment failed");
-        }
-    }
-
-    // Enrich with CISA KEV catalog (flags actively exploited vulnerabilities)
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enable_kev {
-        let mut kev_config = crate::enrichment::KevClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::kev_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache: config.enrichment.bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.kev_url {
-            kev_config.kev_url = url.clone();
-        }
-        if crate::pipeline::enrich_kev(parsed.sbom_mut(), &kev_config, false).is_none() {
-            enrichment_warnings.push("KEV enrichment failed");
-        }
-    }
-
-    // Enrich with FIRST EPSS exploit-probability scores
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enable_epss {
-        let mut epss_config = crate::enrichment::EpssClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::epss_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache: config.enrichment.bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.epss_url {
-            epss_config.epss_url = url.clone();
-        }
-        if crate::pipeline::enrich_epss(parsed.sbom_mut(), &epss_config, false).is_none() {
-            enrichment_warnings.push("EPSS enrichment failed");
-        }
-    }
-
-    // Enrich with dependency staleness data
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enable_staleness {
-        let staleness_config = crate::enrichment::RegistryConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::staleness_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache: config.enrichment.bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if crate::pipeline::enrich_staleness(parsed.sbom_mut(), &staleness_config, false).is_none()
-        {
-            enrichment_warnings.push("Staleness enrichment failed");
-        }
-    }
-
-    // Enrich ML-model components with HuggingFace Hub data (weight hashes, task)
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enable_huggingface {
-        let mut hf_config = crate::enrichment::HuggingFaceConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::huggingface_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache: config.enrichment.bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.huggingface_url {
-            hf_config.api_url = url.clone();
-        }
-        if crate::pipeline::enrich_huggingface(parsed.sbom_mut(), &hf_config, false).is_none() {
-            enrichment_warnings.push("HuggingFace enrichment failed");
-        }
-    }
-
-    // Enrich with VEX data if VEX documents provided
-    #[cfg(feature = "enrichment")]
-    if !config.enrichment.vex_paths.is_empty()
-        && crate::pipeline::enrich_vex(parsed.sbom_mut(), &config.enrichment.vex_paths, false)
-            .is_none()
-    {
-        enrichment_warnings.push("VEX enrichment failed");
-    }
-
-    // Warn if enrichment requested but feature not enabled
-    #[cfg(not(feature = "enrichment"))]
-    if config.enrichment.enabled
-        || config.enrichment.enable_eol
-        || config.enrichment.enable_kev
-        || config.enrichment.enable_epss
-        || config.enrichment.enable_staleness
-    {
-        eprintln!(
-            "Warning: enrichment requested but the 'enrichment' feature is not enabled. \
-             Rebuild with: cargo build --features enrichment"
-        );
-        super::require_vuln_data(config.fail_on_vuln, config.enrichment.enabled)?;
-    }
-
-    // Count vulnerabilities BEFORE display filters are applied: the
-    // --fail-on-vuln gate is documented as "if any vulnerabilities are
-    // present in the SBOM", so display filters (--severity / --ecosystem /
-    // --vulnerable-only) must not mask the exit code.
-    let vuln_count: usize = parsed
-        .sbom()
-        .components
-        .values()
-        .map(|c| c.vulnerabilities.len())
-        .sum();
+    // Judge the vulnerabilities BEFORE the list is narrowed: --ecosystem and
+    // --vulnerable-only choose what is shown and must not mask the exit code.
+    // --severity is the floor of the gate too, as it is in `diff`: the same
+    // vulnerability used to fail the one command and pass the other.
+    let vuln_reason = if config.fail_on_vuln {
+        vulnerabilities_listed(parsed.sbom(), floor.as_ref())
+    } else {
+        None
+    };
 
     // The display filters narrow the component list only. What judges the
     // SBOM (--validate-ntia, the compliance tab and its exports, the
@@ -221,15 +80,25 @@ pub fn run_view(config: ViewConfig) -> Result<i32> {
     // `whole`, so its verdicts are those of `validate`.
     let whole = filter_view(&mut parsed, &config)?;
 
-    // Run NTIA validation if requested
-    if config.validate_ntia {
-        let judged = whole.as_ref().unwrap_or_else(|| parsed.sbom());
-        super::validate::print_ntia_validation(judged, &compliance);
-    }
-
     // Output the result
     let output_target = OutputTarget::from_option(config.output.file.clone());
     let effective_output = auto_detect_format(config.output.format, &output_target);
+
+    // Run NTIA validation if requested. A document on stdout stays the only
+    // thing there: the verdict used to come before it, and `-o json` was no
+    // JSON.
+    let ntia_failed = if config.validate_ntia {
+        let judged = whole.as_ref().unwrap_or_else(|| parsed.sbom());
+        let mut out: Box<dyn std::io::Write> =
+            if matches!(output_target, OutputTarget::Stdout) && is_document(effective_output) {
+                Box::new(std::io::stderr())
+            } else {
+                Box::new(std::io::stdout())
+            };
+        !super::validate::print_ntia_validation(judged, &compliance, &mut out)?
+    } else {
+        false
+    };
 
     // Resolve BOM profile (CLI override or auto-detect), of the whole SBOM
     // like the quality score it picks the scoring profile for.
@@ -244,11 +113,11 @@ pub fn run_view(config: ViewConfig) -> Result<i32> {
         // only where `validate` applies them.
         let mut app = view_app(parsed, whole, bom_profile, compliance);
         app.export_template = config.output.export_template.clone();
+        app.sla_policy = config.output.sla_days;
 
-        // Show enrichment warnings in TUI footer
-        #[cfg(feature = "enrichment")]
-        if !enrichment_warnings.is_empty() {
-            app.set_status_message(format!("Warning: {}", enrichment_warnings.join(", ")));
+        // The sources that gave no data, in the footer
+        if let Some(notice) = super::failed_enrichment_notice(&config.enrichment, &[&enrichment]) {
+            app.set_status_message(notice);
             app.status_sticky = true;
         }
 
@@ -278,11 +147,80 @@ pub fn run_view(config: ViewConfig) -> Result<i32> {
         )?;
     }
 
-    if config.fail_on_vuln && vuln_count > 0 {
+    if let Some(reason) = vuln_reason {
+        super::gates::say("Vulnerability gate", &reason);
         return Ok(crate::pipeline::exit_codes::VULNS_INTRODUCED);
+    }
+    // The verdict `validate --standard ntia` gives with the same code
+    if ntia_failed {
+        return Ok(crate::pipeline::exit_codes::CHANGES_DETECTED);
     }
 
     Ok(crate::pipeline::exit_codes::SUCCESS)
+}
+
+/// Why `--fail-on-vuln` fails on `sbom`: the vulnerabilities it lists at or
+/// above `floor`, the most severe named first. `None` when it lists none.
+///
+/// One nobody rated counts under every floor ([`Severity::meets_minimum`]):
+/// it is not known to be below it.
+fn vulnerabilities_listed(sbom: &NormalizedSbom, floor: Option<&Severity>) -> Option<String> {
+    let mut listed: Vec<_> = sbom
+        .components
+        .values()
+        .flat_map(|component| {
+            component
+                .vulnerabilities
+                .iter()
+                .map(move |v| (component, v))
+        })
+        .collect();
+    let rating = |v: &VulnerabilityRef| v.severity.clone().unwrap_or(Severity::Unknown);
+    let mut judged = String::new();
+    if let Some(floor) = floor {
+        let name = floor.to_string().to_lowercase();
+        let all = listed.len();
+        listed.retain(|(_, v)| severity_meets_minimum(&rating(v), floor));
+        if listed.len() < all {
+            tracing::info!(
+                "--fail-on-vuln does not judge {} below {name}",
+                super::gates::plural(all - listed.len(), "vulnerability", "vulnerabilities"),
+            );
+        }
+        let unrated = listed
+            .iter()
+            .filter(|(_, v)| rating(v) == Severity::Unknown)
+            .count();
+        judged = match unrated {
+            0 => format!(" at or above {name}"),
+            all if all == listed.len() => " with no rating".to_string(),
+            _ => format!(" at or above {name} or with no rating"),
+        };
+    }
+    if listed.is_empty() {
+        return None;
+    }
+    listed.sort_by_key(|(_, v)| rating(v).priority());
+    Some(format!(
+        "the SBOM lists {}{judged}{}",
+        super::gates::plural(listed.len(), "vulnerability", "vulnerabilities"),
+        super::gates::named(listed.iter().map(|(component, v)| {
+            super::gates::finding(&v.id, &component.name, component.version.as_deref())
+        })),
+    ))
+}
+
+/// Whether `format` is a document that other text on the same stream would
+/// break, rather than text for a terminal.
+const fn is_document(format: ReportFormat) -> bool {
+    !matches!(
+        format,
+        ReportFormat::Auto
+            | ReportFormat::Tui
+            | ReportFormat::Summary
+            | ReportFormat::Table
+            | ReportFormat::SideBySide
+    )
 }
 
 /// The compliance run of `view`: its `--as-of`, `--cra-product-class`, CRA
@@ -321,6 +259,9 @@ pub(crate) fn filter_view(
     parsed: &mut ParsedSbom,
     config: &ViewConfig,
 ) -> Result<Option<NormalizedSbom>> {
+    if let Some(ecosystem) = &config.ecosystem_filter {
+        super::warn_unmatched_ecosystem("--ecosystem", ecosystem, [parsed.sbom()]);
+    }
     let removed = filtered_out(parsed.sbom(), config)?;
     if removed.is_empty() {
         return Ok(None);
@@ -371,7 +312,7 @@ fn filtered_out(sbom: &NormalizedSbom, config: &ViewConfig) -> Result<HashSet<Ca
         .transpose()?;
 
     // Parse ecosystem filter if provided
-    let ecosystem_filter = config.ecosystem_filter.as_ref().map(|e| e.to_lowercase());
+    let ecosystem_filter = config.ecosystem_filter.as_deref().map(Ecosystem::from_name);
 
     // Collect keys to remove
     let keys_to_remove = sbom
@@ -385,10 +326,11 @@ fn filtered_out(sbom: &NormalizedSbom, config: &ViewConfig) -> Result<HashSet<Ca
 
             // Check severity filter
             if let Some(min_sev) = &min_severity {
+                // One nobody rated is not known to be below the threshold.
                 let has_matching_vuln = comp.vulnerabilities.iter().any(|v| {
                     v.severity
                         .as_ref()
-                        .is_some_and(|s| severity_meets_minimum(s, min_sev))
+                        .is_none_or(|s| severity_meets_minimum(s, min_sev))
                 });
                 if !has_matching_vuln && !comp.vulnerabilities.is_empty() {
                     return Some(key.clone());
@@ -400,15 +342,8 @@ fn filtered_out(sbom: &NormalizedSbom, config: &ViewConfig) -> Result<HashSet<Ca
             }
 
             // Check ecosystem filter
-            if let Some(eco_filter) = &ecosystem_filter {
-                let comp_eco = comp
-                    .ecosystem
-                    .as_ref()
-                    .map(|e| format!("{e:?}").to_lowercase())
-                    .unwrap_or_default();
-                if !comp_eco.contains(eco_filter) {
-                    return Some(key.clone());
-                }
+            if ecosystem_filter.is_some() && comp.ecosystem != ecosystem_filter {
+                return Some(key.clone());
             }
 
             None
@@ -424,26 +359,19 @@ fn filtered_out(sbom: &NormalizedSbom, config: &ViewConfig) -> Result<HashSet<Ca
 /// banana` behaved like no filter at all. It is now a hard error listing the
 /// valid values.
 fn parse_severity(s: &str) -> Result<Severity> {
-    match s.to_lowercase().as_str() {
-        "critical" => Ok(Severity::Critical),
-        "high" => Ok(Severity::High),
-        "medium" => Ok(Severity::Medium),
-        "low" => Ok(Severity::Low),
-        _ => anyhow::bail!("invalid --severity '{s}'; valid values: critical, high, medium, low"),
-    }
+    Severity::threshold(s).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --severity '{s}'; valid values: {}",
+            Severity::THRESHOLDS.join(", ")
+        )
+    })
 }
 
-/// Check if a severity meets the minimum threshold
+/// Whether a `--severity` filter at `minimum` keeps a vulnerability rated
+/// `severity`: its rating is `minimum` or above, or nobody rated it
+/// ([`Severity::meets_minimum`]).
 pub fn severity_meets_minimum(severity: &Severity, minimum: &Severity) -> bool {
-    let severity_order = |s: &Severity| match s {
-        Severity::Critical => 4,
-        Severity::High => 3,
-        Severity::Medium => 2,
-        Severity::Low => 1,
-        Severity::Info | Severity::None | Severity::Unknown => 0,
-    };
-
-    severity_order(severity) >= severity_order(minimum)
+    severity.meets_minimum(minimum)
 }
 
 /// Output view report to file or stdout: the components of `sbom`, the SBOM
@@ -469,6 +397,7 @@ fn output_view_report(
             ..Default::default()
         },
         view_cra_compliance: Some(cra_result),
+        sla: config.output.sla_days,
         sarif: match sarif_artifact {
             Some(artifact) => config.output.sarif_options().with_artifact(artifact),
             None => config.output.sarif_options(),
@@ -476,7 +405,7 @@ fn output_view_report(
         ..Default::default()
     };
 
-    let use_color = should_use_color(config.output.no_color);
+    let use_color = output_target.use_color(config.output.no_color);
     let reporter = create_reporter_with_options(effective_output, use_color);
     let report = reporter.generate_view_report(sbom, &report_config)?;
 
@@ -519,6 +448,20 @@ mod tests {
     }
 
     #[test]
+    fn a_rating_below_low_does_not_meet_low_and_no_rating_meets_every_minimum() {
+        assert!(!severity_meets_minimum(&Severity::Info, &Severity::Low));
+        assert!(!severity_meets_minimum(&Severity::None, &Severity::Low));
+        for minimum in [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert!(severity_meets_minimum(&Severity::Unknown, &minimum));
+        }
+    }
+
+    #[test]
     fn test_severity_order() {
         assert!(severity_meets_minimum(&Severity::Critical, &Severity::Low));
         assert!(severity_meets_minimum(
@@ -540,11 +483,13 @@ mod tests {
                 file: None,
                 report_types: crate::reports::ReportType::All,
                 no_color: false,
-                streaming: crate::config::StreamingConfig::default(),
+                streaming: None,
                 export_template: None,
                 sarif_base: None,
                 sarif_category: None,
                 sarif_max_results: None,
+                cra_violations: false,
+                sla_days: crate::diff::SlaPolicy::default(),
             },
             validate_ntia: false,
             min_severity: min_severity.map(str::to_string),
@@ -580,6 +525,41 @@ mod tests {
 
         let err = filtered_out(&sbom, &config).expect_err("should reject");
         assert!(err.to_string().contains("invalid --severity"));
+    }
+
+    /// `--ecosystem go` listed the Cargo packages too: the filter looked for
+    /// "go" inside "cargo".
+    #[test]
+    fn the_ecosystem_filter_compares_the_whole_name() {
+        use crate::model::Component;
+        let mut sbom = NormalizedSbom::default();
+        for (name, ecosystem) in [
+            ("cobra", Some(Ecosystem::Golang)),
+            ("serde", Some(Ecosystem::Cargo)),
+            ("rails", Some(Ecosystem::RubyGems)),
+            ("unknown", None),
+        ] {
+            let mut component = Component::new(name.to_string(), name.to_string());
+            component.ecosystem = ecosystem;
+            sbom.add_component(component);
+        }
+        let listed = |filter: &str| {
+            let mut config = test_view_config(None);
+            config.ecosystem_filter = Some(filter.to_string());
+            let removed = filtered_out(&sbom, &config).expect("filters");
+            sbom.components
+                .iter()
+                .filter(|(id, _)| !removed.contains(*id))
+                .map(|(_, component)| component.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        for go in ["go", "Go", "golang"] {
+            assert_eq!(listed(go), ["cobra"], "{go}");
+        }
+        assert_eq!(listed("cargo"), ["serde"]);
+        assert_eq!(listed("rubygems"), ["rails"]);
+        assert_eq!(listed("gem"), ["rails"]);
+        assert!(listed("car").is_empty());
     }
 
     /// A filter that removes components keeps the whole SBOM aside for the

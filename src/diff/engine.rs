@@ -12,7 +12,9 @@ use super::result::MatchMetrics;
 use super::traits::ChangeComputer;
 use super::{CostModel, DiffResult, GraphDiffConfig, MatchInfo, diff_dependency_graph};
 use crate::error::SbomDiffError;
-use crate::matching::{ComponentMatcher, FuzzyMatchConfig, FuzzyMatcher, RuleEngine};
+use crate::matching::{
+    ComponentMatcher, EcosystemRules, FuzzyMatchConfig, FuzzyMatcher, RuleEngine,
+};
 use crate::model::NormalizedSbom;
 use std::borrow::Cow;
 
@@ -24,6 +26,7 @@ pub struct DiffEngine {
     include_unchanged: bool,
     graph_diff_config: Option<GraphDiffConfig>,
     rule_engine: Option<RuleEngine>,
+    ecosystem_rules: Option<EcosystemRules>,
     custom_matcher: Option<Box<dyn ComponentMatcher>>,
     large_sbom_config: LargeSbomConfig,
 }
@@ -33,10 +36,11 @@ impl DiffEngine {
     pub fn new() -> Self {
         Self {
             cost_model: CostModel::default(),
-            fuzzy_config: FuzzyMatchConfig::balanced(),
+            fuzzy_config: FuzzyMatchConfig::default(),
             include_unchanged: false,
             graph_diff_config: None,
             rule_engine: None,
+            ecosystem_rules: None,
             custom_matcher: None,
             large_sbom_config: LargeSbomConfig::default(),
         }
@@ -70,6 +74,24 @@ impl DiffEngine {
     pub fn with_rule_engine(mut self, engine: RuleEngine) -> Self {
         self.rule_engine = Some(engine);
         self
+    }
+
+    /// Normalise names with the given ecosystem rules instead of the
+    /// built-in ones. Has no effect on a custom matcher
+    /// ([`with_matcher`](Self::with_matcher)), which brings its own.
+    pub fn with_ecosystem_rules(mut self, rules: EcosystemRules) -> Self {
+        self.ecosystem_rules = Some(rules);
+        self
+    }
+
+    /// The matcher a diff runs with when no custom matcher is set.
+    fn default_matcher(&self) -> FuzzyMatcher {
+        let matcher = FuzzyMatcher::new(self.fuzzy_config.clone())
+            .with_cross_ecosystem(self.large_sbom_config.cross_ecosystem.clone());
+        match &self.ecosystem_rules {
+            Some(rules) => matcher.with_ecosystem_rules(rules.clone()),
+            None => matcher,
+        }
     }
 
     /// Set a custom component matcher.
@@ -127,9 +149,15 @@ impl DiffEngine {
         // Quick check: if content hashes match, SBOMs are identical. With
         // --include-unchanged the caller asked for full inventory output, so
         // the shortcut would contradict the flag (identical SBOMs would be
-        // the one case with NO inventory) — fall through instead.
-        if old.content_hash == new.content_hash && old.content_hash != 0 && !self.include_unchanged
-        {
+        // the one case with NO inventory) — fall through instead. A
+        // vulnerability is inventory too, with or without the flag: it
+        // persists, which the result lists and `--fail-on-vex-gap` judges.
+        let has_inventory = self.include_unchanged
+            || new
+                .components
+                .values()
+                .any(|component| !component.vulnerabilities.is_empty());
+        if old.content_hash == new.content_hash && old.content_hash != 0 && !has_inventory {
             result.semantic_score = PERCENT_MAX;
             return Ok(result);
         }
@@ -151,8 +179,7 @@ impl DiffEngine {
         // Build component mappings using the configured matcher; the matcher
         // carries the cross-ecosystem policy so every candidate source scores
         // uniformly.
-        let default_matcher = FuzzyMatcher::new(self.fuzzy_config.clone())
-            .with_cross_ecosystem(self.large_sbom_config.cross_ecosystem.clone());
+        let default_matcher = self.default_matcher();
         let matcher: &dyn ComponentMatcher = self
             .custom_matcher
             .as_ref()
@@ -313,6 +340,11 @@ impl DiffEngine {
         result.match_metrics =
             Some(self.compute_match_metrics(match_result, old_filtered, new_filtered));
 
+        // What the change means for the cryptography of two CBOMs. Read
+        // from the two inventories, so it needs no matching and costs one
+        // pass over each SBOM's components.
+        result.crypto_regressions = super::crypto::crypto_regressions(old_filtered, new_filtered);
+
         if refresh_graph && let Some(ref graph_config) = self.graph_diff_config {
             let (graph_changes, graph_summary) = diff_dependency_graph(
                 old_filtered,
@@ -324,6 +356,7 @@ impl DiffEngine {
             result.graph_summary = Some(graph_summary);
         }
 
+        result.ml_regressions = super::result::find_ml_regressions(result);
         result.semantic_score = self.compute_semantic_score(result, old_filtered, new_filtered);
         result.calculate_summary();
     }
@@ -398,8 +431,7 @@ impl DiffEngine {
             };
 
         // Always recompute matching — it's needed for any section computer
-        let default_matcher = FuzzyMatcher::new(self.fuzzy_config.clone())
-            .with_cross_ecosystem(self.large_sbom_config.cross_ecosystem.clone());
+        let default_matcher = self.default_matcher();
         let matcher: &dyn ComponentMatcher = self
             .custom_matcher
             .as_ref()
@@ -470,16 +502,16 @@ impl DiffEngine {
         // Unchanged inventory entries (--include-unchanged) live in the
         // modified stream but are not changes; scoring must ignore them or
         // the flag would alter the semantic score.
-        let modified_count = result
+        let active_modified: Vec<_> = result
             .components
             .modified
             .iter()
             .filter(|c| c.change_type != crate::diff::ChangeType::Unchanged)
-            .count();
-        let raw_cost = self.cost_model.calculate_semantic_score(
+            .collect();
+        let base_cost = self.cost_model.calculate_semantic_score(
             result.components.added.len(),
             result.components.removed.len(),
-            modified_count,
+            active_modified.len(),
             result.licenses.component_changes.len(),
             result.vulnerabilities.introduced.len(),
             result.vulnerabilities.resolved.len(),
@@ -487,7 +519,47 @@ impl DiffEngine {
             result.dependencies.removed.len(),
         );
 
+        // Incorporate high-cost AI/dataset/crypto field changes (such as PII
+        // sensitivity escalations, training-dataset removals, re-quantization,
+        // or crypto downgrades) that `calculate_semantic_score`'s flat
+        // `version_minor` per-component charge otherwise ignores. Subtract the
+        // baseline modification/license costs already charged above so standard
+        // SBOM diffs are unaffected and license changes are never double-counted.
+        let specialized_extra_cost: f64 = active_modified
+            .iter()
+            .filter(|c| Self::has_specialized_field_change(c))
+            .map(|c| self.specialized_extra_cost(c))
+            .sum();
+
+        let raw_cost = base_cost + specialized_extra_cost;
+
         self.normalize_semantic_score(raw_cost, result, old_sbom, new_sbom)
+    }
+
+    /// What a specialized modification costs beyond the flat per-component
+    /// charge of `calculate_semantic_score`.
+    fn specialized_extra_cost(&self, change: &crate::diff::ComponentChange) -> f64 {
+        let mut already_counted = self.cost_model.version_minor;
+        if change
+            .field_changes
+            .iter()
+            .any(|fc| fc.field == "license" || fc.field == "concluded_license")
+        {
+            already_counted = already_counted.saturating_add(self.cost_model.license_changed);
+        }
+        f64::from(change.cost.saturating_sub(already_counted))
+    }
+
+    /// True when a modified component carries granular AI/ML, dataset, or
+    /// cryptographic field changes whose severity can exceed a routine version
+    /// bump.
+    fn has_specialized_field_change(change: &crate::diff::ComponentChange) -> bool {
+        change.field_changes.iter().any(|fc| {
+            fc.field.starts_with("ml_")
+                || fc.field.starts_with("dataset_")
+                || fc.field.starts_with("dataset.")
+                || fc.field.starts_with("crypto_")
+        })
     }
 
     /// Normalize `raw_cost` to a 0–100 similarity percentage against an
@@ -532,17 +604,28 @@ impl DiffEngine {
             + new_sbom.vulnerability_counts().total()) as f64
             * f64::from(self.cost_model.vulnerability_introduced);
         // Excludes Unchanged inventory entries, mirroring compute_semantic_score.
-        let modification_budget = result
+        // A specialized AI/dataset/crypto modification widens the budget by
+        // no more than the extra cost charged for it. A wider margin would
+        // dilute the rest of the diff, so that a further change could raise
+        // the score.
+        let standard_mod_unit = f64::from(
+            self.cost_model
+                .version_major
+                .max(self.cost_model.license_changed),
+        );
+        let modification_budget: f64 = result
             .components
             .modified
             .iter()
             .filter(|c| c.change_type != crate::diff::ChangeType::Unchanged)
-            .count() as f64
-            * f64::from(
-                self.cost_model
-                    .version_major
-                    .max(self.cost_model.license_changed),
-            );
+            .map(|c| {
+                if Self::has_specialized_field_change(c) {
+                    standard_mod_unit + self.specialized_extra_cost(c)
+                } else {
+                    standard_mod_unit
+                }
+            })
+            .sum();
 
         let total_budget =
             component_budget + dependency_budget + vulnerability_budget + modification_budget;
@@ -921,5 +1004,147 @@ mod tests {
         let result = engine(true).diff(&old, &new_same).expect("diff");
         assert_eq!(result.components.modified.len(), 1);
         assert_eq!(result.components.added.len(), 0);
+    }
+
+    /// A CycloneDX document of one library and these entries of one model.
+    fn with_model_entries(description: &str, entries: &[serde_json::Value]) -> NormalizedSbom {
+        let mut components = vec![serde_json::json!(
+            {"type": "library", "name": "gone", "version": "1.0.0", "purl": "pkg:npm/gone@1.0.0"}
+        )];
+        components.extend(entries.iter().map(|card| {
+            serde_json::json!({
+                "type": "machine-learning-model", "name": "clf", "version": "1.0.0",
+                "purl": "pkg:generic/clf@1.0.0", "description": description,
+                "modelCard": card,
+            })
+        }));
+        let document = serde_json::json!(
+            {"bomFormat": "CycloneDX", "specVersion": "1.6", "components": components}
+        );
+        crate::parsers::parse_sbom_str(&document.to_string()).expect("parse")
+    }
+
+    fn accuracy(value: &str) -> serde_json::Value {
+        serde_json::json!({"quantitativeAnalysis": {"performanceMetrics": [
+            {"type": "accuracy", "value": value}
+        ]}})
+    }
+
+    /// Entries of one model that disagree on a metric are read by the worst
+    /// value: the better one beside it must not pass the regression gate.
+    #[test]
+    fn a_duplicate_model_entry_cannot_hide_a_metric_regression() {
+        let old = with_model_entries("", &[accuracy("0.95")]);
+        for (values, previous, new_value) in [
+            (["0.50", "0.99"], 0.95, 0.5),
+            (["0.99", "0.50"], 0.95, 0.5),
+            // The worst value is found among different units too.
+            (["85%", "0.99"], 95.0, 85.0),
+            (["99%", "0.50"], 0.95, 0.5),
+        ] {
+            let new = with_model_entries("", &values.map(accuracy));
+            let diff = DiffEngine::new().diff(&old, &new).expect("diff");
+            assert_eq!(diff.ml_regressions.len(), 1, "{values:?}");
+            assert_eq!(diff.ml_regressions[0].previous_value, previous);
+            assert_eq!(diff.ml_regressions[0].new_value, new_value);
+        }
+    }
+
+    /// An entry listed twice reads as the entry listed once, whatever order
+    /// its lists are in.
+    #[test]
+    fn an_entry_listed_twice_reports_no_reordered_list() {
+        let card = serde_json::json!({"considerations": {"useCases": ["zeta", "alpha"]}});
+        let old = with_model_entries("old", std::slice::from_ref(&card));
+        let new = with_model_entries("new", &[card.clone(), card]);
+        let diff = DiffEngine::new().diff(&old, &new).expect("diff");
+        let fields: Vec<&str> = diff.components.modified[0]
+            .field_changes
+            .iter()
+            .map(|change| change.field.as_str())
+            .collect();
+        assert_eq!(fields, ["description"]);
+    }
+
+    /// A further change never makes two documents more alike.
+    #[test]
+    fn a_metric_regression_does_not_raise_the_similarity_score() {
+        let old = with_model_entries("old", &[accuracy("0.9")]);
+        let mut bumped = with_model_entries("new", &[accuracy("0.9")]);
+        let mut regressed = with_model_entries("new", &[accuracy("0.8")]);
+        for sbom in [&mut bumped, &mut regressed] {
+            sbom.components
+                .retain(|_, component| component.name != "gone");
+        }
+        let score = |new: &NormalizedSbom| {
+            DiffEngine::new()
+                .diff(&old, new)
+                .expect("diff")
+                .semantic_score
+        };
+        assert!(score(&regressed) <= score(&bumped));
+    }
+
+    #[test]
+    fn high_cost_ai_changes_reduce_semantic_score_and_respect_cost_models() {
+        use crate::model::{Component, ComponentType, DatasetInfo, DatasetRef, MlModelInfo};
+
+        let make_aibom = |card_url: &str, has_ds: bool, sensitivity: Vec<&str>| {
+            let mut sbom = NormalizedSbom::default();
+            let mut model = Component::new("classifier".to_string(), "model-1".to_string())
+                .with_version("1.0.0".to_string());
+            model.component_type = ComponentType::MachineLearningModel;
+            model.ml_model = Some(Box::new(MlModelInfo {
+                model_card_url: Some(card_url.to_string()),
+                training_datasets: if has_ds {
+                    vec![DatasetRef {
+                        reference: Some("ds-1".to_string()),
+                        name: Some("corpus".to_string()),
+                        purl: None,
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }));
+            sbom.add_component(model);
+
+            let mut ds = Component::new("corpus".to_string(), "ds-1".to_string())
+                .with_version("1.0.0".to_string());
+            ds.component_type = ComponentType::Data;
+            ds.dataset = Some(DatasetInfo {
+                dataset_type: Some("training".to_string()),
+                sensitivity_classifications: sensitivity.into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+            sbom.add_component(ds);
+            sbom
+        };
+
+        let base = make_aibom("https://example.test/v1", true, vec!["public"]);
+        let benign = make_aibom("https://example.test/v2", true, vec!["public"]);
+        let severe = make_aibom("https://example.test/v1", false, vec!["public", "pii"]);
+
+        let default_engine = DiffEngine::new();
+        let benign_diff = default_engine.diff(&base, &benign).expect("benign diff");
+        let severe_diff = default_engine.diff(&base, &severe).expect("severe diff");
+
+        assert!(
+            severe_diff.semantic_score < benign_diff.semantic_score,
+            "high-cost AI provenance loss + PII escalation ({:.1}) must score lower than benign card URL edit ({:.1})",
+            severe_diff.semantic_score,
+            benign_diff.semantic_score
+        );
+
+        let compliance_engine = DiffEngine::new().with_cost_model(CostModel::compliance_focused());
+        let compliance_severe = compliance_engine
+            .diff(&base, &severe)
+            .expect("compliance severe diff");
+        assert!(
+            compliance_severe.semantic_score < severe_diff.semantic_score,
+            "compliance_focused cost model ({:.1}) must penalize AI governance regressions more than default ({:.1})",
+            compliance_severe.semantic_score,
+            severe_diff.semantic_score
+        );
     }
 }

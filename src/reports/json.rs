@@ -1,11 +1,14 @@
 //! JSON report generator.
 
-use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType};
+use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType, Tool};
 use crate::diff::DiffResult;
 use crate::model::{Component, NormalizedSbom, VulnerabilityRef};
 use crate::quality::ComplianceResult;
-use chrono::{DateTime, Utc};
+use crate::utils::time::TimestampExt as _;
+use jiff::Timestamp;
 use serde::Serialize;
+use std::collections::BTreeMap;
+use std::io::Write;
 
 /// JSON report generator
 pub struct JsonReporter {
@@ -56,20 +59,32 @@ impl ReportGenerator for JsonReporter {
         new_sbom: &NormalizedSbom,
         config: &ReportConfig,
     ) -> Result<String, ReportError> {
+        let mut json = Vec::new();
+        self.write_diff_report(result, old_sbom, new_sbom, config, &mut json)?;
+        String::from_utf8(json).map_err(|e| ReportError::SerializationError(e.to_string()))
+    }
+
+    /// The report goes to the writer as it is serialized: it is never one
+    /// string in memory, whatever its size.
+    fn write_diff_report(
+        &self,
+        result: &DiffResult,
+        old_sbom: &NormalizedSbom,
+        new_sbom: &NormalizedSbom,
+        config: &ReportConfig,
+        writer: &mut dyn Write,
+    ) -> Result<(), ReportError> {
         let old_cra = config.old_cra_compliance_or_bare(old_sbom);
         let new_cra = config.new_cra_compliance_or_bare(new_sbom);
         let cra_compliance = CraCompliance {
-            old: CraComplianceDetail::from_result(old_cra),
-            new: CraComplianceDetail::from_result(new_cra),
+            old: CraComplianceDetail::from_result(old_cra, config.cra_violations),
+            new: CraComplianceDetail::from_result(new_cra, config.cra_violations),
         };
 
         let report = JsonDiffReport {
             metadata: JsonReportMetadata {
-                tool: ToolInfo {
-                    name: "sbom-tools".to_string(),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                },
-                generated_at: Utc::now().to_rfc3339(),
+                tool: Tool::THIS,
+                generated_at: Timestamp::now().to_rfc3339(),
                 old_sbom: SbomInfo {
                     format: old_sbom.document.format.to_string(),
                     file_path: config.metadata.old_sbom_path.clone(),
@@ -87,6 +102,7 @@ impl ReportGenerator for JsonReporter {
                     added: result.summary.components_added,
                     removed: result.summary.components_removed,
                     modified: result.summary.components_modified,
+                    renamed: result.summary.components_renamed,
                 },
                 vulnerabilities: VulnerabilitySummary {
                     introduced: result.summary.vulnerabilities_introduced,
@@ -94,6 +110,7 @@ impl ReportGenerator for JsonReporter {
                     persistent: result.summary.vulnerabilities_persistent,
                 },
                 metadata_changes: result.summary.metadata_changes_count,
+                graph_changes: result.graph_summary.as_ref(),
                 semantic_score: result.semantic_score,
             },
             cra_compliance,
@@ -101,6 +118,11 @@ impl ReportGenerator for JsonReporter {
                 None
             } else {
                 Some(&result.ml_regressions)
+            },
+            crypto_regressions: if result.crypto_regressions.is_empty() {
+                None
+            } else {
+                Some(&result.crypto_regressions)
             },
             reports: if self.summary_only {
                 None
@@ -128,6 +150,15 @@ impl ReportGenerator for JsonReporter {
                     } else {
                         None
                     },
+                    // The list a graph diff made, empty or not; a run
+                    // without one has no list.
+                    graph_changes: if result.graph_summary.is_some()
+                        && config.includes(ReportType::Dependencies)
+                    {
+                        Some(&result.graph_changes)
+                    } else {
+                        None
+                    },
                     licenses: if config.includes(ReportType::Licenses) {
                         Some(LicensesReport {
                             new_licenses: &result.licenses.new_licenses,
@@ -141,12 +172,15 @@ impl ReportGenerator for JsonReporter {
                         Some(VulnerabilitiesReport {
                             introduced: VulnerabilityWithSla::from_slice(
                                 &result.vulnerabilities.introduced,
+                                &config.sla,
                             ),
                             resolved: VulnerabilityWithSla::from_slice(
                                 &result.vulnerabilities.resolved,
+                                &config.sla,
                             ),
                             persistent: VulnerabilityWithSla::from_slice(
                                 &result.vulnerabilities.persistent,
+                                &config.sla,
                             ),
                         })
                     } else {
@@ -156,14 +190,23 @@ impl ReportGenerator for JsonReporter {
             },
         };
 
-        let json = if self.pretty {
-            serde_json::to_string_pretty(&report)
+        // The serializer writes token by token. A buffer of its own turns
+        // those into one call through the `dyn Write` per 64 KiB.
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, writer);
+        if self.pretty {
+            serde_json::to_writer_pretty(&mut out, &report)
         } else {
-            serde_json::to_string(&report)
+            serde_json::to_writer(&mut out, &report)
         }
-        .map_err(|e| ReportError::SerializationError(e.to_string()))?;
-
-        Ok(json)
+        .map_err(|e| {
+            if e.is_io() {
+                ReportError::IoError(e.into())
+            } else {
+                ReportError::SerializationError(e.to_string())
+            }
+        })?;
+        out.flush()?;
+        Ok(())
     }
 
     fn generate_view_report(
@@ -172,7 +215,9 @@ impl ReportGenerator for JsonReporter {
         config: &ReportConfig,
     ) -> Result<String, ReportError> {
         let cra_result = config.view_cra_compliance_or_bare(sbom);
-        let compliance = CraComplianceDetail::from_result(cra_result);
+        // One SBOM, and its compliance is what the view is for: every
+        // finding.
+        let compliance = CraComplianceDetail::from_result(cra_result, true);
 
         let direct_ids = sbom.direct_dependency_ids();
         let primary_id = sbom.primary_component_id.as_ref();
@@ -206,6 +251,9 @@ impl ReportGenerator for JsonReporter {
                         .as_ref()
                         .and_then(|e| e.eol_date.map(|d| d.to_string())),
                     eol_product: c.eol.as_ref().map(|e| e.product.clone()),
+                    component_type: c.component_type.to_string(),
+                    ml_model: c.ml_model.as_deref().cloned(),
+                    dataset: c.dataset.clone(),
                 }
             })
             .collect();
@@ -220,11 +268,8 @@ impl ReportGenerator for JsonReporter {
 
         let report = JsonViewReport {
             metadata: JsonViewMetadata {
-                tool: ToolInfo {
-                    name: "sbom-tools".to_string(),
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                },
-                generated_at: Utc::now().to_rfc3339(),
+                tool: Tool::THIS,
+                generated_at: Timestamp::now().to_rfc3339(),
                 sbom: SbomInfo {
                     format: sbom.document.format.to_string(),
                     file_path: config.metadata.old_sbom_path.clone(),
@@ -234,6 +279,20 @@ impl ReportGenerator for JsonReporter {
             summary: ViewSummary {
                 total_components: sbom.component_count(),
                 total_dependencies: sbom.edges.len(),
+                bom_profile: crate::model::BomProfile::detect(sbom).label().to_string(),
+                ml_models_count: sbom
+                    .components
+                    .values()
+                    .filter(|c| {
+                        c.component_type == crate::model::ComponentType::MachineLearningModel
+                            || c.ml_model.is_some()
+                    })
+                    .count(),
+                datasets_count: sbom
+                    .components
+                    .values()
+                    .filter(|c| c.dataset.is_some())
+                    .count(),
                 ecosystems: sbom
                     .ecosystems()
                     .iter()
@@ -266,10 +325,14 @@ impl ReportGenerator for JsonReporter {
 #[derive(Serialize)]
 struct JsonDiffReport<'a> {
     metadata: JsonReportMetadata,
-    summary: JsonSummary,
+    summary: JsonSummary<'a>,
     cra_compliance: CraCompliance,
     #[serde(skip_serializing_if = "Option::is_none")]
     ml_regressions: Option<&'a [crate::diff::MlRegression]>,
+    /// The cryptographic downgrades between two CBOMs; absent when there
+    /// are none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crypto_regressions: Option<&'a [crate::diff::CryptoRegression]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reports: Option<JsonReports<'a>>,
 }
@@ -280,12 +343,51 @@ struct CraCompliance {
     new: CraComplianceDetail,
 }
 
+/// The CRA compliance of one SBOM of a diff.
+///
+/// A summary unless the report was asked for every finding: the verdict,
+/// the level, the counts and the applicability, with how many findings each
+/// rule and each article has. The findings are about 1 KB each and one or
+/// more per component: written by default they were 98% of a report.
 #[derive(Serialize)]
 struct CraComplianceDetail {
     #[serde(flatten)]
-    result: ComplianceResult,
+    result: CraResult,
+    /// How many findings each rule has, by rule id.
+    violations_by_rule: BTreeMap<&'static str, usize>,
     /// Summary of violations grouped by CRA article
     article_summary: CraArticleSummary,
+}
+
+/// A compliance result, whole or without its per-finding lists.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CraResult {
+    Full(Box<ComplianceResult>),
+    Summary(serde_json::Map<String, serde_json::Value>),
+}
+
+impl CraResult {
+    /// The lists a summary leaves out. They are left out and not emptied:
+    /// an empty `violations` would read as "no violations".
+    const LISTS: [&'static str; 3] = ["violations", "passed", "evaluated"];
+
+    fn summary(mut result: ComplianceResult) -> Self {
+        // Dropped before the rest is turned into JSON: the lists are most
+        // of a result, and a summary pays for none of them.
+        result.violations = Vec::new();
+        result.passed = Vec::new();
+        result.evaluated = Vec::new();
+        let mut fields = match serde_json::to_value(&result) {
+            Ok(serde_json::Value::Object(fields)) => fields,
+            // A compliance result is a struct of plain data.
+            _ => serde_json::Map::new(),
+        };
+        for list in Self::LISTS {
+            fields.remove(list);
+        }
+        Self::Summary(fields)
+    }
 }
 
 #[derive(Serialize)]
@@ -322,7 +424,11 @@ struct CraArticleSummary {
 }
 
 impl CraComplianceDetail {
-    fn from_result(result: ComplianceResult) -> Self {
+    fn from_result(result: ComplianceResult, with_findings: bool) -> Self {
+        let mut violations_by_rule = BTreeMap::new();
+        for violation in &result.violations {
+            *violations_by_rule.entry(violation.rule_id).or_default() += 1;
+        }
         let mut summary = CraArticleSummary {
             machine_readable: 0,
             art_13_17: 0,
@@ -366,7 +472,12 @@ impl CraComplianceDetail {
         }
 
         Self {
-            result,
+            result: if with_findings {
+                CraResult::Full(Box::new(result))
+            } else {
+                CraResult::summary(result)
+            },
+            violations_by_rule,
             article_summary: summary,
         }
     }
@@ -374,16 +485,10 @@ impl CraComplianceDetail {
 
 #[derive(Serialize)]
 struct JsonReportMetadata {
-    tool: ToolInfo,
+    tool: Tool,
     generated_at: String,
     old_sbom: SbomInfo,
     new_sbom: SbomInfo,
-}
-
-#[derive(Serialize)]
-struct ToolInfo {
-    name: String,
-    version: String,
 }
 
 #[derive(Serialize)]
@@ -395,12 +500,16 @@ struct SbomInfo {
 }
 
 #[derive(Serialize)]
-struct JsonSummary {
+struct JsonSummary<'a> {
     total_changes: usize,
     components: ComponentSummary,
     vulnerabilities: VulnerabilitySummary,
     /// Count of document-level metadata changes (author/tool/timestamp/etc.).
     metadata_changes: usize,
+    /// The graph changes of `--graph-diff`, counted by kind and by impact.
+    /// Omitted when the run did not diff the graphs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_changes: Option<&'a crate::diff::GraphChangeSummary>,
     semantic_score: f64,
 }
 
@@ -409,6 +518,8 @@ struct ComponentSummary {
     added: usize,
     removed: usize,
     modified: usize,
+    /// How many of `modified` pair two components whose names differ.
+    renamed: usize,
 }
 
 #[derive(Serialize)]
@@ -427,6 +538,11 @@ struct JsonReports<'a> {
     components: Option<ComponentsReport<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<DependenciesReport<'a>>,
+    /// The graph changes of `--graph-diff`: the list `diff-multi`,
+    /// `timeline` and `matrix` write. Part of the dependencies section;
+    /// omitted when the run did not diff the graphs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_changes: Option<&'a [crate::diff::DependencyGraphChange]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     licenses: Option<LicensesReport<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -470,8 +586,8 @@ struct VulnerabilityWithSla {
 }
 
 impl VulnerabilityWithSla {
-    fn from_detail(v: &crate::diff::VulnerabilityDetail) -> Self {
-        let sla = v.sla_status();
+    fn from_detail(v: &crate::diff::VulnerabilityDetail, policy: &crate::diff::SlaPolicy) -> Self {
+        let sla = v.sla_status(policy);
         let (status_text, category) = match &sla {
             crate::diff::SlaStatus::Overdue(days) => (format!("{days}d overdue"), "overdue"),
             crate::diff::SlaStatus::DueSoon(days) => (format!("{days}d remaining"), "due_soon"),
@@ -490,8 +606,11 @@ impl VulnerabilityWithSla {
         }
     }
 
-    fn from_slice(vulns: &[crate::diff::VulnerabilityDetail]) -> Vec<Self> {
-        vulns.iter().map(Self::from_detail).collect()
+    fn from_slice(
+        vulns: &[crate::diff::VulnerabilityDetail],
+        policy: &crate::diff::SlaPolicy,
+    ) -> Vec<Self> {
+        vulns.iter().map(|v| Self::from_detail(v, policy)).collect()
     }
 }
 
@@ -511,7 +630,7 @@ struct JsonViewReport {
 
 #[derive(Serialize)]
 struct JsonViewMetadata {
-    tool: ToolInfo,
+    tool: Tool,
     generated_at: String,
     sbom: SbomInfo,
 }
@@ -520,8 +639,17 @@ struct JsonViewMetadata {
 struct ViewSummary {
     total_components: usize,
     total_dependencies: usize,
+    bom_profile: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    ml_models_count: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    datasets_count: usize,
     ecosystems: Vec<String>,
     vulnerability_counts: crate::model::VulnerabilityCounts,
+}
+
+const fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Serialize)]
@@ -529,6 +657,7 @@ struct ComponentView {
     name: String,
     version: Option<String>,
     ecosystem: Option<String>,
+    component_type: String,
     licenses: Vec<String>,
     supplier: Option<String>,
     /// "primary", "direct", or "transitive" relative to the SBOM's primary component.
@@ -543,6 +672,10 @@ struct ComponentView {
     eol_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     eol_product: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ml_model: Option<crate::model::MlModelInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset: Option<crate::model::DatasetInfo>,
 }
 
 #[derive(Serialize, Clone, Copy)]
@@ -596,9 +729,11 @@ struct VulnerabilityView {
     /// KEV catalog metadata (due date, ransomware flag, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
     kev_info: Option<KevInfoView>,
-    /// VEX status when an applicable VEX statement is attached.
+    /// VEX status when an applicable VEX statement is attached: the object
+    /// the normalized model has (`status`, `justification`,
+    /// `action_statement`, `impact_statement`, `responses`, `detail`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    vex_status: Option<String>,
+    vex_status: Option<crate::model::VexStatus>,
     /// Short description, when supplied by the source.
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
@@ -643,7 +778,7 @@ impl From<&VulnerabilityRef> for VulnerabilityView {
                 due_date: rfc3339(k.due_date),
                 known_ransomware_use: k.known_ransomware_use,
             }),
-            vex_status: v.vex_status.as_ref().map(|s| format!("{s:?}")),
+            vex_status: v.vex_status.clone(),
             description: v.description.clone(),
             published: v.published.map(rfc3339),
             modified: v.modified.map(rfc3339),
@@ -651,7 +786,7 @@ impl From<&VulnerabilityRef> for VulnerabilityView {
     }
 }
 
-fn rfc3339(dt: DateTime<Utc>) -> String {
+fn rfc3339(dt: Timestamp) -> String {
     dt.to_rfc3339()
 }
 

@@ -6,6 +6,7 @@ use crate::tui::app_states::source::{
     JsonTreeNode, JsonValueType, SourceChangeStatus, SourcePanelState, SourceSortMode,
     SourceViewMode,
 };
+use crate::tui::shared::text::{sanitized_display_width, write_cell_char};
 use crate::tui::theme::colors;
 use ratatui::{
     buffer::Buffer,
@@ -134,10 +135,13 @@ pub fn flatten_json_tree(
 }
 
 /// Render a source panel (dispatches to tree or raw based on view mode).
+///
+/// It reads the state and changes none of it: [`prepare_source_panel`] must
+/// have run for the same `area` since the state last changed.
 pub fn render_source_panel(
     frame: &mut Frame,
     area: Rect,
-    state: &mut SourcePanelState,
+    state: &SourcePanelState,
     title: &str,
     is_focused: bool,
 ) {
@@ -147,11 +151,216 @@ pub fn render_source_panel(
     }
 }
 
+/// Where a source panel drawn in some area puts its parts.
+///
+/// [`prepare_source_panel`] and the two renderers all lay the panel out
+/// through [`panel_layout`], so the rows the scroll step keeps the cursor in
+/// are the rows that are drawn. They used to differ by the summary line and
+/// the path line, and the cursor of a scrolled tree was drawn nowhere.
+struct PanelLayout {
+    /// The change summary line: diff mode only, when there is room.
+    summary: Option<Rect>,
+    /// The line that shows the path of the selected node.
+    path: Option<Rect>,
+    /// The rows that show the tree or the text.
+    rows: Rect,
+    /// The search bar: the last row of the panel while a query is typed or
+    /// kept. The rows above it are the list's, so the row a search goes to
+    /// is never under the bar.
+    search: Option<Rect>,
+}
+
+/// The first row of `area`, and the rest of it.
+const fn split_first_row(area: Rect) -> (Rect, Rect) {
+    (
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: 1,
+        },
+        Rect {
+            x: area.x,
+            y: area.y + 1,
+            width: area.width,
+            height: area.height.saturating_sub(1),
+        },
+    )
+}
+
+/// The last row of `area`, and the rows above it.
+const fn split_last_row(area: Rect) -> (Rect, Rect) {
+    let above = area.height.saturating_sub(1);
+    (
+        Rect {
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: above,
+        },
+        Rect {
+            x: area.x,
+            y: area.y + above,
+            width: area.width,
+            height: area.height - above,
+        },
+    )
+}
+
+/// The path of the selected node, as the path line shows it (empty when the
+/// selection has none).
+fn selected_path(state: &SourcePanelState) -> String {
+    match state.view_mode {
+        SourceViewMode::Tree => state
+            .cached_flat_items
+            .get(state.selected)
+            .map_or_else(String::new, |item| breadcrumb_from_node_id(&item.node_id)),
+        SourceViewMode::Raw => state
+            .raw_line_node_ids
+            .get(state.selected)
+            .filter(|node_id| !node_id.is_empty())
+            .map_or_else(String::new, |node_id| breadcrumb_from_node_id(node_id)),
+    }
+}
+
+/// Lay out the panel that is drawn at `area` (its border included).
+fn panel_layout(state: &SourcePanelState, area: Rect) -> PanelLayout {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+
+    // Change summary line (only in diff mode with sufficient height)
+    let (summary, inner) = if !state.change_annotations.is_empty() && inner.height > 5 {
+        let (summary, rest) = split_first_row(inner);
+        (Some(summary), rest)
+    } else {
+        (None, inner)
+    };
+
+    // The tree view keeps the path line even when the selection has no
+    // path; the raw view has one only for a line that belongs to a node.
+    let has_path = inner.height > 3
+        && match state.view_mode {
+            SourceViewMode::Tree => true,
+            SourceViewMode::Raw => state.json_tree.is_some() && !selected_path(state).is_empty(),
+        };
+    let (path, rows) = if has_path {
+        let (path, rest) = split_first_row(inner);
+        (Some(path), rest)
+    } else {
+        (None, inner)
+    };
+
+    let has_search = (state.search_active || !state.search_query.is_empty()) && rows.height > 1;
+    let (rows, search) = if has_search {
+        let (rows, search) = split_last_row(rows);
+        (rows, Some(search))
+    } else {
+        (rows, None)
+    };
+
+    PanelLayout {
+        summary,
+        path,
+        rows,
+        search,
+    }
+}
+
+/// Bring a panel's state up to date for a frame that draws it at `area`:
+/// the row list, the selection, the change positions the summary line
+/// shows, the scroll position, which keeps the selection among the rows
+/// the panel has room for, and where those rows are (for the mouse).
+pub fn prepare_source_panel(state: &mut SourcePanelState, area: Rect) {
+    // A search of the tree marks rows of the list and may be waiting to
+    // select one: the list is final here (the diff has aligned its panels).
+    state.sync_search_rows();
+    // The selection first: the raw view's layout depends on it.
+    state.clamp_selection_to_rows();
+    let layout = panel_layout(state, area);
+    if layout.summary.is_some()
+        && state.change_indices.is_empty()
+        && !state.change_annotations.is_empty()
+    {
+        // Built lazily on the first n/N press otherwise, but the summary
+        // line needs them at once.
+        state.build_change_indices();
+    }
+    state.scroll_to_selection(layout.rows.height as usize);
+    state.rows_area = layout.rows;
+}
+
+/// The row of the list (a row of the tree, or a line of the text) that the
+/// last frame drew at this screen position, if it drew one there. A click
+/// is mapped to a row through it: by the panel's own rows and its own
+/// scroll position.
+pub(crate) fn row_at(state: &SourcePanelState, column: u16, row: u16) -> Option<usize> {
+    let rows = state.rows_area;
+    if !rows.contains(ratatui::layout::Position::new(column, row)) {
+        return None;
+    }
+    let below_first = usize::from(row - rows.y);
+    match state.view_mode {
+        SourceViewMode::Tree => {
+            let index = state.scroll_offset + below_first;
+            (index < state.cached_flat_items.len()).then_some(index)
+        }
+        // The text is not always drawn from the scroll position on: with
+        // folded regions the lines that are left are windowed around the
+        // selection. The renderer's own list says which line is where.
+        SourceViewMode::Raw => build_visible_lines(state, usize::from(rows.height))
+            .get(below_first)
+            .copied(),
+    }
+}
+
+/// Draw the path line: the end of the path when it is too long.
+fn render_path_line(
+    frame: &mut Frame,
+    area: Rect,
+    path: String,
+    scheme: &crate::tui::theme::ColorScheme,
+) {
+    if path.is_empty() {
+        return;
+    }
+    let width = area.width as usize;
+    let shown = if UnicodeWidthStr::width(path.as_str()) > width {
+        // Take chars from the end, measured by display width
+        let target = width.saturating_sub(3);
+        let mut taken = 0;
+        let trimmed: String = path
+            .chars()
+            .rev()
+            .take_while(|ch| {
+                let w = UnicodeWidthChar::width(*ch).unwrap_or(1);
+                if taken + w > target {
+                    return false;
+                }
+                taken += w;
+                true
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("...{trimmed}")
+    } else {
+        path
+    };
+    render_str(
+        frame.buffer_mut(),
+        area.x,
+        area.y,
+        &shown,
+        area.width,
+        Style::default().fg(scheme.text_muted).italic(),
+    );
+}
+
 /// Render the JSON tree view.
 fn render_source_tree(
     frame: &mut Frame,
     area: Rect,
-    state: &mut SourcePanelState,
+    state: &SourcePanelState,
     title: &str,
     is_focused: bool,
 ) {
@@ -190,8 +399,8 @@ fn render_source_tree(
     let preliminary_inner = preliminary_block.inner(area);
     drop(preliminary_block);
 
-    // Pre-compute item count for status bar
-    state.ensure_flat_cache();
+    // Item count for status bar (the row list is brought up to date by
+    // prepare_source_panel)
     let pre_item_count = state.cached_flat_items.len();
     let percent = ((state.selected + 1) * 100)
         .checked_div(pre_item_count)
@@ -247,92 +456,20 @@ fn render_source_tree(
         return;
     }
 
-    // State should be pre-computed via prepare_source_render() before frame render
+    // State is pre-computed by prepare_source_panel() before the frame
     let item_count = state.cached_flat_items.len();
 
-    // Change summary bar (only in diff mode with sufficient height)
-    let (summary_area, inner) = if !state.change_annotations.is_empty() && inner.height > 5 {
-        (
-            Some(Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            }),
-            Rect {
-                x: inner.x,
-                y: inner.y + 1,
-                width: inner.width,
-                height: inner.height.saturating_sub(1),
-            },
-        )
-    } else {
-        (None, inner)
-    };
-
-    if let Some(sa) = summary_area {
-        // Ensure change_indices is populated (lazily built on first n/N press,
-        // but the summary bar needs it immediately)
-        if state.change_indices.is_empty() && !state.change_annotations.is_empty() {
-            state.build_change_indices();
-        }
-        render_change_summary_bar(frame, sa, state, item_count, &scheme);
+    let layout = panel_layout(state, area);
+    if let Some(summary_area) = layout.summary {
+        render_change_summary_bar(frame, summary_area, state, item_count, &scheme);
     }
+    if let Some(path_area) = layout.path {
+        render_path_line(frame, path_area, selected_path(state), &scheme);
+    }
+    let inner = layout.rows;
 
-    // Render JSON path breadcrumb
-    let inner = if inner.height > 3 {
-        let breadcrumb = state
-            .cached_flat_items
-            .get(state.selected)
-            .map_or_else(String::new, |selected_item| {
-                breadcrumb_from_node_id(&selected_item.node_id)
-            });
-        if !breadcrumb.is_empty() {
-            let bc_style = Style::default().fg(scheme.text_muted).italic();
-            let bc_width = inner.width as usize;
-            let bc_display = if UnicodeWidthStr::width(breadcrumb.as_str()) > bc_width {
-                // Take chars from the end, measured by display width
-                let target = bc_width.saturating_sub(3);
-                let mut width = 0;
-                let trimmed: String = breadcrumb
-                    .chars()
-                    .rev()
-                    .take_while(|ch| {
-                        let w = UnicodeWidthChar::width(*ch).unwrap_or(1);
-                        if width + w > target {
-                            return false;
-                        }
-                        width += w;
-                        true
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("...{trimmed}")
-            } else {
-                breadcrumb
-            };
-            render_str(
-                frame.buffer_mut(),
-                inner.x,
-                inner.y,
-                &bc_display,
-                inner.width,
-                bc_style,
-            );
-        }
-        Rect {
-            x: inner.x,
-            y: inner.y + 1,
-            width: inner.width,
-            height: inner.height - 1,
-        }
-    } else {
-        inner
-    };
-
-    // Scroll/viewport already adjusted by prepare_source_render()
+    // Scroll/viewport already adjusted by prepare_source_panel(), for
+    // these same rows
     let visible_height = inner.height as usize;
 
     // When the scrollbar will render it overdraws the last column AFTER the
@@ -377,6 +514,13 @@ fn render_source_tree(
             let style = Style::default()
                 .fg(scheme.muted)
                 .add_modifier(Modifier::DIM);
+            // A gap row can be selected: show the cursor on it, as on a
+            // collapsed placeholder.
+            let style = if is_selected {
+                style.add_modifier(Modifier::REVERSED)
+            } else {
+                style
+            };
             // Gutter space + indent to align with component depth
             let indent = "      ";
             let display = format!("{indent}{}", item.display_key);
@@ -733,7 +877,7 @@ fn render_source_tree(
             && state.search_query.len() >= 2
             && state.search_matches.binary_search(&abs_idx).is_ok()
         {
-            let is_current = state.search_matches.get(state.search_current) == Some(&abs_idx);
+            let is_current = state.is_current_search_row(abs_idx);
             let display_text = format!(
                 "{}: {}{}",
                 item.display_key, item.value_preview, item.child_count_label
@@ -752,7 +896,9 @@ fn render_source_tree(
     }
 
     // Search bar
-    render_search_bar(frame, inner, state, &scheme);
+    if let Some(search_area) = layout.search {
+        render_search_bar(frame, search_area, state, &scheme);
+    }
 
     // Scrollbar
     if item_count > visible_height {
@@ -769,7 +915,7 @@ fn render_source_tree(
 fn render_source_raw(
     frame: &mut Frame,
     area: Rect,
-    state: &mut SourcePanelState,
+    state: &SourcePanelState,
     title: &str,
     is_focused: bool,
 ) {
@@ -834,87 +980,16 @@ fn render_source_raw(
         return;
     }
 
-    // State should be pre-computed via prepare_source_render() before frame render
-
-    // Change summary bar (only in diff mode with sufficient height)
-    let (summary_area, inner) = if !state.change_annotations.is_empty() && inner.height > 5 {
-        (
-            Some(Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            }),
-            Rect {
-                x: inner.x,
-                y: inner.y + 1,
-                width: inner.width,
-                height: inner.height.saturating_sub(1),
-            },
-        )
-    } else {
-        (None, inner)
-    };
-
-    if let Some(sa) = summary_area {
-        if state.change_indices.is_empty() && !state.change_annotations.is_empty() {
-            state.build_change_indices();
-        }
-        render_change_summary_bar(frame, sa, state, total_lines, &scheme);
+    // State is pre-computed by prepare_source_panel() before the frame
+    let layout = panel_layout(state, area);
+    if let Some(summary_area) = layout.summary {
+        render_change_summary_bar(frame, summary_area, state, total_lines, &scheme);
     }
-
-    // Breadcrumb bar for raw mode (like tree view has)
-    let inner = if inner.height > 3 && has_json_tree {
-        let breadcrumb = state
-            .raw_line_node_ids
-            .get(state.selected)
-            .filter(|nid| !nid.is_empty())
-            .map_or_else(String::new, |nid| breadcrumb_from_node_id(nid));
-        if !breadcrumb.is_empty() {
-            let bc_style = Style::default().fg(scheme.text_muted).italic();
-            let bc_width = inner.width as usize;
-            let bc_display = if UnicodeWidthStr::width(breadcrumb.as_str()) > bc_width {
-                let target = bc_width.saturating_sub(3);
-                let mut width = 0;
-                let trimmed: String = breadcrumb
-                    .chars()
-                    .rev()
-                    .take_while(|ch| {
-                        let w = UnicodeWidthChar::width(*ch).unwrap_or(1);
-                        if width + w > target {
-                            return false;
-                        }
-                        width += w;
-                        true
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                format!("...{trimmed}")
-            } else {
-                breadcrumb
-            };
-            render_str(
-                frame.buffer_mut(),
-                inner.x,
-                inner.y,
-                &bc_display,
-                inner.width,
-                bc_style,
-            );
-            Rect {
-                x: inner.x,
-                y: inner.y + 1,
-                width: inner.width,
-                height: inner.height - 1,
-            }
-        } else {
-            inner
-        }
-    } else {
-        inner
-    };
+    // Path line for raw mode (like tree view has)
+    if let Some(path_area) = layout.path {
+        render_path_line(frame, path_area, selected_path(state), &scheme);
+    }
+    let inner = layout.rows;
 
     let visible_height = inner.height as usize;
 
@@ -1135,18 +1210,27 @@ fn render_source_raw(
                 }
 
                 // Active scope indent guide: single guide at the enclosing
-                // scope level, skipping structural-only lines for cleanliness
+                // scope level, skipping structural-only lines for cleanliness.
+                // It runs from the line after the one that opens the scope
+                // to the line before the one that closes it: there the
+                // guide's column is indentation. On a line as deep as the
+                // opening line (that line itself, and its siblings outside
+                // the scope) the column holds the first character of the
+                // text, which the guide would replace.
                 if state.show_indent_guides
                     && has_json_tree
                     && state.h_scroll_offset == 0
                     && !is_structural
                     && let Some(scope_level) = scope_indent_level
+                    && let Some((scope_start, scope_end)) = enclosing_scope
+                    && abs_idx > scope_start
+                    && abs_idx < scope_end
                 {
                     let leading_spaces = line.len() - line.trim_start().len();
                     let indent_size = 2; // serde_json pretty-print indent
                     let line_depth = leading_spaces / indent_size;
-                    // Render on lines at or deeper than the scope content
-                    if line_depth >= scope_level {
+                    // Only where the column is indentation
+                    if line_depth > scope_level {
                         let guide_offset = (scope_level * indent_size) as u16;
                         let gx = content_x + guide_offset;
                         if gx < remaining
@@ -1225,7 +1309,7 @@ fn render_source_raw(
             && state.search_query.len() >= 2
             && state.search_matches.binary_search(&abs_idx).is_ok()
         {
-            let is_current = state.search_matches.get(state.search_current) == Some(&abs_idx);
+            let is_current = state.is_current_search_row(abs_idx);
             highlight_search_in_row(
                 frame.buffer_mut(),
                 y,
@@ -1282,7 +1366,9 @@ fn render_source_raw(
     }
 
     // Search bar
-    render_search_bar(frame, inner, state, &scheme);
+    if let Some(search_area) = layout.search {
+        render_search_bar(frame, search_area, state, &scheme);
+    }
 
     // Scrollbar
     if state.raw_lines.len() > visible_height {
@@ -1333,17 +1419,21 @@ fn shorten_path_label(label: &str, max_len: usize) -> String {
 /// Build the list of visible raw line indices, skipping folded interiors.
 /// Starts from the scroll region around `state.selected` and returns up to
 /// `visible_height` line indices.
-fn build_visible_lines(state: &mut SourcePanelState, visible_height: usize) -> Vec<usize> {
+fn build_visible_lines(state: &SourcePanelState, visible_height: usize) -> Vec<usize> {
     if state.folded_lines.is_empty() {
-        // Fast path: no folds, use simple range
+        // Fast path: no folds, use simple range. prepare_source_panel() has
+        // scrolled the state for this height; the same rule is applied here
+        // without storing it, so the selection is drawn whatever it was
+        // prepared for.
+        let mut scroll_offset = state.scroll_offset;
         if visible_height > 0 {
-            if state.selected >= state.scroll_offset + visible_height {
-                state.scroll_offset = state.selected.saturating_sub(visible_height - 1);
-            } else if state.selected < state.scroll_offset {
-                state.scroll_offset = state.selected;
+            if state.selected >= scroll_offset + visible_height {
+                scroll_offset = state.selected.saturating_sub(visible_height - 1);
+            } else if state.selected < scroll_offset {
+                scroll_offset = state.selected;
             }
         }
-        return (state.scroll_offset..)
+        return (scroll_offset..)
             .take(visible_height)
             .take_while(|&i| i < state.raw_lines.len())
             .collect();
@@ -1441,17 +1531,9 @@ fn render_json_line_highlighted(
                 };
 
                 for ch in &chars[start..i] {
-                    if cx >= limit {
+                    if !write_cell_char(buf, &mut cx, y, limit, *ch, style) {
                         break;
                     }
-                    let w = UnicodeWidthChar::width(*ch).unwrap_or(1) as u16;
-                    if cx + w > limit {
-                        break;
-                    }
-                    if let Some(cell) = buf.cell_mut((cx, y)) {
-                        cell.set_char(*ch).set_style(style);
-                    }
-                    cx += w;
                 }
             }
             't' | 'f' if json_looks_like_bool(&chars, i) => {
@@ -1500,14 +1582,8 @@ fn render_json_line_highlighted(
                 }
             }
             _ => {
-                let w = UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
-                if cx + w <= limit {
-                    if let Some(cell) = buf.cell_mut((cx, y)) {
-                        cell.set_char(ch)
-                            .set_style(Style::default().fg(scheme.text));
-                    }
-                    cx += w;
-                }
+                let _ =
+                    write_cell_char(buf, &mut cx, y, limit, ch, Style::default().fg(scheme.text));
                 i += 1;
             }
         }
@@ -1552,14 +1628,9 @@ fn render_xml_line_highlighted(
                     let comment_style = Style::default().fg(scheme.text_muted);
                     // Render until -->
                     while i < chars.len() && cx < limit {
-                        let w = UnicodeWidthChar::width(chars[i]).unwrap_or(1) as u16;
-                        if cx + w > limit {
+                        if !write_cell_char(buf, &mut cx, y, limit, chars[i], comment_style) {
                             break;
                         }
-                        if let Some(cell) = buf.cell_mut((cx, y)) {
-                            cell.set_char(chars[i]).set_style(comment_style);
-                        }
-                        cx += w;
                         if i >= 2 && chars[i] == '>' && chars[i - 1] == '-' && chars[i - 2] == '-' {
                             i += 1;
                             break;
@@ -1594,14 +1665,9 @@ fn render_xml_line_highlighted(
                     && chars[i] != '>'
                     && chars[i] != '/'
                 {
-                    let w = UnicodeWidthChar::width(chars[i]).unwrap_or(1) as u16;
-                    if cx + w > limit {
+                    if !write_cell_char(buf, &mut cx, y, limit, chars[i], tag_style) {
                         break;
                     }
-                    if let Some(cell) = buf.cell_mut((cx, y)) {
-                        cell.set_char(chars[i]).set_style(tag_style);
-                    }
-                    cx += w;
                     i += 1;
                 }
 
@@ -1622,14 +1688,9 @@ fn render_xml_line_highlighted(
                         cx += 1;
                         i += 1;
                         while i < chars.len() && cx < limit && chars[i] != '"' {
-                            let w = UnicodeWidthChar::width(chars[i]).unwrap_or(1) as u16;
-                            if cx + w > limit {
+                            if !write_cell_char(buf, &mut cx, y, limit, chars[i], val_style) {
                                 break;
                             }
-                            if let Some(cell) = buf.cell_mut((cx, y)) {
-                                cell.set_char(chars[i]).set_style(val_style);
-                            }
-                            cx += w;
                             i += 1;
                         }
                         if i < chars.len() && cx < limit {
@@ -1646,22 +1707,19 @@ fn render_xml_line_highlighted(
                         cx += 1;
                         i += 1;
                     } else if chars[i].is_whitespace() {
-                        if let Some(cell) = buf.cell_mut((cx, y)) {
-                            cell.set_char(chars[i])
-                                .set_style(Style::default().fg(scheme.text));
-                        }
-                        cx += 1;
+                        let _ = write_cell_char(
+                            buf,
+                            &mut cx,
+                            y,
+                            limit,
+                            chars[i],
+                            Style::default().fg(scheme.text),
+                        );
                         i += 1;
                     } else {
                         // Attribute name
                         let attr_style = Style::default().fg(scheme.accent);
-                        let w = UnicodeWidthChar::width(chars[i]).unwrap_or(1) as u16;
-                        if cx + w <= limit {
-                            if let Some(cell) = buf.cell_mut((cx, y)) {
-                                cell.set_char(chars[i]).set_style(attr_style);
-                            }
-                            cx += w;
-                        }
+                        let _ = write_cell_char(buf, &mut cx, y, limit, chars[i], attr_style);
                         i += 1;
                     }
                 }
@@ -1679,14 +1737,9 @@ fn render_xml_line_highlighted(
                 // XML entity (e.g., &amp;)
                 let entity_style = Style::default().fg(scheme.accent);
                 while i < chars.len() && cx < limit {
-                    let w = UnicodeWidthChar::width(chars[i]).unwrap_or(1) as u16;
-                    if cx + w > limit {
+                    if !write_cell_char(buf, &mut cx, y, limit, chars[i], entity_style) {
                         break;
                     }
-                    if let Some(cell) = buf.cell_mut((cx, y)) {
-                        cell.set_char(chars[i]).set_style(entity_style);
-                    }
-                    cx += w;
                     let done = chars[i] == ';';
                     i += 1;
                     if done {
@@ -1696,35 +1749,27 @@ fn render_xml_line_highlighted(
             }
             _ => {
                 // Text content
-                let w = UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
-                if cx + w <= limit {
-                    if let Some(cell) = buf.cell_mut((cx, y)) {
-                        cell.set_char(ch)
-                            .set_style(Style::default().fg(scheme.text));
-                    }
-                    cx += w;
-                }
+                let _ =
+                    write_cell_char(buf, &mut cx, y, limit, ch, Style::default().fg(scheme.text));
                 i += 1;
             }
         }
     }
 }
 
-/// Render search bar at the bottom of the panel.
+/// Render the search bar in its row (the last row of the panel, which
+/// [`panel_layout`] keeps out of the list's rows).
 fn render_search_bar(
     frame: &mut Frame,
-    inner: Rect,
+    area: Rect,
     state: &SourcePanelState,
     scheme: &crate::tui::theme::ColorScheme,
 ) {
-    if !state.search_active && state.search_query.is_empty() {
-        return;
-    }
-
-    let search_y = inner.y + inner.height.saturating_sub(1);
+    let inner = area;
+    let search_y = area.y;
     let remaining = inner.x + inner.width;
 
-    // Clear the last row
+    // Clear the row
     for col in inner.x..remaining {
         if let Some(cell) = frame.buffer_mut().cell_mut((col, search_y)) {
             cell.reset();
@@ -1733,14 +1778,13 @@ fn render_search_bar(
 
     let cursor = if state.search_active { "\u{2588}" } else { "" };
     let match_info = if state.search_query.len() >= 2 {
-        if state.search_matches.is_empty() {
+        // In the tree view the count is of the whole tree: a match inside
+        // a closed node is counted, and `n` opens the way to it.
+        let count = state.search_match_count();
+        if count == 0 {
             " (no matches)".to_string()
         } else {
-            format!(
-                " ({}/{})",
-                state.search_current + 1,
-                state.search_matches.len()
-            )
+            format!(" ({}/{count})", state.search_current + 1)
         }
     } else {
         String::new()
@@ -1786,56 +1830,43 @@ fn highlight_search_in_row(
         scheme.highlight
     };
 
-    let lower_text = displayed_text.to_lowercase();
-    let lower_query = query.to_lowercase();
-
-    // Collect char positions → column offsets
-    let char_cols: Vec<(usize, u16)> = {
-        let mut cols = Vec::new();
-        let mut col: u16 = 0;
-        for (byte_idx, ch) in displayed_text.char_indices() {
-            cols.push((byte_idx, col));
-            col += UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+    // The displayed text in lower case, one entry per lower-case character
+    // with the columns of the displayed character it came from. Lower-casing
+    // can change how many bytes, or how many characters, a character takes
+    // (`İ` becomes two), so a position in the lower-cased text is not a
+    // position in the displayed one: matching goes character by character
+    // and the columns come from this list.
+    let mut lower_chars: Vec<char> = Vec::new();
+    let mut columns: Vec<(u16, u16)> = Vec::new();
+    let mut col: u16 = 0;
+    for ch in displayed_text.chars() {
+        let width = UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
+        for lower in ch.to_lowercase() {
+            lower_chars.push(lower);
+            columns.push((col, col + width));
         }
-        cols
-    };
+        col += width;
+    }
+    let lower_query: Vec<char> = query.to_lowercase().chars().collect();
+    if lower_query.is_empty() || lower_query.len() > lower_chars.len() {
+        return;
+    }
 
-    // Find all occurrences of the query in the text (case-insensitive)
-    let mut search_start = 0;
-    while let Some(pos) = lower_text[search_start..].find(&lower_query) {
-        let byte_start = search_start + pos;
-        let byte_end = byte_start + lower_query.len();
-        search_start = byte_start + 1;
-
-        // Map byte range to column range
-        let col_start = char_cols
-            .iter()
-            .find(|(b, _)| *b >= byte_start)
-            .map(|(_, c)| *c);
-        let col_end = char_cols
-            .iter()
-            .find(|(b, _)| *b >= byte_end)
-            .map(|(_, c)| *c)
-            .unwrap_or_else(|| {
-                // End of string
-                char_cols
-                    .last()
-                    .map(|(_, c)| {
-                        *c + UnicodeWidthChar::width(displayed_text.chars().last().unwrap_or(' '))
-                            .unwrap_or(1) as u16
-                    })
-                    .unwrap_or(0)
-            });
-
-        if let Some(start_col) = col_start {
-            for col in start_col..col_end {
-                let abs_col = x_start + col;
-                if abs_col >= x_end {
-                    break;
-                }
-                if let Some(cell) = buf.cell_mut((abs_col, y)) {
-                    cell.set_bg(bg);
-                }
+    // Every occurrence, overlapping ones included.
+    for start in 0..=lower_chars.len() - lower_query.len() {
+        let end = start + lower_query.len();
+        if lower_chars[start..end] != lower_query[..] {
+            continue;
+        }
+        let (start_col, _) = columns[start];
+        let (_, end_col) = columns[end - 1];
+        for col in start_col..end_col {
+            let abs_col = x_start + col;
+            if abs_col >= x_end {
+                break;
+            }
+            if let Some(cell) = buf.cell_mut((abs_col, y)) {
+                cell.set_bg(bg);
             }
         }
     }
@@ -1938,24 +1969,121 @@ pub fn render_str(buf: &mut Buffer, x: u16, y: u16, s: &str, max_width: u16, sty
     // When the text will not fully fit, reserve the last column for an
     // explicit ellipsis: a silently clipped "4.17.20 → 4.17" reads as a
     // plausible but wrong value, which is worse than visibly truncating.
-    let fits = UnicodeWidthStr::width(s) as u16 <= max_width;
+    let fits = sanitized_display_width(s) <= usize::from(max_width);
     let draw_limit = if fits { limit } else { limit.saturating_sub(1) };
     let mut truncated = false;
     for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(1) as u16;
-        if cx + w > draw_limit {
+        if !write_cell_char(buf, &mut cx, y, draw_limit, ch, style) {
             truncated = true;
             break;
         }
-        if let Some(cell) = buf.cell_mut((cx, y)) {
-            cell.set_char(ch).set_style(style);
-        }
-        cx += w;
     }
     if truncated
         && cx < limit
         && let Some(cell) = buf.cell_mut((cx, y))
     {
         cell.set_char('\u{2026}').set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    /// The columns of a 40-column row that a search for `query` highlights.
+    fn highlighted(text: &str, query: &str) -> Vec<u16> {
+        let scheme = crate::tui::theme::ColorScheme::dark();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
+        highlight_search_in_row(&mut buf, 0, 0, 40, text, query, false, &scheme);
+        (0..40)
+            .filter(|x| {
+                buf.cell((*x, 0))
+                    .is_some_and(|cell| cell.bg == scheme.highlight)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plain_query_is_highlighted_where_it_occurs() {
+        assert_eq!(
+            highlighted("name: Serde, serde", "serde"),
+            [6, 7, 8, 9, 10, 13, 14, 15, 16, 17]
+        );
+        assert_eq!(highlighted("aaa", "aa"), [0, 1, 2], "overlapping matches");
+        assert!(highlighted("name: serde", "tokio").is_empty());
+    }
+
+    /// The search went on one byte after the start of each match. A match
+    /// that starts with a character of two or more bytes left that position
+    /// inside the character, and slicing the text there is a panic: typing
+    /// `é` into the search of the Source tab closed the TUI.
+    #[test]
+    fn a_query_that_starts_with_a_non_ascii_character_does_not_panic() {
+        assert_eq!(highlighted("café crème", "é"), [3]);
+        assert_eq!(highlighted("Müller GmbH, MÜLLER", "ü"), [1, 14]);
+        assert_eq!(highlighted("ééé", "éé"), [0, 1, 2], "overlapping matches");
+    }
+
+    /// A wide character takes two columns.
+    #[test]
+    fn a_wide_character_is_highlighted_across_its_columns() {
+        // 名(0-1) 前(2-3) :(4) space(5) テ(6-7) ス(8-9) ト(10-11)
+        assert_eq!(highlighted("名前: テスト", "テス"), [6, 7, 8, 9]);
+    }
+
+    /// Lower-casing can change the length of a character in bytes (`İ` is
+    /// two bytes, its lower case three). The positions of a match were
+    /// taken in the lower-cased text and used in the displayed one, so
+    /// everything after such a character was highlighted one column off.
+    #[test]
+    fn a_match_after_a_character_that_grows_in_lower_case_is_in_place() {
+        // İ(0) s(1) t(2) a(3) n(4) b(5) u(6) l(7) space(8) l(9) i(10) b(11)
+        assert_eq!(highlighted("İstanbul lib", "lib"), [9, 10, 11]);
+        assert_eq!(highlighted("İstanbul lib", "İ"), [0]);
+    }
+
+    /// Control characters (ESC, BEL, CR, LF, tabs, bidi overrides) in SBOM
+    /// source text must be sanitized before reaching ratatui cells: raw
+    /// control characters panic `ratatui_core::buffer::cell_width` in debug
+    /// builds and inject terminal escape sequences in release builds.
+    #[test]
+    fn source_renderers_sanitize_control_characters_without_panicking() {
+        let scheme = crate::tui::theme::ColorScheme::dark();
+        let empty = Buffer::empty(Rect::new(0, 0, 80, 1));
+
+        let hostile_json = "\t\"name\": \"evil\x1b[31mRED\x1b[0m\x07\r\n\u{202E}\"";
+        let mut buf_json = Buffer::empty(Rect::new(0, 0, 80, 1));
+        render_json_line_highlighted(&mut buf_json, 0, 0, hostile_json, 80, &scheme);
+        let diff_json = empty.diff(&buf_json);
+        assert!(!diff_json.is_empty());
+        assert!(
+            diff_json
+                .iter()
+                .all(|(_, _, cell)| !cell.symbol().chars().any(char::is_control))
+        );
+
+        let hostile_xml =
+            "\t<name attr=\"\x1b]0;PWN\x07\">evil\x1b[31m&amp;\r\n</name><!-- \x07 -->";
+        let mut buf_xml = Buffer::empty(Rect::new(0, 0, 80, 1));
+        render_xml_line_highlighted(&mut buf_xml, 0, 0, hostile_xml, 80, &scheme);
+        let diff_xml = empty.diff(&buf_xml);
+        assert!(!diff_xml.is_empty());
+        assert!(
+            diff_xml
+                .iter()
+                .all(|(_, _, cell)| !cell.symbol().chars().any(char::is_control))
+        );
+
+        let empty_40 = Buffer::empty(Rect::new(0, 0, 40, 1));
+        let mut buf_str = Buffer::empty(Rect::new(0, 0, 40, 1));
+        render_str(&mut buf_str, 0, 0, hostile_json, 40, Style::default());
+        let diff_str = empty_40.diff(&buf_str);
+        assert!(!diff_str.is_empty());
+        assert!(
+            diff_str
+                .iter()
+                .all(|(_, _, cell)| !cell.symbol().chars().any(char::is_control))
+        );
     }
 }
