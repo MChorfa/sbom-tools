@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -81,7 +81,7 @@ jobs:
         run: cargo test --locked --all-features --verbose
 
       - name: cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           arguments: --all-features
 
@@ -180,15 +180,10 @@ jobs:
           fi
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-
-      - name: Add cross-compilation target
-        # rust-toolchain.toml overrides the dtolnay action's toolchain,
-        # so we must explicitly add the target for the pinned toolchain
-        run: rustup target add ${{ matrix.target }}
 
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -206,7 +201,7 @@ jobs:
           EOF
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Build release binary
         run: cargo build --release --locked --all-features --target ${{ matrix.target }}
@@ -277,12 +272,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Install cargo-sbom
         run: cargo install cargo-sbom --locked
@@ -304,6 +299,19 @@ jobs:
           pattern: binary-*
           path: binaries/
           merge-multiple: true
+
+      - name: Verify release binary against generated SBOMs (dogfood)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          tar -xzf binaries/sbom-tools-linux-x86_64.tar.gz -C "${SMOKE_DIR}"
+          BIN="${SMOKE_DIR}/sbom-tools"
+          "${BIN}" --version
+          "${BIN}" --no-color view sbom-tools.cdx.json -o summary
+          "${BIN}" --no-color view sbom-tools.spdx.json -o summary
+          "${BIN}" --no-color quality sbom-tools.cdx.json -o summary
 
       - name: Combine checksums
         run: |
@@ -499,6 +507,8 @@ jobs:
 
             def install
               system "cargo", "install", *std_cargo_args
+              generate_completions_from_executable(bin/"sbom-tools", "completions")
+              (man1/"sbom-tools.1").write Utils.safe_popen_read(bin/"sbom-tools", "man")
             end
 
             test do

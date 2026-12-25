@@ -3,13 +3,14 @@
 //! Encapsulates the core diff logic: building the engine, applying matching
 //! rules, running the diff, and post-processing (severity/VEX filtering).
 
-use crate::config::{DiffConfig, FilterConfig, GraphAwareDiffConfig};
+use crate::config::{DiffConfig, FilterConfig, GraphAwareDiffConfig, MatchingRulesPathConfig};
 use crate::diff::{DiffEngine, DiffResult, GraphDiffConfig};
-use crate::matching::{FuzzyMatchConfig, MatchingRulesConfig};
-use crate::model::NormalizedSbom;
+use crate::matching::{FuzzyMatchConfig, MatchingRulesConfig, RuleEngine, RulePrecedence};
+use crate::model::{DependencyType, NormalizedSbom};
+use crate::reports::escape::sanitize_line;
 use anyhow::{Result, bail};
 
-/// Labels accepted by `--severity` and `--graph-impact-threshold`.
+/// Labels accepted by `--graph-impact-threshold`.
 const VALID_LEVELS: [&str; 4] = ["critical", "high", "medium", "low"];
 
 /// Validate user-supplied post-diff filter values up front.
@@ -18,20 +19,25 @@ const VALID_LEVELS: [&str; 4] = ["critical", "high", "medium", "low"];
 /// unrecognized label coerces to rank 0, so every vulnerability passes the
 /// `>=` check) and an unknown `--graph-impact-threshold` silently coerced to
 /// `low`. Both are now hard errors (operational error, exit 3 via `main`)
-/// listing the valid values.
+/// listing the valid values. So is an unknown name in `--graph-relations`,
+/// which compared no relationship at all.
 ///
 /// # Errors
 ///
 /// Returns an error if `filtering.min_severity` or `graph.impact_threshold`
-/// is not one of `critical`, `high`, `medium`, `low`.
+/// is not one of `critical`, `high`, `medium`, `low`, or if
+/// `graph.relation_filter` names a relationship that no SBOM format has.
 pub fn validate_post_diff_filters(
     filtering: &FilterConfig,
     graph: &GraphAwareDiffConfig,
 ) -> Result<()> {
     if let Some(ref sev) = filtering.min_severity
-        && !VALID_LEVELS.contains(&sev.to_lowercase().as_str())
+        && crate::model::Severity::threshold(sev).is_none()
     {
-        bail!("invalid --severity value '{sev}'; valid values: critical, high, medium, low");
+        bail!(
+            "invalid --severity value '{sev}'; valid values: {}",
+            crate::model::Severity::THRESHOLDS.join(", ")
+        );
     }
     if let Some(ref threshold) = graph.impact_threshold
         && !VALID_LEVELS.contains(&threshold.to_lowercase().as_str())
@@ -39,6 +45,18 @@ pub fn validate_post_diff_filters(
         bail!(
             "invalid --graph-impact-threshold value '{threshold}'; \
              valid values: critical, high, medium, low"
+        );
+    }
+    if let Some(name) = graph
+        .relation_filter
+        .iter()
+        .find(|name| !name.trim().is_empty() && !DependencyType::is_name(name))
+    {
+        bail!(
+            "invalid --graph-relations value '{}' (`relation_filter` in a config file); \
+             valid values: {}",
+            sanitize_line(name),
+            DependencyType::valid_names()
         );
     }
     Ok(())
@@ -111,13 +129,30 @@ pub fn apply_post_diff_filters(
 ///
 /// This builds the diff engine with the configured options, runs the diff,
 /// and applies any post-processing filters (severity, VEX).
+///
+/// The diagnostics the configuration asks for (`explain_matches`,
+/// `warn_lookalikes`, `recommend_threshold`) are printed to stderr, as the
+/// command line shows them. [`compute_diff_with_diagnostics`] returns them
+/// instead.
 pub fn compute_diff(
     config: &DiffConfig,
     old_sbom: &NormalizedSbom,
     new_sbom: &NormalizedSbom,
 ) -> Result<DiffResult> {
+    let (result, diagnostics) = compute_diff_with_diagnostics(config, old_sbom, new_sbom)?;
+    diagnostics.print();
+    Ok(result)
+}
+
+/// [`compute_diff`] for a program that uses the library: nothing is printed.
+/// The diagnostics the configuration asks for come back beside the result.
+pub fn compute_diff_with_diagnostics(
+    config: &DiffConfig,
+    old_sbom: &NormalizedSbom,
+    new_sbom: &NormalizedSbom,
+) -> Result<(DiffResult, DiffDiagnostics)> {
     let quiet = config.behavior.quiet;
-    let fuzzy_config = config.matching.to_fuzzy_config();
+    let fuzzy_config = crate::config::matcher_config(&config.matching, &config.ecosystem_rules);
 
     // Reject unknown filter values before doing any work. Callers that want
     // to fail before parsing validate earlier as well; this is the backstop
@@ -125,7 +160,8 @@ pub fn compute_diff(
     validate_post_diff_filters(&config.filtering, &config.graph_diff)?;
 
     // Load matching rules if specified
-    let matching_rules = load_matching_rules(config)?;
+    let matching_rules = load_matching_rules(&config.rules)?;
+    let ecosystem_rules = load_ecosystem_rules(&config.ecosystem_rules)?;
 
     if !quiet {
         tracing::info!("Computing semantic diff...");
@@ -136,6 +172,12 @@ pub fn compute_diff(
         .with_fuzzy_config(fuzzy_config.clone())
         .include_unchanged(config.matching.include_unchanged);
 
+    // Look-alike names are judged under the rules the diff matched with.
+    let lookalike_rules = ecosystem_rules.clone();
+    if let Some(rules) = ecosystem_rules {
+        engine = engine.with_ecosystem_rules(rules);
+    }
+
     // Enable graph-aware diffing if requested
     if config.graph_diff.enabled {
         if !quiet {
@@ -144,13 +186,8 @@ pub fn compute_diff(
         engine = engine.with_graph_diff(graph_diff_config_from(&config.graph_diff));
     }
 
-    // Apply matching rules if loaded and not in dry-run mode
-    if let Some(rules) = matching_rules
-        && !config.rules.dry_run
-    {
-        let rule_engine = crate::matching::RuleEngine::new(rules)
-            .map_err(|e| anyhow::anyhow!("Failed to initialize matching rule engine: {e}"))?;
-        engine = engine.with_rule_engine(rule_engine);
+    if let Some(rules) = matching_rules {
+        engine = engine.with_rule_engine(rules);
     }
 
     let mut result = engine
@@ -191,30 +228,32 @@ pub fn compute_diff(
         );
     }
 
-    // Print match explanations if requested
-    if config.behavior.explain_matches {
-        print_match_explanations(&result);
-    }
+    let diagnostics = DiffDiagnostics {
+        match_explanations: config
+            .behavior
+            .explain_matches
+            .then(|| match_explanations(&result)),
+        lookalikes: config
+            .behavior
+            .warn_lookalikes
+            .then(|| lookalikes(old_sbom, new_sbom, &result, lookalike_rules.as_ref())),
+        // Recommend the optimal threshold if requested (consumes fuzzy_config)
+        threshold: config
+            .behavior
+            .recommend_threshold
+            .then(|| recommend_threshold(old_sbom, new_sbom, fuzzy_config)),
+    };
 
-    // Recommend optimal threshold if requested (consumes fuzzy_config)
-    if config.behavior.recommend_threshold {
-        print_threshold_recommendation(old_sbom, new_sbom, fuzzy_config);
-    }
-
-    // Compute quality delta. Profile-aware: a CBOM side is scored by the CBOM
-    // engine so the delta's categories are the crypto categories the scorer
-    // actually used (matching the TUI's per-side detection in
-    // `App::new_diff`). AI-BOMs deliberately stay on Standard here — the
-    // AI-readiness scoring path zeroes all 8 standard category scores, which
-    // would make every per-category delta vacuous.
+    // Compute quality delta. Profile-aware: CBOM sides score with `Cbom` and
+    // AI-BOM sides score with `AiReadiness` so `QualityDelta::from_reports`
+    // reports the exact profile categories/checks used in the TUI and CLI.
     {
-        let profile_for = |sbom: &crate::model::NormalizedSbom| {
-            if crate::model::BomProfile::detect(sbom) == crate::model::BomProfile::Cbom {
-                crate::quality::ScoringProfile::Cbom
-            } else {
-                crate::quality::ScoringProfile::Standard
-            }
-        };
+        let profile_for =
+            |sbom: &crate::model::NormalizedSbom| match crate::model::BomProfile::detect(sbom) {
+                crate::model::BomProfile::Cbom => crate::quality::ScoringProfile::Cbom,
+                crate::model::BomProfile::AiBom => crate::quality::ScoringProfile::AiReadiness,
+                crate::model::BomProfile::Sbom => crate::quality::ScoringProfile::Standard,
+            };
         // Scored with the run's shared compliance inputs (the `--as-of`
         // clock dates the time-sensitive metrics), as the TUI scores them.
         let score = |sbom: &crate::model::NormalizedSbom| {
@@ -230,107 +269,222 @@ pub fn compute_diff(
         ));
     }
 
-    Ok(result)
+    Ok((result, diagnostics))
 }
 
-/// Load matching rules from file if specified.
-fn load_matching_rules(config: &DiffConfig) -> Result<Option<MatchingRulesConfig>> {
-    let quiet = config.behavior.quiet;
-
-    config.rules.rules_file.as_ref().map_or_else(
-        || Ok(None),
-        |rules_path| {
-            if !quiet {
-                tracing::info!("Loading matching rules from {:?}", rules_path);
-            }
-            match MatchingRulesConfig::from_file(rules_path) {
-                Ok(rules) => {
-                    let summary = rules.summary();
-                    if !quiet {
-                        tracing::info!("Loaded {}", summary);
-                    }
-                    if config.rules.dry_run {
-                        tracing::info!("Dry-run mode: rules will be shown but not applied");
-                    }
-                    Ok(Some(rules))
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to load matching rules: {}", e);
-                    Ok(None)
-                }
-            }
-        },
-    )
-}
-
-/// Print match explanations for modified components to STDERR.
+/// The matching rules a run names, ready to apply, if it names a file.
 ///
-/// This is user-facing CLI diagnostic output triggered by `--explain-matches`.
-/// It must go to stderr: the report itself (including `-o json`/`sarif`/`csv`)
-/// is written to stdout, and interleaving these blocks there corrupts
-/// machine-parseable output.
-fn print_match_explanations(result: &DiffResult) {
-    eprintln!("\n=== Match Explanations ===\n");
-    for change in &result.components.modified {
-        if let Some(ref match_info) = change.match_info {
-            eprintln!("Component: {}", change.name);
-            eprintln!("  Score: {:.2} ({})", match_info.score, match_info.method);
-            eprintln!("  Reason: {}", match_info.reason);
-            if !match_info.score_breakdown.is_empty() {
-                eprintln!("  Score breakdown:");
-                for component in &match_info.score_breakdown {
-                    eprintln!(
-                        "    - {}: {:.2} x {:.2} = {:.2}",
-                        component.name,
-                        component.raw_score,
-                        component.weight,
-                        component.weighted_score
-                    );
-                }
-            }
-            if !match_info.normalizations.is_empty() {
-                eprintln!("  Normalizations: {}", match_info.normalizations.join(", "));
-            }
-            eprintln!();
+/// `None` means none: no file is named, or it is a dry run, which reads and
+/// checks the file and applies nothing.
+///
+/// A file that cannot be read, a key it does not have and a rule that cannot
+/// be applied stop the run, for `diff` and for the multi-SBOM commands. The
+/// run that was asked for uses these rules: comparing without them, behind a
+/// warning, gave a different result under the same exit code.
+pub(crate) fn load_matching_rules(config: &MatchingRulesPathConfig) -> Result<Option<RuleEngine>> {
+    let Some(path) = &config.rules_file else {
+        return Ok(None);
+    };
+    tracing::info!("Loading matching rules from {path:?}");
+    let load = || -> Result<RuleEngine, String> {
+        let rules = MatchingRulesConfig::from_file(path).map_err(|e| e.to_string())?;
+        tracing::info!("Loaded {}", rules.summary());
+        if rules.precedence == RulePrecedence::MostSpecific {
+            tracing::warn!(
+                "`precedence: most-specific` in {} has no effect: the first rule that matches \
+                 applies. It will be an error in the next release",
+                path.display()
+            );
         }
+        // The error itself says that a rule is invalid, its cause says which.
+        RuleEngine::new(rules).map_err(|e| anyhow::Error::from(e).root_cause().to_string())
+    };
+    let engine = load().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to load the --matching-rules file {}: {e}",
+            path.display()
+        )
+    })?;
+    if config.dry_run {
+        tracing::info!("Dry-run mode: matching rules are checked and not applied");
+        return Ok(None);
+    }
+    Ok(Some(engine))
+}
+
+/// Load the ecosystem rules file a run names, if it names one.
+///
+/// `None` means the built-in rules: no file is named, or ecosystem rules are
+/// switched off altogether (`--no-ecosystem-rules`), in which case the file
+/// is not read. A file that is named and cannot be loaded stops the run.
+pub(crate) fn load_ecosystem_rules(
+    config: &crate::config::EcosystemRulesConfig,
+) -> Result<Option<crate::matching::EcosystemRules>> {
+    if config.disabled {
+        return Ok(None);
+    }
+    let Some(path) = &config.config_file else {
+        return Ok(None);
+    };
+    let rules = crate::matching::EcosystemRules::from_file(path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to load the --ecosystem-rules file {}: {e}",
+            path.display()
+        )
+    })?;
+    Ok(Some(rules))
+}
+
+/// What a diff can say besides its result: the diagnostics behind
+/// `--explain-matches`, `--warn-lookalikes` and `--recommend-threshold`.
+///
+/// Each is `None` unless the configuration asked for it. They are for a
+/// person: the report and the exit code are the same with and without them.
+/// `Display` writes them as the command line prints them.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DiffDiagnostics {
+    /// Why each modified component was paired with its old self
+    /// (`explain_matches`).
+    pub match_explanations: Option<Vec<MatchExplanation>>,
+    /// Added or renamed packages one edit from a name the old SBOM had
+    /// (`warn_lookalikes`).
+    pub lookalikes: Option<Vec<crate::diff::Lookalike>>,
+    /// The matching threshold these two SBOMs suggest
+    /// (`recommend_threshold`).
+    pub threshold: Option<crate::matching::AdaptiveThresholdResult>,
+}
+
+/// Why one modified component was paired with its old self.
+#[derive(Debug, Clone)]
+pub struct MatchExplanation {
+    /// The component's name
+    pub component: String,
+    /// The match: score, method, reason, score breakdown, normalizations
+    pub info: crate::diff::MatchInfo,
+}
+
+impl DiffDiagnostics {
+    /// Print the diagnostics to stderr.
+    ///
+    /// Stderr, because the report itself (including `-o json`, `sarif` and
+    /// `csv`) is written to stdout, and these blocks among it would corrupt
+    /// machine-parseable output.
+    pub fn print(&self) {
+        eprint!("{self}");
     }
 }
 
-/// Print threshold recommendation based on SBOMs to STDERR.
-///
-/// This is user-facing CLI diagnostic output triggered by
-/// `--recommend-threshold`. It must go to stderr: the report itself (including
-/// `-o json`/`sarif`/`csv`) is written to stdout, and interleaving this block
-/// there corrupts machine-parseable output.
-fn print_threshold_recommendation(
+impl std::fmt::Display for DiffDiagnostics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(explanations) = &self.match_explanations {
+            writeln!(f, "\n=== Match Explanations ===\n")?;
+            for MatchExplanation { component, info } in explanations {
+                writeln!(f, "Component: {component}")?;
+                writeln!(f, "  Score: {:.2} ({})", info.score, info.method)?;
+                writeln!(f, "  Reason: {}", info.reason)?;
+                if !info.score_breakdown.is_empty() {
+                    writeln!(f, "  Score breakdown:")?;
+                    for part in &info.score_breakdown {
+                        writeln!(
+                            f,
+                            "    - {}: {:.2} x {:.2} = {:.2}",
+                            part.name, part.raw_score, part.weight, part.weighted_score
+                        )?;
+                    }
+                }
+                if !info.normalizations.is_empty() {
+                    writeln!(f, "  Normalizations: {}", info.normalizations.join(", "))?;
+                }
+                writeln!(f)?;
+            }
+        }
+
+        // A diff without look-alikes says nothing about them.
+        if let Some(lookalikes) = self.lookalikes.as_ref().filter(|found| !found.is_empty()) {
+            writeln!(f, "\nLook-alike package names: {}", lookalikes.len())?;
+            for lookalike in lookalikes {
+                writeln!(f, "  {lookalike}")?;
+            }
+            writeln!(
+                f,
+                "A name one edit from a package the old SBOM had can be a typosquat, a slip, or \
+                 an unrelated package. Check each one; this does not change the exit code."
+            )?;
+        }
+
+        if let Some(recommendation) = &self.threshold {
+            writeln!(f, "\n=== Threshold Recommendation ===\n")?;
+            writeln!(f, "Recommended threshold: {:.2}", recommendation.threshold)?;
+            writeln!(f, "Confidence: {:.0}%", recommendation.confidence * 100.0)?;
+            writeln!(f, "Method used: {:?}", recommendation.method)?;
+            writeln!(f, "Samples analyzed: {}", recommendation.samples)?;
+            writeln!(
+                f,
+                "Match ratio at threshold: {:.1}%",
+                recommendation.match_ratio * 100.0
+            )?;
+            writeln!(f, "\nScore distribution:")?;
+            writeln!(f, "  Mean: {:.3}", recommendation.score_stats.mean)?;
+            writeln!(f, "  Std dev: {:.3}", recommendation.score_stats.std_dev)?;
+            writeln!(f, "  Median: {:.3}", recommendation.score_stats.median)?;
+            writeln!(
+                f,
+                "  Min: {:.3}, Max: {:.3}",
+                recommendation.score_stats.min, recommendation.score_stats.max
+            )?;
+            writeln!(f)?;
+        }
+
+        Ok(())
+    }
+}
+
+/// The match behind each modified component of `result` that has one.
+fn match_explanations(result: &DiffResult) -> Vec<MatchExplanation> {
+    result
+        .components
+        .modified
+        .iter()
+        .filter_map(|change| {
+            change.match_info.as_ref().map(|info| MatchExplanation {
+                component: change.name.clone(),
+                info: info.clone(),
+            })
+        })
+        .collect()
+}
+
+/// The look-alike package names of a diff, judged under `rules`, or under
+/// the built-in rules when the diff matched with those.
+fn lookalikes(
+    old_sbom: &NormalizedSbom,
+    new_sbom: &NormalizedSbom,
+    result: &DiffResult,
+    rules: Option<&crate::matching::EcosystemRules>,
+) -> Vec<crate::diff::Lookalike> {
+    let builtin;
+    let rules = match rules {
+        Some(rules) => rules,
+        None => {
+            builtin = crate::matching::EcosystemRules::new();
+            &builtin
+        }
+    };
+    crate::diff::find_lookalikes(old_sbom, new_sbom, result, rules)
+}
+
+/// The matching threshold the two SBOMs suggest.
+fn recommend_threshold(
     old_sbom: &NormalizedSbom,
     new_sbom: &NormalizedSbom,
     fuzzy_config: FuzzyMatchConfig,
-) {
+) -> crate::matching::AdaptiveThresholdResult {
     use crate::matching::{AdaptiveThreshold, AdaptiveThresholdConfig, FuzzyMatcher};
 
     let adaptive = AdaptiveThreshold::new(AdaptiveThresholdConfig::default());
     let matcher = FuzzyMatcher::new(fuzzy_config);
-
-    let recommendation = adaptive.compute_threshold(old_sbom, new_sbom, &matcher);
-    eprintln!("\n=== Threshold Recommendation ===\n");
-    eprintln!("Recommended threshold: {:.2}", recommendation.threshold);
-    eprintln!("Confidence: {:.0}%", recommendation.confidence * 100.0);
-    eprintln!("Method used: {:?}", recommendation.method);
-    eprintln!("Samples analyzed: {}", recommendation.samples);
-    eprintln!(
-        "Match ratio at threshold: {:.1}%",
-        recommendation.match_ratio * 100.0
-    );
-    eprintln!("\nScore distribution:");
-    eprintln!("  Mean: {:.3}", recommendation.score_stats.mean);
-    eprintln!("  Std dev: {:.3}", recommendation.score_stats.std_dev);
-    eprintln!("  Median: {:.3}", recommendation.score_stats.median);
-    eprintln!(
-        "  Min: {:.3}, Max: {:.3}",
-        recommendation.score_stats.min, recommendation.score_stats.max
-    );
-    eprintln!();
+    adaptive.compute_threshold(old_sbom, new_sbom, &matcher)
 }
 
 #[cfg(test)]

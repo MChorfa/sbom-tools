@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::parsers::cyclonedx_analysis;
 use crate::parsers::traits::{ParseError, SbomParser};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -54,13 +54,21 @@ impl CycloneDxParser {
         Ok(self.convert_to_normalized(cdx))
     }
 
-    /// Parse a `CycloneDX` BOM from a JSON reader (streaming - doesn't buffer entire file)
+    /// Parse a `CycloneDX` BOM from a JSON reader.
+    ///
+    /// `serde_json::from_reader` stops at the first value and would accept bytes
+    /// that `from_str` refuses. `Deserializer::end` applies that same trailing-byte
+    /// check, so the reader and the string agree.
     pub fn parse_json_reader<R: std::io::Read>(
         &self,
         reader: R,
     ) -> Result<NormalizedSbom, ParseError> {
-        let cdx: CycloneDxBom =
-            serde_json::from_reader(reader).map_err(|e| ParseError::JsonError(e.to_string()))?;
+        let mut deserializer = serde_json::Deserializer::from_reader(reader);
+        let cdx = CycloneDxBom::deserialize(&mut deserializer)
+            .map_err(|e| ParseError::JsonError(e.to_string()))?;
+        deserializer
+            .end()
+            .map_err(|e| ParseError::JsonError(e.to_string()))?;
 
         Ok(self.convert_to_normalized(cdx))
     }
@@ -192,21 +200,17 @@ impl CycloneDxParser {
                         || name_lower.contains("supportend")
                         || name_lower.contains("support_end")
                     {
-                        if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
-                            sbom.document.support_end_date = Some(dt.with_timezone(&Utc));
-                        } else if let Ok(dt) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                        {
-                            sbom.document.support_end_date = Some(
-                                dt.and_hms_opt(0, 0, 0)
-                                    .expect("midnight is always valid")
-                                    .and_utc(),
-                            );
+                        if let Ok(dt) = crate::utils::time::parse_rfc3339(value) {
+                            sbom.document.support_end_date = Some(dt);
+                        } else if let Ok(dt) = crate::utils::time::parse_date(value) {
+                            sbom.document.support_end_date =
+                                Some(crate::utils::time::midnight_utc(dt));
                         }
                     }
                 }
             }
 
-            sbom.add_component(comp);
+            sbom.add_component_deferred(comp);
             super::lift_disclosure_url(&mut sbom);
         }
 
@@ -221,18 +225,29 @@ impl CycloneDxParser {
         // bounded by element count (no recursion, so hostile nesting depth
         // cannot overflow the stack). Each entry carries its container's id
         // so the assembly hierarchy is preserved as Contains edges.
-        let mut comp_stack: Vec<(Option<CanonicalId>, CdxComponent)> = Vec::new();
+        //
+        // The worklist holds the lists themselves, each with its container's
+        // id, and takes the next component from the innermost one: the
+        // components of a document are read where they are, never copied to
+        // a second list. The order is the document's, each assembly's
+        // children right after it; the primary component's children first.
+        let mut comp_lists: Vec<(Option<CanonicalId>, std::vec::IntoIter<CdxComponent>)> =
+            Vec::new();
         if let Some(components) = cdx.components.take() {
-            for c in components.into_iter().rev() {
-                comp_stack.push((None, c));
-            }
+            // The map of components grows once, not by doubling as they
+            // arrive: a doubling holds the old and the new table at once.
+            sbom.components.reserve(components.len());
+            comp_lists.push((None, components.into_iter()));
         }
         if let Some(children) = meta_children {
-            for child in children.into_iter().rev() {
-                comp_stack.push((primary_id.clone(), child));
-            }
+            comp_lists.push((primary_id.clone(), children.into_iter()));
         }
-        while let Some((parent, mut cdx_comp)) = comp_stack.pop() {
+        while let Some((parent, list)) = comp_lists.last_mut() {
+            let Some(mut cdx_comp) = list.next() else {
+                comp_lists.pop();
+                continue;
+            };
+            let parent = parent.clone();
             let children = cdx_comp.components.take();
             let mut comp = self.convert_component(&cdx_comp);
             let bom_ref = cdx_comp
@@ -255,9 +270,9 @@ impl CycloneDxParser {
                     DependencyType::Contains,
                 ));
             }
-            sbom.add_component(comp);
-            for child in children.into_iter().flatten().rev() {
-                comp_stack.push((Some(canonical_id.clone()), child));
+            sbom.add_component_deferred(comp);
+            if let Some(children) = children {
+                comp_lists.push((Some(canonical_id), children.into_iter()));
             }
         }
 
@@ -284,11 +299,15 @@ impl CycloneDxParser {
                     DependencyType::Contains,
                 ));
             }
-            sbom.add_component(comp);
+            sbom.add_component_deferred(comp);
             for child in children.into_iter().flatten().rev() {
                 svc_stack.push((Some(canonical_id.clone()), child));
             }
         }
+
+        // Every component is in: sort the value lists of those the document
+        // lists more than once (once, here, not at each repeat).
+        sbom.settle_duplicates();
 
         // Merge purl fallback keys now that every bom-ref is registered:
         // a purl key must never shadow a real bom-ref, and the earliest
@@ -375,17 +394,6 @@ impl CycloneDxParser {
             for (index, vuln) in vulns.iter().enumerate() {
                 self.apply_vulnerability(&mut sbom, vuln, index, &id_map);
             }
-            // Vulnerabilities and VEX were attached AFTER component
-            // conversion computed each content hash; recompute the affected
-            // hashes so vulnerability content is reflected in them (and in
-            // the SBOM hash derived from them below). Without this,
-            // vulnerability-only changes were invisible to the diff's
-            // modified-component gate and the incremental cache key.
-            for comp in sbom.components.values_mut() {
-                if !comp.vulnerabilities.is_empty() || comp.vex_status.is_some() {
-                    comp.calculate_content_hash();
-                }
-            }
         }
 
         // Store citations in format extensions for lossless preservation (1.7+)
@@ -410,7 +418,11 @@ impl CycloneDxParser {
             sbom.extensions.cyclonedx = Some(serde_json::json!({ "citations": citations_json }));
         }
 
-        sbom.calculate_content_hash();
+        // Vulnerabilities and VEX were attached after component conversion
+        // computed each content hash. Hash what each component holds now:
+        // without it a change in vulnerabilities alone is invisible to the
+        // diff's modified-component gate and the incremental cache key.
+        sbom.refresh_content_hashes();
         sbom
     }
 
@@ -418,7 +430,7 @@ impl CycloneDxParser {
     fn convert_metadata(&self, cdx: &CycloneDxBom) -> DocumentMetadata {
         // Deterministic fallback: a document with a missing or invalid
         // timestamp must hash identically on every parse (created is folded
-        // into the content hash; Utc::now() here made every parse of such a
+        // into the content hash; Timestamp::now() here made every parse of such a
         // document content-unique, defeating diff identity and the
         // incremental cache). Epoch is an honest "unknown" sentinel rather
         // than a fabricated parse time. An invalid value is kept, so the
@@ -506,29 +518,28 @@ impl CycloneDxParser {
             .and_then(|lc| lc.phase.clone().or_else(|| lc.name.clone()));
 
         // Extract completeness declaration from compositions
-        let completeness_declaration = cdx
-            .compositions
-            .as_ref()
-            .and_then(|comps| comps.first())
-            .and_then(|comp| comp.aggregate.as_deref())
-            .map_or(CompletenessDeclaration::Unknown, |agg| match agg {
-                "complete" => CompletenessDeclaration::Complete,
-                "incomplete" => CompletenessDeclaration::Incomplete,
-                "incomplete_first_party_only" => CompletenessDeclaration::IncompleteFirstPartyOnly,
-                "incomplete_third_party_only" => CompletenessDeclaration::IncompleteThirdPartyOnly,
-                "unknown" => CompletenessDeclaration::Unknown,
-                "not_specified" => CompletenessDeclaration::NotSpecified,
-                _ => CompletenessDeclaration::Unknown,
-            });
+        let completeness_declaration =
+            declared_completeness(cdx.compositions.as_deref().unwrap_or_default());
 
-        // Extract signature info
-        let signature = cdx.signature.as_ref().map(|sig| SignatureInfo {
-            algorithm: sig
-                .algorithm
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-            has_value: sig.value.as_ref().is_some_and(|v| !v.is_empty()),
-        });
+        // The document's signature, by the rule the attestations follow: one
+        // signature, several `signers` or a `chain`. An object that signs
+        // nothing is kept, so that a report can say the value is missing.
+        let signature = cdx
+            .signature
+            .as_ref()
+            .filter(|jsf| jsf.is_object())
+            .map(|jsf| {
+                let signed = SignaturePresence::from_jsf(jsf);
+                let has_value = signed.is_some();
+                let algorithm = match signed {
+                    Some(signature) => signature.algorithm,
+                    None => jsf["algorithm"].as_str().map(String::from),
+                };
+                SignatureInfo {
+                    algorithm: algorithm.unwrap_or_else(|| "unknown".to_string()),
+                    has_value,
+                }
+            });
 
         // Extract distribution classification from 1.7+ metadata
         let distribution_classification = cdx
@@ -656,34 +667,12 @@ impl CycloneDxParser {
         }
 
         // Set licenses
-        if let Some(licenses) = &cdx.licenses {
-            for lic in licenses {
-                if let Some(license) = &lic.license {
-                    let expr = license
-                        .id
-                        .clone()
-                        .or_else(|| license.name.clone())
-                        .unwrap_or_else(|| "NOASSERTION".to_string());
-                    comp.licenses.add_declared(LicenseExpression::new(expr));
-                }
-                if let Some(expr) = &lic.expression {
-                    comp.licenses
-                        .add_declared(LicenseExpression::new(expr.clone()));
-                }
-            }
-        }
+        set_licenses(&mut comp, cdx.licenses.as_deref());
 
         // Set supplier. organizationalEntity has no required fields, so a
         // supplier may carry only a URL — fall back to it as the name
         // rather than failing or dropping the organization.
-        if let Some(supplier) = &cdx.supplier
-            && let Some(name) = supplier
-                .name
-                .clone()
-                .or_else(|| supplier.url.as_ref().and_then(|u| u.first().cloned()))
-        {
-            comp.supplier = Some(Organization::new(name));
-        }
+        comp.supplier = cdx.supplier.as_ref().and_then(organization);
 
         // Set hashes
         comp.hashes
@@ -729,15 +718,7 @@ impl CycloneDxParser {
             (!names.is_empty()).then(|| names.join("; "))
         });
         // As for the supplier, a manufacturer may carry only a URL.
-        comp.manufacturer = cdx
-            .manufacturer
-            .as_ref()
-            .and_then(|m| {
-                m.name
-                    .clone()
-                    .or_else(|| m.url.as_ref().and_then(|u| u.first().cloned()))
-            })
-            .map(Organization::new);
+        comp.manufacturer = cdx.manufacturer.as_ref().and_then(organization);
         comp.copyright.clone_from(&cdx.copyright);
 
         // Set 1.7+ fields
@@ -822,43 +803,80 @@ impl CycloneDxParser {
                 }
             }
 
-            comp.ml_model = Some(ml_info);
+            comp.ml_model = Some(Box::new(ml_info));
+        } else if comp.component_type == ComponentType::MachineLearningModel
+            && let Some(model_card_url) = comp
+                .external_refs
+                .iter()
+                .find(|r| r.ref_type == ExternalRefType::ModelCard && !r.url.trim().is_empty())
+                .map(|r| r.url.clone())
+        {
+            // Typed ML models carrying a `model-card` external reference without an
+            // inline `modelCard` still populate `ml_model.model_card_url` so AI-001
+            // and model views stay consistent with compliance checks. Untyped
+            // components (e.g. `type: library`) are deliberately excluded here so
+            // evasion-suspect detection (`ai_shared::looks_like_ml_content`) still
+            // flags them.
+            comp.ml_model = Some(Box::new(crate::model::MlModelInfo {
+                model_card_url: Some(model_card_url),
+                ..Default::default()
+            }));
         }
 
         // Set dataset metadata (CycloneDX 1.5+). Per spec `component.data` is an array of
-        // componentData; a `data` component is represented by its first entry.
-        if let Some(data_component) = cdx.data_components.first() {
-            let governance_owners =
-                data_component
-                    .governance
-                    .as_ref()
-                    .map_or_else(Vec::new, |governance| {
-                        governance
-                            .owners
-                            .iter()
-                            .chain(governance.custodians.iter())
-                            .chain(governance.stewards.iter())
-                            .filter_map(CdxGovParty::display_name)
-                            .collect()
-                    });
+        // componentData; merge all entries instead of silently dropping entries after index 0.
+        if !cdx.data_components.is_empty() {
+            let mut dataset_type: Option<String> = None;
+            let mut confidentiality_level: Option<String> = None;
+            let mut sensitivity_classifications: Vec<String> = Vec::new();
+            let mut governance_owners: Vec<String> = Vec::new();
+
+            for data_component in &cdx.data_components {
+                if dataset_type.is_none() {
+                    dataset_type.clone_from(&data_component.data_type);
+                }
+                if confidentiality_level.is_none() {
+                    confidentiality_level.clone_from(&data_component.classification);
+                }
+                for tag in &data_component.sensitivity_data {
+                    if !sensitivity_classifications.contains(tag) {
+                        sensitivity_classifications.push(tag.clone());
+                    }
+                }
+                if let Some(governance) = &data_component.governance {
+                    for party in governance
+                        .owners
+                        .iter()
+                        .chain(governance.custodians.iter())
+                        .chain(governance.stewards.iter())
+                        .filter_map(CdxGovParty::display_name)
+                    {
+                        if !governance_owners.contains(&party) {
+                            governance_owners.push(party);
+                        }
+                    }
+                }
+            }
 
             comp.dataset = Some(crate::model::DatasetInfo {
-                dataset_type: data_component.data_type.clone(),
-                sensitivity_classifications: data_component.sensitivity_data.clone(),
+                dataset_type,
+                sensitivity_classifications,
                 governance_owners,
-                // intended_use / confidentiality_level / preprocessing /
-                // anonymization have no CycloneDX `componentData` analogue; they
-                // are SPDX-3.0-only and left unset here.
+                confidentiality_level,
+                // intended_use / preprocessing / anonymization have no CycloneDX
+                // `componentData` analogue; they are SPDX-3.0-only and left unset here.
                 ..Default::default()
             });
         }
 
         // Set cryptographic properties (1.6+)
         if let Some(cdx_crypto) = &cdx.crypto_properties {
-            comp.crypto_properties = Some(Self::convert_crypto_properties(cdx_crypto));
+            comp.crypto_properties = Some(Box::new(Self::convert_crypto_properties(cdx_crypto)));
         }
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -1033,13 +1051,11 @@ impl CycloneDxParser {
         cert.not_valid_before = cdx
             .not_valid_before
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+            .and_then(|s| crate::utils::time::parse_rfc3339(s).ok());
         cert.not_valid_after = cdx
             .not_valid_after
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+            .and_then(|s| crate::utils::time::parse_rfc3339(s).ok());
         cert.related_crypto_assets =
             convert_related_crypto_assets(&cdx.related_cryptographic_assets);
         // The deprecated single-ref fields stay populated for consumers that
@@ -1119,10 +1135,9 @@ impl CycloneDxParser {
             });
         }
 
-        let parse_dt = |s: &Option<String>| -> Option<DateTime<Utc>> {
+        let parse_dt = |s: &Option<String>| -> Option<Timestamp> {
             s.as_deref()
-                .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-                .map(|dt| dt.with_timezone(&Utc))
+                .and_then(|v| crate::utils::time::parse_rfc3339(v).ok())
         };
         mat.creation_date = parse_dt(&cdx.creation_date);
         mat.activation_date = parse_dt(&cdx.activation_date);
@@ -1273,32 +1288,10 @@ impl CycloneDxParser {
         comp.description.clone_from(&svc.description);
         comp.group.clone_from(&svc.group);
 
-        if let Some(provider) = &svc.provider
-            && let Some(name) = provider
-                .name
-                .clone()
-                .or_else(|| provider.url.as_ref().and_then(|u| u.first().cloned()))
-        {
-            comp.supplier = Some(Organization::new(name));
-        }
+        comp.supplier = svc.provider.as_ref().and_then(organization);
 
-        // Declared service licenses (same licenseChoice shape as components)
-        if let Some(licenses) = &svc.licenses {
-            for lic in licenses {
-                if let Some(license) = &lic.license {
-                    let expr = license
-                        .id
-                        .clone()
-                        .or_else(|| license.name.clone())
-                        .unwrap_or_else(|| "NOASSERTION".to_string());
-                    comp.licenses.add_declared(LicenseExpression::new(expr));
-                }
-                if let Some(expr) = &lic.expression {
-                    comp.licenses
-                        .add_declared(LicenseExpression::new(expr.clone()));
-                }
-            }
-        }
+        // Service licenses (same licenseChoice shape as components)
+        set_licenses(&mut comp, svc.licenses.as_deref());
 
         for endpoint in svc.endpoints.iter().flatten() {
             comp.external_refs.push(ExternalReference {
@@ -1326,7 +1319,9 @@ impl CycloneDxParser {
             }
         }
 
-        comp.calculate_content_hash();
+        // The content hash is computed when the document is complete
+        // (`refresh_content_hashes`): vulnerabilities, scopes and licences
+        // stated elsewhere in it are part of what is hashed.
         comp
     }
 
@@ -1377,7 +1372,19 @@ impl CycloneDxParser {
             }
         });
         let mut vuln_ref = VulnerabilityRef::new(id, source);
+        // `references` are the same vulnerability's ids in other databases.
+        // Keep them: KEV and EPSS are keyed by CVE id, and a VEX statement
+        // may name any of them. `add_alias` skips the record's own id.
+        for reference in vuln.references.iter().flatten() {
+            if let Some(alias) = &reference.id {
+                vuln_ref.add_alias(alias);
+            }
+        }
         vuln_ref.description = super::capped_description(&vuln.description);
+        // `created` is when the record entered its database, not when it
+        // was published: it is not taken for the publication date.
+        vuln_ref.published = vuln.published.as_deref().and_then(vulnerability_date);
+        vuln_ref.modified = vuln.updated.as_deref().and_then(vulnerability_date);
 
         // Parse CVSS scores
         if let Some(ratings) = &vuln.ratings {
@@ -1769,6 +1776,7 @@ impl SbomParser for CycloneDxParser {
     fn detect(&self, content: &str) -> crate::parsers::traits::FormatDetection {
         use crate::parsers::contains_json_key;
         use crate::parsers::traits::{FormatConfidence, FormatDetection};
+        use std::cell::LazyCell;
 
         let content = super::strip_bom(content);
         let trimmed = content.trim();
@@ -1779,31 +1787,39 @@ impl SbomParser for CycloneDxParser {
             // specVersion, $schema, components) must appear as actual JSON
             // keys, not merely as a coincidental string VALUE elsewhere in
             // the document (e.g. a component literally named "specVersion").
+            //
+            // Each marker is a search of the whole document, and one that is
+            // not there is read to the end. A marker is looked for when the
+            // answer depends on it, and not before: a document of another
+            // format is told apart in three searches, not six.
             let has_bom_format = contains_json_key(content, "bomFormat");
-            let has_cyclonedx = content.contains("CycloneDX") || content.contains("cyclonedx");
-            let has_spec_version = contains_json_key(content, "specVersion");
-            let has_schema = contains_json_key(content, "$schema") && content.contains("cyclonedx");
+            let has_cyclonedx =
+                LazyCell::new(|| content.contains("CycloneDX") || content.contains("cyclonedx"));
+            let has_spec_version = LazyCell::new(|| contains_json_key(content, "specVersion"));
+            let has_schema = LazyCell::new(|| {
+                contains_json_key(content, "$schema") && content.contains("cyclonedx")
+            });
 
             // Extract version if possible
-            let version = Self::extract_json_version(content);
+            let version = LazyCell::new(|| Self::extract_json_version(content));
 
-            if has_bom_format && has_cyclonedx {
+            if has_bom_format && *has_cyclonedx {
                 // Definitely CycloneDX JSON
                 let mut detection =
                     FormatDetection::with_confidence(FormatConfidence::CERTAIN).variant("JSON");
-                if let Some(v) = version {
-                    detection = detection.version(&v);
+                if let Some(v) = version.as_deref() {
+                    detection = detection.version(v);
                 }
                 return detection;
-            } else if has_bom_format || has_schema {
+            } else if has_bom_format || *has_schema {
                 // Likely CycloneDX JSON
                 let mut detection =
                     FormatDetection::with_confidence(FormatConfidence::HIGH).variant("JSON");
-                if let Some(v) = version {
-                    detection = detection.version(&v);
+                if let Some(v) = version.as_deref() {
+                    detection = detection.version(v);
                 }
                 return detection;
-            } else if has_spec_version && contains_json_key(content, "components") {
+            } else if *has_spec_version && contains_json_key(content, "components") {
                 // Might be CycloneDX JSON (missing bomFormat but has structure)
                 return FormatDetection::with_confidence(FormatConfidence::MEDIUM)
                     .variant("JSON")
@@ -1906,7 +1922,7 @@ struct CycloneDxBom {
     dependencies: Option<Vec<CdxDependency>>,
     vulnerabilities: Option<Vec<CdxVulnerability>>,
     compositions: Option<Vec<CdxComposition>>,
-    signature: Option<CdxSignature>,
+    signature: Option<serde_json::Value>,
     /// Data provenance citations (1.7+)
     citations: Option<Vec<CdxCitation>>,
     /// CDXA attestation declarations (1.6+)
@@ -2270,11 +2286,10 @@ fn convert_declarations(
         list.iter().flatten().map(mk_ref).collect()
     };
 
-    let parse_dt = |value: &Option<String>| -> Option<DateTime<Utc>> {
+    let parse_dt = |value: &Option<String>| -> Option<Timestamp> {
         value
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc))
+            .and_then(|s| crate::utils::time::parse_rfc3339(s).ok())
     };
     // Structural signature-presence only — never verifies the JSF signature.
     let jsf = |value: &Option<serde_json::Value>| -> Option<SignaturePresence> {
@@ -2447,17 +2462,6 @@ fn convert_declarations(
         signature: jsf(&decls.signature),
         standards,
     }
-}
-
-/// CycloneDX JSF signature (JSON Signature Format)
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(dead_code)]
-struct CdxSignature {
-    /// Signature algorithm (e.g., "ES256", "RS256", "Ed25519")
-    algorithm: Option<String>,
-    /// Signature value (base64 encoded)
-    value: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2682,7 +2686,7 @@ struct CdxComponent {
     version_range: Option<String>,
     /// ML Model metadata (CycloneDX 1.5+)
     #[serde(rename = "modelCard")]
-    model_card: Option<CdxMlModelCard>,
+    model_card: Option<Box<CdxMlModelCard>>,
     /// Dataset metadata (CycloneDX 1.5+). Per spec `data` is an array of componentData;
     /// a single object is also accepted for non-spec emitters.
     #[serde(
@@ -2692,7 +2696,7 @@ struct CdxComponent {
     )]
     data_components: Vec<CdxDataComponent>,
     /// Cryptographic properties (1.6+)
-    crypto_properties: Option<CdxCryptoProperties>,
+    crypto_properties: Option<Box<CdxCryptoProperties>>,
     /// Nested component assemblies (recursive since 1.0). Real inventory:
     /// their bom-refs participate in dependencies and vulnerability affects.
     components: Option<Vec<CdxComponent>>,
@@ -2723,6 +2727,9 @@ struct CdxService {
 struct CdxLicenseChoice {
     license: Option<CdxLicense>,
     expression: Option<String>,
+    /// Of an `expression` (CycloneDX 1.6+): `declared` or `concluded`. A
+    /// `license` carries its own.
+    acknowledgement: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2732,6 +2739,10 @@ struct CdxLicense {
     id: Option<String>,
     name: Option<String>,
     url: Option<String>,
+    /// CycloneDX 1.6+: `declared` (what the author states) or `concluded`
+    /// (what an analysis found). An attribute in XML.
+    #[serde(alias = "@acknowledgement")]
+    acknowledgement: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2742,6 +2753,39 @@ struct CdxSupplier {
     /// fields — a supplier may carry only a URL or contact.
     name: Option<String>,
     url: Option<Vec<String>>,
+    contact: Option<Vec<CdxOrgContact>>,
+}
+
+/// The organization a component names as its supplier, manufacturer or
+/// provider, with its URLs and contacts.
+///
+/// An organizationalEntity has no required fields. One that carries only a
+/// URL is named by it, rather than dropped; one with neither a name nor a
+/// URL is not an organization.
+fn organization(entity: &CdxSupplier) -> Option<Organization> {
+    let name = entity
+        .name
+        .clone()
+        .or_else(|| entity.url.as_ref().and_then(|urls| urls.first().cloned()))?;
+    let mut organization = Organization::new(name);
+    organization.urls = entity
+        .url
+        .iter()
+        .flatten()
+        .filter(|url| !url.trim().is_empty())
+        .cloned()
+        .collect();
+    organization.contacts = entity
+        .contact
+        .iter()
+        .flatten()
+        .map(|contact| Contact {
+            name: contact.name.clone(),
+            email: contact.email.clone(),
+            phone: contact.phone.clone(),
+        })
+        .collect();
+    Some(organization)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3016,8 +3060,8 @@ impl CdxEnergyConsumption {
     fn training_energy_kwh(&self) -> Option<f64> {
         self.activity_energy_cost
             .as_ref()
-            .map(CdxEnergyMeasure::as_kwh)
-            .or(self.energy_kwh)
+            .and_then(CdxEnergyMeasure::as_kwh)
+            .or_else(|| self.energy_kwh.filter(|v| v.is_finite() && *v >= 0.0))
     }
 }
 
@@ -3030,14 +3074,23 @@ struct CdxEnergyMeasure {
 
 impl CdxEnergyMeasure {
     /// Normalize the measure to kWh based on its unit (defaults to kWh when unspecified).
-    fn as_kwh(&self) -> f64 {
-        match self.unit.as_deref() {
-            Some("Wh") => self.value / 1_000.0,
-            Some("MWh") => self.value * 1_000.0,
-            Some("J") => self.value / 3_600_000.0,
-            Some("kJ") => self.value / 3_600.0,
-            Some("MJ") => self.value / 3.6,
-            _ => self.value,
+    /// Returns `None` for unrecognized units or non-finite/negative values rather than
+    /// silently mis-scaling by 10³–10⁶×.
+    fn as_kwh(&self) -> Option<f64> {
+        if !self.value.is_finite() || self.value < 0.0 {
+            return None;
+        }
+        let unit = self.unit.as_deref().map(str::trim);
+        match unit.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("kwh" | "") => Some(self.value),
+            Some("wh") => Some(self.value / 1_000.0),
+            Some("mwh") => Some(self.value * 1_000.0),
+            Some("gwh") => Some(self.value * 1_000_000.0),
+            Some("j") => Some(self.value / 3_600_000.0),
+            Some("kj") => Some(self.value / 3_600.0),
+            Some("mj") => Some(self.value / 3.6),
+            Some("gj") => Some(self.value / 0.0036),
+            Some(_) => None,
         }
     }
 }
@@ -3047,6 +3100,8 @@ impl CdxEnergyMeasure {
 struct CdxDataComponent {
     #[serde(rename = "type")]
     data_type: Option<String>,
+    /// CycloneDX 1.5+ `componentData.classification` (e.g., "public", "confidential", "restricted").
+    classification: Option<String>,
     /// Spec key is `sensitiveData`; `sensitivityData` accepted for non-spec emitters.
     #[serde(rename = "sensitiveData", alias = "sensitivityData", default)]
     sensitivity_data: Vec<String>,
@@ -3535,6 +3590,11 @@ struct CdxVulnerability {
     workaround: Option<String>,
     ratings: Option<Vec<CdxRating>>,
     cwes: Option<Vec<u32>>,
+    /// When the record was first published (CycloneDX 1.4+): the day the
+    /// remediation deadline counts from.
+    published: Option<String>,
+    /// When the record was last updated (CycloneDX 1.4+).
+    updated: Option<String>,
     affects: Option<Vec<CdxAffects>>,
     analysis: Option<CdxAnalysis>,
 }
@@ -3843,18 +3903,17 @@ struct CdxXmlSignatureMethod {
     algorithm: Option<String>,
 }
 
-impl From<CdxXmlSignature> for CdxSignature {
+impl From<CdxXmlSignature> for serde_json::Value {
+    /// The same signature as JSF, so that one rule reads both.
     fn from(xml: CdxXmlSignature) -> Self {
-        Self {
-            // The algorithm URI as declared (e.g.
-            // `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`), kept
-            // verbatim just as JSON keeps the JSF algorithm name.
-            algorithm: xml
-                .signed_info
-                .and_then(|si| si.signature_method)
-                .and_then(|m| m.algorithm),
-            value: xml.signature_value,
-        }
+        // The algorithm URI as declared (e.g.
+        // `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`), kept
+        // verbatim just as JSON keeps the JSF algorithm name.
+        let algorithm = xml
+            .signed_info
+            .and_then(|si| si.signature_method)
+            .and_then(|m| m.algorithm);
+        serde_json::json!({ "algorithm": algorithm, "value": xml.signature_value })
     }
 }
 
@@ -3927,10 +3986,12 @@ impl From<CdxComponentXml> for CdxComponent {
                     CdxLicenseChoiceXml::License(license) => CdxLicenseChoice {
                         license: Some(license),
                         expression: None,
+                        acknowledgement: None,
                     },
                     CdxLicenseChoiceXml::Expression(expression) => CdxLicenseChoice {
                         license: None,
-                        expression: Some(expression),
+                        expression: Some(expression.expression),
+                        acknowledgement: expression.acknowledgement,
                     },
                 })
                 .collect()
@@ -3997,9 +4058,9 @@ impl From<CdxComponentXml> for CdxComponent {
             // The model card and the dataset evidence (`<data>`
             // componentData) read like their JSON forms, so the AI
             // compliance gates see an XML AI-BOM as its JSON twin.
-            model_card: xml.model_card.map(Into::into),
+            model_card: xml.model_card.map(|card| Box::new(card.into())),
             data_components: xml.data.into_iter().map(CdxDataComponent::from).collect(),
-            crypto_properties: xml.crypto_properties.map(Into::into),
+            crypto_properties: xml.crypto_properties.map(|crypto| Box::new(crypto.into())),
             components: xml
                 .components
                 .map(|w| w.component.into_iter().map(Into::into).collect()),
@@ -4020,7 +4081,17 @@ enum CdxLicenseChoiceXml {
     #[serde(rename = "license")]
     License(CdxLicense),
     #[serde(rename = "expression")]
-    Expression(String),
+    Expression(CdxExpressionXml),
+}
+
+/// An `<expression>` element: the expression is its text, the
+/// acknowledgement (CycloneDX 1.6+) an attribute.
+#[derive(Debug, Deserialize)]
+struct CdxExpressionXml {
+    #[serde(rename = "@acknowledgement")]
+    acknowledgement: Option<String>,
+    #[serde(rename = "$value", default)]
+    expression: String,
 }
 
 /// Hashes wrapper element for XML format
@@ -4103,6 +4174,7 @@ struct CdxPropertyXml {
 struct CdxDataXml {
     #[serde(rename = "type")]
     data_type: Option<String>,
+    classification: Option<String>,
     #[serde(rename = "sensitiveData", default)]
     sensitive_data: Vec<String>,
     governance: Option<CdxDataGovernanceXml>,
@@ -4112,6 +4184,7 @@ impl From<CdxDataXml> for CdxDataComponent {
     fn from(xml: CdxDataXml) -> Self {
         Self {
             data_type: xml.data_type,
+            classification: xml.classification,
             sensitivity_data: xml.sensitive_data,
             governance: xml.governance.map(CdxDataGovernance::from),
         }
@@ -4613,6 +4686,8 @@ struct CdxVulnerabilityXml {
     workaround: Option<String>,
     ratings: Option<CdxRatingsXml>,
     cwes: Option<CdxCwesXml>,
+    published: Option<String>,
+    updated: Option<String>,
     affects: Option<CdxAffectsXml>,
     analysis: Option<CdxAnalysisXml>,
 }
@@ -4687,6 +4762,8 @@ impl From<CdxVulnerabilityXml> for CdxVulnerability {
             workaround: xml.workaround,
             ratings: xml.ratings.map(|r| r.rating),
             cwes: xml.cwes.map(|c| c.cwe),
+            published: xml.published,
+            updated: xml.updated,
             affects: xml.affects.map(|a| {
                 a.target
                     .into_iter()
@@ -4704,6 +4781,113 @@ impl From<CdxVulnerabilityXml> for CdxVulnerability {
             }),
         }
     }
+}
+
+/// The licences of a component or service: the declared ones, and the one
+/// concluded.
+///
+/// An entry says which it is in its `acknowledgement` (CycloneDX 1.6+);
+/// one that says nothing, or a value the format does not define, is
+/// declared, as every entry of an earlier version is. Several concluded
+/// entries are one conclusion, that all of them apply, joined the way the
+/// SPDX writer joins several declared ones.
+fn set_licenses(comp: &mut Component, licenses: Option<&[CdxLicenseChoice]>) {
+    let mut concluded: Vec<String> = Vec::new();
+    let mut add = |expression: String, acknowledgement: Option<&str>| {
+        if acknowledgement == Some("concluded") {
+            concluded.push(expression);
+        } else {
+            comp.licenses
+                .add_declared(LicenseExpression::new(expression));
+        }
+    };
+    for choice in licenses.into_iter().flatten() {
+        if let Some(license) = &choice.license {
+            let expression = license
+                .id
+                .clone()
+                .or_else(|| license.name.clone())
+                .unwrap_or_else(|| "NOASSERTION".to_string());
+            add(expression, license.acknowledgement.as_deref());
+        }
+        if let Some(expression) = &choice.expression {
+            add(expression.clone(), choice.acknowledgement.as_deref());
+        }
+    }
+    if concluded.len() > 1 {
+        let joined: Vec<String> = concluded.iter().map(|e| format!("({e})")).collect();
+        concluded = vec![joined.join(" AND ")];
+    }
+    if let Some(expression) = concluded.pop() {
+        comp.licenses.concluded = Some(LicenseExpression::new(expression));
+    }
+}
+
+/// The completeness a document declares: the least any of its compositions
+/// claims, whatever their order.
+///
+/// Each composition states the completeness of one part of the document.
+/// The whole is complete when every part is said to be; one part said to be
+/// incomplete makes the whole incomplete, of that kind when it is the only
+/// kind stated; and a part nobody vouches for (`unknown`, `not_specified`, a
+/// value this version does not know, no `aggregate`) beside complete ones
+/// leaves the whole unknown.
+fn declared_completeness(compositions: &[CdxComposition]) -> CompletenessDeclaration {
+    use CompletenessDeclaration as D;
+    let stated: Vec<D> = compositions
+        .iter()
+        .map(|composition| match composition.aggregate.as_deref() {
+            Some("complete") => D::Complete,
+            Some("incomplete") => D::Incomplete,
+            // CycloneDX 1.5 narrows the two kinds to proprietary or open
+            // source parts; each is still its kind.
+            Some(
+                "incomplete_first_party_only"
+                | "incomplete_first_party_proprietary_only"
+                | "incomplete_first_party_opensource_only",
+            ) => D::IncompleteFirstPartyOnly,
+            Some(
+                "incomplete_third_party_only"
+                | "incomplete_third_party_proprietary_only"
+                | "incomplete_third_party_opensource_only",
+            ) => D::IncompleteThirdPartyOnly,
+            Some("not_specified") => D::NotSpecified,
+            _ => D::Unknown,
+        })
+        .collect();
+    let Some(first) = stated.first() else {
+        return D::Unknown;
+    };
+    let mut incomplete = stated.iter().filter(|d| {
+        matches!(
+            d,
+            D::Incomplete | D::IncompleteFirstPartyOnly | D::IncompleteThirdPartyOnly
+        )
+    });
+    if let Some(kind) = incomplete.next() {
+        return if incomplete.all(|other| other == kind) {
+            kind.clone()
+        } else {
+            D::Incomplete
+        };
+    }
+    if stated.iter().all(|d| d == first) {
+        first.clone()
+    } else {
+        D::Unknown
+    }
+}
+
+/// A date of a vulnerability record: an RFC 3339 timestamp, or a date
+/// without a time (some producers write one), read as the start of that day
+/// in UTC. Anything else is no date.
+fn vulnerability_date(text: &str) -> Option<jiff::Timestamp> {
+    let text = text.trim();
+    crate::utils::time::parse_rfc3339(text).ok().or_else(|| {
+        crate::utils::time::parse_date(text)
+            .ok()
+            .map(crate::utils::time::midnight_utc)
+    })
 }
 
 /// Services wrapper element for XML format
@@ -4758,10 +4942,12 @@ impl From<CdxServiceXml> for CdxService {
                         CdxLicenseChoiceXml::License(license) => CdxLicenseChoice {
                             license: Some(license),
                             expression: None,
+                            acknowledgement: None,
                         },
                         CdxLicenseChoiceXml::Expression(expression) => CdxLicenseChoice {
                             license: None,
-                            expression: Some(expression),
+                            expression: Some(expression.expression),
+                            acknowledgement: expression.acknowledgement,
                         },
                     })
                     .collect()
@@ -4798,6 +4984,20 @@ impl From<CdxServiceXml> for CdxService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every component of a document is held as one of these before the
+    /// model is built, so its size times the component count is memory the
+    /// reader needs up front. Few components have a crypto block or a model
+    /// card: those are behind a pointer, and a component without them does
+    /// not pay for them. (With both inline the struct was 2,192 bytes.)
+    #[test]
+    fn a_wire_component_does_not_hold_the_rare_blocks_inline() {
+        let size = std::mem::size_of::<CdxComponent>();
+        assert!(
+            size <= 800,
+            "a wire component is {size} bytes: a large field was added inline"
+        );
+    }
 
     fn parse(xml: &str) -> NormalizedSbom {
         CycloneDxParser::new()
@@ -5905,6 +6105,51 @@ mod tests {
             Some(("unknown".to_string(), true))
         );
         assert_eq!(signature(""), None);
+    }
+
+    /// A JSON document can carry one signature, several signers or a chain of
+    /// signatures. It is signed when one of them has a value, and the first
+    /// that has one names the algorithm.
+    #[test]
+    fn json_signature_is_read_in_each_of_its_forms() {
+        let signature = |jsf: &str| {
+            CycloneDxParser::new()
+                .parse_str(&format!(
+                    r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"signature":{jsf}}}"#
+                ))
+                .expect("the document parses")
+                .document
+                .signature
+                .map(|s| (s.algorithm, s.has_value))
+        };
+        let read = |algorithm: &str, signed: bool| Some((algorithm.to_string(), signed));
+        let signed = r#"{"algorithm":"ES256","value":"abc"}"#;
+        let without = r#"{"algorithm":"RS512"}"#;
+        for (jsf, expected) in [
+            (signed.to_string(), read("ES256", true)),
+            (format!(r#"{{"signers":[{signed}]}}"#), read("ES256", true)),
+            (format!(r#"{{"chain":[{signed}]}}"#), read("ES256", true)),
+            (
+                format!(r#"{{"signers":[{without},{signed}]}}"#),
+                read("ES256", true),
+            ),
+            (r#"{"value":"abc"}"#.to_string(), read("unknown", true)),
+            // Nothing is signed.
+            (without.to_string(), read("RS512", false)),
+            (
+                r#"{"algorithm":"ES256","value":""}"#.to_string(),
+                read("ES256", false),
+            ),
+            (
+                format!(r#"{{"signers":[{without}]}}"#),
+                read("unknown", false),
+            ),
+            (r#"{"signers":[]}"#.to_string(), read("unknown", false)),
+            ("{}".to_string(), read("unknown", false)),
+            ("null".to_string(), None),
+        ] {
+            assert_eq!(signature(&jsf), expected, "{jsf}");
+        }
     }
 
     /// Composition assemblies feed no check, so only the aggregate is read
@@ -7394,5 +7639,130 @@ mod tests {
                 .map(|t| map_cdx_external_ref_type(t))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// CycloneDX `references` are the same vulnerability's ids in other
+    /// databases. They are kept as aliases so that KEV, EPSS and VEX can
+    /// match on any of them, and the record's own id is never repeated.
+    #[test]
+    fn vulnerability_references_become_aliases() {
+        let sbom = parse_json(
+            r#"{"bomFormat":"CycloneDX","specVersion":"1.6",
+                "components":[{"type":"library","bom-ref":"c","name":"lib","version":"1.0"}],
+                "vulnerabilities":[
+                    {"id":"GHSA-jf85-cpcp-j695","source":{"name":"GHSA"},
+                     "references":[
+                        {"id":"CVE-2019-10744","source":{"name":"NVD"}},
+                        {"id":"ghsa-jf85-cpcp-j695","source":{"name":"GHSA"}},
+                        {"source":{"name":"NVD"}},
+                        {"id":"CVE-2019-10744","source":{"name":"OSV"}}],
+                     "affects":[{"ref":"c"}]},
+                    {"references":[
+                        {"id":"GHSA-p6mc-m468-83gw","source":{"name":"GHSA"}},
+                        {"id":"CVE-2020-8203","source":{"name":"NVD"}}],
+                     "affects":[{"ref":"c"}]}
+                ]}"#,
+        );
+        let comp = component(&sbom, "lib");
+        let first = comp
+            .vulnerabilities
+            .iter()
+            .find(|v| v.id == "GHSA-jf85-cpcp-j695")
+            .expect("first vulnerability");
+        assert_eq!(first.aliases, ["CVE-2019-10744"]);
+
+        // With no id, the first reference names the record and the rest
+        // become its aliases.
+        let second = comp
+            .vulnerabilities
+            .iter()
+            .find(|v| v.id == "GHSA-p6mc-m468-83gw")
+            .expect("second vulnerability");
+        assert_eq!(second.aliases, ["CVE-2020-8203"]);
+    }
+
+    #[test]
+    fn cdx_model_card_extref_multi_data_classification_and_energy_units() {
+        let sbom = parse_json(
+            r#"{
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.6",
+              "components": [
+                {
+                  "type": "machine-learning-model",
+                  "bom-ref": "m-ext",
+                  "name": "ext-only-model",
+                  "externalReferences": [
+                    {"type": "model-card", "url": "https://example.test/cards/ext-only"}
+                  ]
+                },
+                {
+                  "type": "library",
+                  "bom-ref": "lib-suspect",
+                  "name": "untyped-suspect",
+                  "externalReferences": [
+                    {"type": "model-card", "url": "https://example.test/cards/suspect"}
+                  ]
+                },
+                {
+                  "type": "machine-learning-model",
+                  "bom-ref": "m-energy",
+                  "name": "energy-model",
+                  "modelCard": {
+                    "considerations": {
+                      "environmentalConsiderations": {
+                        "energyConsumptions": [
+                          {"activity": "training", "activityEnergyCost": {"value": 500, "unit": "wh"}},
+                          {"activity": "training", "activityEnergyCost": {"value": 999, "unit": "bogus-unit"}}
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "data",
+                  "bom-ref": "ds-multi",
+                  "name": "multi-data",
+                  "data": [
+                    {"type": "dataset", "classification": "confidential", "sensitiveData": ["pii"]},
+                    {"type": "dataset", "sensitiveData": ["financial"], "governance": {"owners": [{"organization": {"name": "Data Team"}}]}}
+                  ]
+                }
+              ]
+            }"#,
+        );
+
+        let ext = component(&sbom, "ext-only-model");
+        assert_eq!(
+            ext.ml_model
+                .as_ref()
+                .and_then(|m| m.model_card_url.as_deref()),
+            Some("https://example.test/cards/ext-only"),
+            "typed ML model with external model-card ref must populate model_card_url"
+        );
+
+        let suspect = component(&sbom, "untyped-suspect");
+        assert!(
+            suspect.ml_model.is_none(),
+            "library with model-card ref must stay ml_model=None so untyped-ML detection still fires"
+        );
+
+        let energy = component(&sbom, "energy-model")
+            .ml_model
+            .as_ref()
+            .and_then(|m| m.energy_kwh_training)
+            .expect("lowercase wh converted to kWh");
+        assert!(
+            (energy - 0.5).abs() < 1e-6,
+            "500 wh should be 0.5 kWh and unknown unit ignored, got {energy}"
+        );
+
+        let ds = component(&sbom, "multi-data")
+            .dataset
+            .as_ref()
+            .expect("merged dataset");
+        assert_eq!(ds.confidentiality_level.as_deref(), Some("confidential"));
+        assert_eq!(ds.sensitivity_classifications, vec!["pii", "financial"]);
+        assert_eq!(ds.governance_owners, vec!["Data Team"]);
     }
 }

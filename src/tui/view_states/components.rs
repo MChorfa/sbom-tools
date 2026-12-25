@@ -1,12 +1,13 @@
 //! Components tab `ViewState` implementation.
 //!
 //! Handles filter/sort toggles, multi-select, and security filter toggles.
-//! Data-dependent operations (clipboard, browser, flagging) remain in the
-//! sync bridge since they need access to `App` data and security cache.
+//! Data-dependent operations (browser, flagging, notes) remain in the
+//! sync bridge since they need access to `App` data and security cache, while
+//! `'y'` falls through to the global yank handler.
 
 use crate::tui::app_states::components::ComponentsState;
 use crate::tui::traits::{EventResult, Shortcut, TabTarget, ViewContext, ViewState};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Components tab view implementing the `ViewState` trait.
 pub struct ComponentsView {
@@ -51,10 +52,12 @@ impl ViewState for ComponentsView {
                 KeyCode::Char(c @ '1'..='8') => {
                     let idx = (c as u8 - b'1') as usize;
                     self.inner.security_filter.toggle_by_index(idx);
+                    self.inner.selected = 0;
                     EventResult::status(self.inner.security_filter.summary())
                 }
                 KeyCode::Char('0') => {
                     self.inner.security_filter.clear_all();
+                    self.inner.selected = 0;
                     EventResult::status("All quick filters cleared")
                 }
                 KeyCode::Esc | KeyCode::Char('Q' | 'q') => {
@@ -104,18 +107,50 @@ impl ViewState for ComponentsView {
                 self.inner.toggle_multi_select_mode();
                 EventResult::Consumed
             }
+            KeyCode::Esc
+                if self.inner.filter != crate::tui::app_states::ComponentFilter::All
+                    || self.inner.security_filter.has_active_filters() =>
+            {
+                self.inner.filter = crate::tui::app_states::ComponentFilter::All;
+                self.inner.security_filter.clear_all();
+                self.inner.selected = 0;
+                self.inner.multi_selected.clear();
+                EventResult::status("Filters cleared")
+            }
+            // Detail pane scrolling (J/K always scroll detail; j/k/arrows/PgUp/PgDn
+            // scroll detail when the detail panel is focused via `p`).
+            KeyCode::Char('J') => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_add(1);
+                EventResult::Consumed
+            }
+            KeyCode::Char('K') => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_sub(1);
+                EventResult::Consumed
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.inner.focus_detail => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_add(1);
+                EventResult::Consumed
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.inner.focus_detail => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_sub(1);
+                EventResult::Consumed
+            }
+            KeyCode::PageDown if self.inner.focus_detail => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_add(5);
+                EventResult::Consumed
+            }
+            KeyCode::PageUp if self.inner.focus_detail => {
+                self.inner.detail_scroll = self.inner.detail_scroll.saturating_sub(5);
+                EventResult::Consumed
+            }
             KeyCode::Char('d') => {
                 // Navigate to Dependencies tab for the selected component
                 EventResult::NavigateTo(TabTarget::Dependencies)
             }
-            // Data-dependent actions return Ignored so the bridge handles them
+            // Data-dependent actions return Ignored so the bridge/global handler handles them
             KeyCode::Char('y' | 'F' | 'o' | 'n') => EventResult::Ignored,
             _ => EventResult::Ignored,
         }
-    }
-
-    fn handle_mouse(&mut self, _mouse: MouseEvent, _ctx: &mut ViewContext) -> EventResult {
-        EventResult::Ignored
     }
 
     fn title(&self) -> &'static str {
@@ -130,12 +165,18 @@ impl ViewState for ComponentsView {
             Shortcut::primary("o", "CVE"),
             Shortcut::primary("n", "note"),
             Shortcut::new("j/k", "Navigate"),
+            Shortcut::new("J/K", "Scroll detail"),
+            Shortcut::new("p", "Toggle panel focus"),
             Shortcut::new("Enter", "Component deep dive"),
             Shortcut::new("d", "Dependencies"),
             Shortcut::new("v", "Multi-select"),
             Shortcut::new("Q", "Quick filters"),
             Shortcut::new("y", "Copy"),
         ]
+    }
+
+    fn has_modal(&self) -> bool {
+        self.quick_filter_picker_open
     }
 }
 

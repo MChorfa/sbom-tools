@@ -40,16 +40,15 @@
 //! about evidence the checks cannot read (an unidentified algorithm, a
 //! missing quantum level, an empty inventory).
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
 use super::ViolationSeverity;
 
 /// How the crypto standards (`cnsa2`, `pqc`) judge quantum-vulnerable
 /// cryptography: CLI `--pqc-mode`, [`super::ComplianceChecker::with_pqc_mode`].
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum PqcMode {
@@ -61,11 +60,15 @@ pub enum PqcMode {
     Deadline,
 }
 
+crate::utils::named_values!(PqcMode {
+    Readiness => ["readiness"],
+    Deadline => ["deadline"],
+});
+
 /// Whose deadlines [`PqcMode::Deadline`] applies under NIST PQC (`pqc`):
 /// CLI `--pqc-profile`, [`super::ComplianceChecker::with_pqc_profile`].
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum PqcProfile {
@@ -77,12 +80,18 @@ pub enum PqcProfile {
     Federal,
 }
 
+crate::utils::named_values!(PqcProfile {
+    Nist => ["nist"],
+    Federal => ["federal"],
+});
+
 /// A CNSA 2.0 equipment category of NSA's timeline (CSA "Announcing the
 /// Commercial National Security Algorithm Suite 2.0", PP-22-1338, Sept
 /// 2022): the year by which CNSA 2.0 is to be supported and preferred, and
 /// the year by which it is to be used exclusively. CLI `--cnsa-category`,
 /// [`super::ComplianceChecker::with_cnsa_category`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum CnsaCategory {
@@ -102,6 +111,15 @@ pub enum CnsaCategory {
     /// Custom applications and legacy equipment: updated or replaced by 2033
     CustomLegacy,
 }
+
+crate::utils::named_values!(CnsaCategory {
+    SoftwareSigning => ["software-signing"],
+    WebCloud => ["web-cloud"],
+    Networking => ["networking"],
+    OperatingSystems => ["operating-systems"],
+    Niche => ["niche"],
+    CustomLegacy => ["custom-legacy"],
+});
 
 impl CnsaCategory {
     /// Every category, in the order of NSA's timeline.
@@ -159,22 +177,21 @@ pub struct Deadline {
     /// The milestone the finding is judged against: the last day before its
     /// severity rises, or, for an Error, the last day the algorithm was
     /// allowed.
-    pub date: NaiveDate,
+    pub date: Date,
     /// The schedule that sets it, e.g. `NIST IR 8547 Table 4`.
     pub source: String,
 }
 
 /// A calendar date, checked when the constant is built.
-const fn date(year: i32, month: u32, day: u32) -> NaiveDate {
-    match NaiveDate::from_ymd_opt(year, month, day) {
-        Some(d) => d,
-        None => panic!("invalid calendar date"),
-    }
+const fn date(year: i16, month: i8, day: i8) -> Date {
+    Date::constant(year, month, day)
 }
 
 /// The last day of `year`, which "by `year`" and "after `year`" turn on.
-const fn end_of(year: i32) -> NaiveDate {
-    date(year, 12, 31)
+// Every caller passes a four-digit regulatory year, far inside `i16`.
+#[allow(clippy::cast_possible_truncation)]
+const fn end_of(year: i32) -> Date {
+    date(year as i16, 12, 31)
 }
 
 /// NIST IR 8547 Tables 2 and 4: quantum-vulnerable public-key schemes are
@@ -187,13 +204,13 @@ const NIST_DISALLOWED_AFTER: i32 = 2035;
 /// EO 14412 §4(b)(ii) and (iii), OMB M-26-15: federal high value assets and
 /// high impact systems use post-quantum key establishment by 2030-12-31 and
 /// post-quantum signatures by 2031-12-31.
-const FEDERAL_KEY_ESTABLISHMENT_BY: NaiveDate = end_of(2030);
-const FEDERAL_SIGNATURES_BY: NaiveDate = end_of(2031);
+const FEDERAL_KEY_ESTABLISHMENT_BY: Date = end_of(2030);
+const FEDERAL_SIGNATURES_BY: Date = end_of(2031);
 
 /// EO 14306, OMB M-26-15: agencies "support Transport Layer Security (TLS)
 /// protocol version 1.3 or a successor version as soon as practicable, but
 /// not later than January 2, 2030".
-const FEDERAL_TLS13_BY: NaiveDate = date(2030, 1, 2);
+const FEDERAL_TLS13_BY: Date = date(2030, 1, 2);
 
 /// Where IR 8547 rates the 112-bit hash functions (Table 8) and dates
 /// their security level (§4.1.3).
@@ -228,7 +245,7 @@ pub(crate) struct Dated {
 }
 
 impl Dated {
-    fn new(severity: ViolationSeverity, date: NaiveDate, source: &str, phrase: &str) -> Self {
+    fn new(severity: ViolationSeverity, date: Date, source: &str, phrase: &str) -> Self {
         Self {
             severity,
             deadline: Deadline {
@@ -294,14 +311,14 @@ pub(crate) struct Calendar {
     profile: PqcProfile,
     cnsa_category: Option<CnsaCategory>,
     /// The evaluation date (`--as-of`, else today).
-    pub(crate) today: NaiveDate,
+    pub(crate) today: Date,
 }
 
 impl Calendar {
     pub(crate) const fn new(
         profile: PqcProfile,
         cnsa_category: Option<CnsaCategory>,
-        today: NaiveDate,
+        today: Date,
     ) -> Self {
         Self {
             profile,
@@ -314,7 +331,7 @@ impl Calendar {
     /// `pk_use`, at 112 bits of classical security or more (or of unknown
     /// strength), judged on `on`: NIST IR 8547 Tables 2 and 4, or the
     /// earlier federal deadline under [`PqcProfile::Federal`].
-    pub(crate) fn public_key(&self, pk_use: PkUse, on: NaiveDate) -> Dated {
+    pub(crate) fn public_key(&self, pk_use: PkUse, on: Date) -> Dated {
         match self.profile {
             PqcProfile::Nist => ir8547_public_key(pk_use, on),
             PqcProfile::Federal => federal_public_key(pk_use, on),
@@ -325,7 +342,7 @@ impl Calendar {
     /// note 4, "currently deprecated for all remaining technical
     /// applications and will be disallowed for use in FIPS-validated
     /// cryptographic modules after 2030".
-    pub(crate) fn sha1(on: NaiveDate) -> Dated {
+    pub(crate) fn sha1(on: Date) -> Dated {
         let source = "NIST IR 8547 Table 8";
         if on <= end_of(NIST_DEPRECATED_AFTER) {
             Dated::new(
@@ -347,7 +364,7 @@ impl Calendar {
     /// A symmetric key of 112 to 127 bits, judged on `on`: NIST IR 8547
     /// §4.1.3, "NIST has a few symmetric cryptography standards at the
     /// 112-bit security level, which will be disallowed in 2030".
-    pub(crate) fn symmetric_112(on: NaiveDate) -> Dated {
+    pub(crate) fn symmetric_112(on: Date) -> Dated {
         security_level_112(on, "NIST IR 8547 §4.1.3")
     }
 
@@ -355,7 +372,7 @@ impl Calendar {
     /// NIST IR 8547 Table 8 gives SHA-224, SHA-512/224 and SHA3-224 a
     /// collision security strength of "112 bits", the level §4.1.3 says
     /// "will be disallowed in 2030", as for [`Self::symmetric_112`].
-    pub(crate) fn hash_112(on: NaiveDate) -> Dated {
+    pub(crate) fn hash_112(on: Date) -> Dated {
         security_level_112(on, HASH_112_SOURCE)
     }
 
@@ -365,7 +382,7 @@ impl Calendar {
     /// earlier of the two deadlines applies, the 112-bit level's on a tie,
     /// at the more severe of the two severities, and the finding names the
     /// digest.
-    pub(crate) fn over_112_bit_digest(scheme: Dated, digest: &str, on: NaiveDate) -> Dated {
+    pub(crate) fn over_112_bit_digest(scheme: Dated, digest: &str, on: Date) -> Dated {
         let level = Self::hash_112(on);
         let rank = |severity| match severity {
             ViolationSeverity::Error => 2,
@@ -431,7 +448,7 @@ impl Calendar {
     /// A CNSA 1.0 algorithm or protocol, which CNSA 2.0 replaces, judged on
     /// `on` by the timeline of the configured category, else the strictest
     /// one (supported and preferred by 2025, exclusive by 2030).
-    pub(crate) fn cnsa1(&self, on: NaiveDate) -> Dated {
+    pub(crate) fn cnsa1(&self, on: Date) -> Dated {
         let (category, preferred_by, exclusive_by) = match self.cnsa_category {
             Some(c) => (c.label(), c.preferred_by(), c.exclusive_by()),
             None => ("strictest category", Some(2025), 2030),
@@ -486,7 +503,7 @@ impl Calendar {
 
 /// The 112-bit security level, judged on `on`: Info through 2030, Error
 /// after, by the IR 8547 rows `source` names.
-fn security_level_112(on: NaiveDate, source: &str) -> Dated {
+fn security_level_112(on: Date, source: &str) -> Dated {
     if on <= end_of(NIST_DEPRECATED_AFTER) {
         Dated::new(
             ViolationSeverity::Info,
@@ -505,7 +522,7 @@ fn security_level_112(on: NaiveDate, source: &str) -> Dated {
 }
 
 /// NIST IR 8547 Tables 2 and 4, judged on `on`.
-fn ir8547_public_key(pk_use: PkUse, on: NaiveDate) -> Dated {
+fn ir8547_public_key(pk_use: PkUse, on: Date) -> Dated {
     let source = match pk_use {
         PkUse::Signature => "NIST IR 8547 Table 2",
         PkUse::KeyEstablishment => "NIST IR 8547 Table 4",
@@ -539,7 +556,7 @@ fn ir8547_public_key(pk_use: PkUse, on: NaiveDate) -> Dated {
 
 /// The federal deadline of `pk_use` (the earlier one when the SBOM does not
 /// say), judged on `on`: a Warning until it, an Error after.
-fn federal_public_key(pk_use: PkUse, on: NaiveDate) -> Dated {
+fn federal_public_key(pk_use: PkUse, on: Date) -> Dated {
     let (by, source, what) = match pk_use {
         PkUse::Signature => (
             FEDERAL_SIGNATURES_BY,
@@ -583,8 +600,8 @@ fn federal_public_key(pk_use: PkUse, on: NaiveDate) -> Dated {
 mod tests {
     use super::*;
 
-    fn day(s: &str) -> NaiveDate {
-        NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("test date parses")
+    fn day(s: &str) -> Date {
+        crate::utils::time::parse_date(s).expect("test date parses")
     }
 
     fn nist(on: &str) -> Dated {

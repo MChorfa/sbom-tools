@@ -272,13 +272,16 @@ mod tests {
     fn make_vuln(id: &str, component_id: &str, severity: &str) -> VulnerabilityDetail {
         VulnerabilityDetail {
             id: id.to_string(),
+            aliases: Vec::new(),
+            new_to_sbom: None,
+            gone_from_sbom: None,
             source: "OSV".to_string(),
             severity: severity.to_string(),
             cvss_score: None,
             component_id: component_id.to_string(),
             component_canonical_id: None,
             component_ref: None,
-            component_name: format!("{}-pkg", component_id),
+            component_name: format!("{component_id}-pkg"),
             version: Some("1.0.0".to_string()),
             description: None,
             remediation: None,

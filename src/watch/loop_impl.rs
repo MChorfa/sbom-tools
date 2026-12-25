@@ -7,15 +7,13 @@ use super::alerts::{AlertSink, CraEventKind, CraStandardEvent, build_alert_sinks
 use super::config::WatchConfig;
 use super::monitor::{FileChange, FileMonitor};
 use super::state::{DiffSnapshot, MonitorStatus, WatchState, WatchSummary};
-use crate::cli::{cra_catalogue, probe_cra_standards};
+use super::stop::StopRequest;
+use crate::cli::{cra_catalogue, gates, probe_cra_standards};
 use crate::diff::DiffEngine;
-use crate::matching::FuzzyMatchConfig;
 use crate::model::NormalizedSbom;
 use crate::reports::escape::{sanitize_line, sanitize_path};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Run the main watch loop.
@@ -23,6 +21,10 @@ use std::time::Instant;
 /// Polls directories for SBOM file changes at `config.poll_interval` and
 /// optionally re-enriches on `config.enrich_interval`. Returns only when
 /// the process is interrupted or `exit_on_change` triggers.
+///
+/// Ctrl-C stops the watch when the file it is working on is done, whatever
+/// the interval. A second Ctrl-C ends the process at once, with exit code
+/// 130.
 ///
 /// Returns the process exit code: [`exit_codes::SUCCESS`] for a normal
 /// shutdown (interrupt, dry-run) and [`exit_codes::CHANGES_DETECTED`] when
@@ -34,23 +36,32 @@ use std::time::Instant;
 pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
     use crate::pipeline::exit_codes;
 
+    refuse_network_options_offline(config)?;
+
+    // Without a pause between two polls the loop used a whole processor core.
+    if config.poll_interval.is_zero() {
+        return Err(WatchError::ZeroInterval.into());
+    }
+
+    // A build without the `enrichment` feature runs no source. Say so before
+    // the first scan, as every command does: a watch that went on in silence
+    // would look as if its lookups had found nothing.
+    #[cfg(not(feature = "enrichment"))]
+    crate::cli::warn_enrichment_unavailable(&crate::pipeline::enrich_sbom_full(
+        &mut NormalizedSbom::default(),
+        &config.enrichment,
+        true,
+    ));
+
     let mut monitor = FileMonitor::new(config.watch_dirs.clone());
     let mut state = WatchState::new(config.max_snapshots);
     let mut sinks = build_alert_sinks(config)?;
-    let engine = DiffEngine::new().with_fuzzy_config(FuzzyMatchConfig::balanced());
+    let engine = DiffEngine::new();
 
     let mut cra_status: HashMap<&'static str, String> = HashMap::new();
     let mut cra_last_probe: Option<Instant> = None;
 
-    // Graceful shutdown flag
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop_flag = Arc::clone(&stop);
-        ctrlc::set_handler(move || {
-            stop_flag.store(true, Ordering::Relaxed);
-        })
-        .ok(); // Non-fatal if handler cannot be installed
-    }
+    let mut stop = StopRequest::on_ctrl_c();
 
     // --- initial scan ---
     let initial = monitor.poll();
@@ -59,6 +70,9 @@ pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
     }
 
     for change in &initial {
+        if stop.requested() {
+            return Ok(shut_down(&state, &mut sinks, config));
+        }
         if let FileChange::Added(path) = change {
             process_initial(path, config, &mut state);
         }
@@ -103,24 +117,18 @@ pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
 
     // --- main loop ---
     loop {
-        // Graceful shutdown check
-        if stop.load(Ordering::Relaxed) {
-            if !config.quiet {
-                eprintln!("Shutting down gracefully...");
-            }
-            emit_status(&state, &mut sinks);
-            return Ok(exit_codes::SUCCESS);
+        if stop.wait(config.poll_interval) {
+            return Ok(shut_down(&state, &mut sinks, config));
         }
-
-        std::thread::sleep(config.poll_interval);
         state.poll_count += 1;
         state.last_poll = Some(Instant::now());
 
         let changes = monitor.poll();
 
-        // Debounce: if changes detected, wait briefly and re-poll to coalesce rapid writes
+        // Debounce: if changes detected, wait briefly and re-poll to coalesce rapid writes.
+        // A stop cuts the wait short, and the changes are still reported.
         let changes = if !changes.is_empty() && !config.debounce.is_zero() {
-            std::thread::sleep(config.debounce);
+            stop.wait(config.debounce);
             let mut merged = changes;
             let extra = monitor.poll();
             for change in extra {
@@ -133,11 +141,17 @@ pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
             changes
         };
 
+        // A changed file that could not be read as an SBOM, and why.
+        let mut unreadable: Option<(PathBuf, String)> = None;
         for change in &changes {
             match change {
                 FileChange::Added(p) | FileChange::Modified(p) => {
                     state.total_changes += 1;
-                    process_sbom_change(p, config, &mut state, &mut sinks, &engine);
+                    if let Err(reason) =
+                        process_sbom_change(p, config, &mut state, &mut sinks, &engine)
+                    {
+                        unreadable.get_or_insert((p.clone(), reason));
+                    }
                 }
                 FileChange::Removed(p) => {
                     state.mark_removed(p);
@@ -154,8 +168,8 @@ pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
         let should_enrich = state
             .last_enrichment
             .is_none_or(|t| t.elapsed() >= config.enrich_interval);
-        if should_enrich && config.enrichment.enabled {
-            run_enrichment_cycle(config, &mut state, &mut sinks);
+        if should_enrich && config.enrichment.any_source() {
+            run_enrichment_cycle(config, &mut state, &mut sinks, &mut stop);
         }
 
         // Periodic CRA-standards drift check
@@ -170,125 +184,68 @@ pub fn run_watch_loop(config: &WatchConfig) -> anyhow::Result<i32> {
             emit_status(&state, &mut sinks);
         }
 
+        // CI mode: a changed file that is not an SBOM is not the change the
+        // watch waits for. Ending with exit 1 would say a new SBOM was seen,
+        // when nothing was compared and no alert was sent: it is an error
+        // (exit 3), as it is for every command that is given such a file.
+        if config.exit_on_change
+            && let Some((path, reason)) = unreadable
+        {
+            anyhow::bail!(
+                "{} changed and cannot be read as an SBOM, so --exit-on-change has no change \
+                 to report: {}",
+                sanitize_path(&path),
+                sanitize_line(&reason)
+            );
+        }
+
         // CI mode: exit after detecting a real change. The change gate maps
         // to exit code 1 (like diff --fail-on-change), not 0 — CI must be
         // able to distinguish "change seen" from "shut down cleanly".
-        if config.exit_on_change && state.total_changes > 0 {
-            if !config.quiet {
-                eprintln!("Change detected, exiting (--exit-on-change)");
+        if config.exit_on_change {
+            let changed: BTreeSet<&PathBuf> = changes
+                .iter()
+                .filter_map(|change| match change {
+                    FileChange::Added(path) | FileChange::Modified(path) => Some(path),
+                    FileChange::Removed(_) => None,
+                })
+                .collect();
+            if !changed.is_empty() {
+                gates::say(
+                    "Change gate",
+                    &format!(
+                        "{} (--exit-on-change){}",
+                        gates::plural(changed.len(), "SBOM changed", "SBOMs changed"),
+                        gates::named(changed.iter().map(|path| path.display().to_string()))
+                    ),
+                );
+                return Ok(exit_codes::CHANGES_DETECTED);
             }
-            return Ok(exit_codes::CHANGES_DETECTED);
-        }
-
-        // Check stop flag again after processing
-        if stop.load(Ordering::Relaxed) {
-            if !config.quiet {
-                eprintln!("Shutting down gracefully...");
-            }
-            emit_status(&state, &mut sinks);
-            return Ok(exit_codes::SUCCESS);
         }
     }
 }
 
-/// Enrich an SBOM in place with OSV/KEV/EPSS/EOL/staleness/HuggingFace/VEX data
-/// per the watch config.
+/// End a watch that was asked to stop: a clean end, so the exit code is 0.
+fn shut_down(state: &WatchState, sinks: &mut [Box<dyn AlertSink>], config: &WatchConfig) -> i32 {
+    if !config.quiet {
+        eprintln!("Shutting down gracefully...");
+    }
+    emit_status(state, sinks);
+    crate::pipeline::exit_codes::SUCCESS
+}
+
+/// Enrich an SBOM in place with every source the watch configuration asks
+/// for, the way every command does ([`crate::pipeline::enrich_sbom_full`]).
 ///
-/// `bypass_cache` forces fresh data (used by periodic enrichment cycles);
-/// otherwise the configured cache behavior applies.
+/// `bypass_cache` forces fresh data from every source (used by periodic
+/// enrichment cycles); otherwise the configured cache behavior applies.
 #[cfg(feature = "enrichment")]
 fn enrich_watched_sbom(sbom: &mut NormalizedSbom, config: &WatchConfig, bypass_cache: bool) {
-    let mut osv_config = crate::pipeline::build_enrichment_config(&config.enrichment);
-    osv_config.bypass_cache = osv_config.bypass_cache || bypass_cache;
-    crate::pipeline::enrich_sbom(sbom, &osv_config, true);
-
-    if config.enrichment.enable_kev {
-        let mut kev_config = crate::enrichment::KevClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::kev_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.kev_url {
-            kev_config.kev_url = url.clone();
-        }
-        crate::pipeline::enrich_kev(sbom, &kev_config, true);
-    }
-
-    if config.enrichment.enable_epss {
-        let mut epss_config = crate::enrichment::EpssClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::epss_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.epss_url {
-            epss_config.epss_url = url.clone();
-        }
-        crate::pipeline::enrich_epss(sbom, &epss_config, true);
-    }
-
-    if config.enrichment.enable_eol {
-        let eol_config = crate::enrichment::EolClientConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::eol_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        crate::pipeline::enrich_eol(sbom, &eol_config, true);
-    }
-
-    if config.enrichment.enable_staleness {
-        let staleness_config = crate::enrichment::RegistryConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::staleness_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        crate::pipeline::enrich_staleness(sbom, &staleness_config, true);
-    }
-
-    if config.enrichment.enable_huggingface {
-        let mut hf_config = crate::enrichment::HuggingFaceConfig {
-            cache_dir: config
-                .enrichment
-                .cache_dir
-                .clone()
-                .unwrap_or_else(crate::pipeline::dirs::huggingface_cache_dir),
-            cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-            bypass_cache,
-            timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-            ..Default::default()
-        };
-        if let Some(ref url) = config.enrichment.huggingface_url {
-            hf_config.api_url = url.clone();
-        }
-        crate::pipeline::enrich_huggingface(sbom, &hf_config, true);
-    }
-
-    if !config.enrichment.vex_paths.is_empty() {
-        crate::pipeline::enrich_vex(sbom, &config.enrichment.vex_paths, true);
-    }
+    let mut enrichment = config.enrichment.clone();
+    enrichment.bypass_cache |= bypass_cache;
+    // Quiet: a watch reports through its alert sinks. A source that fails
+    // still says why on stderr.
+    crate::pipeline::enrich_sbom_full(sbom, &enrichment, true);
 }
 
 /// Parse and record the initial state of a discovered SBOM (no diff).
@@ -302,11 +259,13 @@ fn process_initial(path: &Path, config: &WatchConfig, state: &mut WatchState) {
 
     match crate::pipeline::parse_sbom_with_context(path, true) {
         Ok(parsed) => {
+            #[cfg_attr(not(feature = "enrichment"), allow(unused_mut))]
             let mut sbom = parsed.into_sbom();
 
-            // Enrich on initial scan when enrichment is configured
+            // Enrich on initial scan when a source is configured: any of
+            // them, not only OSV.
             #[cfg(feature = "enrichment")]
-            if config.enrichment.enabled {
+            if config.enrichment.any_source() {
                 enrich_watched_sbom(&mut sbom, config, false);
                 entry.last_enriched = Some(Instant::now());
             }
@@ -336,6 +295,9 @@ fn process_initial(path: &Path, config: &WatchConfig, state: &mut WatchState) {
 /// When enrichment is enabled, the re-parsed SBOM is enriched before diffing;
 /// otherwise every file touch would report all previously enriched
 /// vulnerabilities as resolved.
+///
+/// `Err` when the file cannot be read as an SBOM, with the reason: nothing
+/// was compared and no alert was sent, and the previous SBOM is kept.
 #[allow(unused_variables)]
 fn process_sbom_change(
     path: &Path,
@@ -343,7 +305,7 @@ fn process_sbom_change(
     state: &mut WatchState,
     sinks: &mut [Box<dyn AlertSink>],
     engine: &DiffEngine,
-) {
+) -> Result<(), String> {
     let entry = state.get_or_insert(path);
     entry.status = MonitorStatus::Updating;
 
@@ -351,10 +313,11 @@ fn process_sbom_change(
 
     match crate::pipeline::parse_sbom_with_context(path, true) {
         Ok(parsed) => {
+            #[cfg_attr(not(feature = "enrichment"), allow(unused_mut))]
             let mut new_sbom = parsed.into_sbom();
 
             #[cfg(feature = "enrichment")]
-            if config.enrichment.enabled {
+            if config.enrichment.any_source() {
                 enrich_watched_sbom(&mut new_sbom, config, false);
                 entry.last_enriched = Some(Instant::now());
             }
@@ -372,7 +335,7 @@ fn process_sbom_change(
             } else {
                 // First time seeing this file (added) — summarize as "all added"
                 DiffSnapshot {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: jiff::Timestamp::now(),
                     components_added: new_sbom.component_count(),
                     components_removed: 0,
                     components_modified: 0,
@@ -417,6 +380,7 @@ fn process_sbom_change(
             entry.current_sbom = Some(new_sbom);
             // Need to drop the mutable borrow of entry before calling record_snapshot
             state.record_snapshot(&path_buf, snapshot);
+            Ok(())
         }
         Err(e) => {
             tracing::warn!(
@@ -428,6 +392,8 @@ fn process_sbom_change(
             entry.last_error = Some(e.to_string());
             // Restore previous SBOM so we can diff again next time
             entry.current_sbom = previous_sbom;
+            // What is wrong with the file; the caller names the file.
+            Err(e.root_cause().to_string())
         }
     }
 }
@@ -495,7 +461,7 @@ fn build_diff_snapshot(
             }
 
             DiffSnapshot {
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 components_added: result.components.added.len(),
                 components_removed: result.components.removed.len(),
                 components_modified: result
@@ -515,7 +481,7 @@ fn build_diff_snapshot(
         Err(e) => {
             tracing::warn!("Diff failed: {e}");
             DiffSnapshot {
-                timestamp: chrono::Utc::now(),
+                timestamp: jiff::Timestamp::now(),
                 components_added: 0,
                 components_removed: 0,
                 components_modified: 0,
@@ -536,6 +502,7 @@ fn run_enrichment_cycle(
     config: &WatchConfig,
     state: &mut WatchState,
     sinks: &mut [Box<dyn AlertSink>],
+    stop: &mut StopRequest,
 ) {
     state.last_enrichment = Some(Instant::now());
 
@@ -549,6 +516,9 @@ fn run_enrichment_cycle(
             .collect();
 
         for path in paths {
+            if stop.requested() {
+                return;
+            }
             let entry = match state.sboms.get_mut(&path) {
                 Some(e) => e,
                 None => continue,
@@ -559,11 +529,7 @@ fn run_enrichment_cycle(
                 None => continue,
             };
 
-            let old_vuln_ids: std::collections::HashSet<String> = sbom
-                .components
-                .values()
-                .flat_map(|c| c.vulnerabilities.iter().map(|v| v.id.clone()))
-                .collect();
+            let known_before = KnownVulns::of(sbom);
 
             // Bypass caches so enrichment cycles see fresh data
             enrich_watched_sbom(sbom, config, true);
@@ -573,12 +539,7 @@ fn run_enrichment_cycle(
             entry.eol_count = count_eol(sbom);
 
             // Detect newly discovered vulns
-            let new_vuln_ids: Vec<String> = sbom
-                .components
-                .values()
-                .flat_map(|c| c.vulnerabilities.iter().map(|v| v.id.clone()))
-                .filter(|id| !old_vuln_ids.contains(id))
-                .collect();
+            let new_vuln_ids = known_before.newly_discovered(sbom);
 
             if !new_vuln_ids.is_empty() {
                 for sink in sinks.iter_mut() {
@@ -592,6 +553,61 @@ fn run_enrichment_cycle(
 
     if !config.quiet {
         tracing::info!("Enrichment cycle complete");
+    }
+}
+
+/// The vulnerabilities each component of an SBOM carried before an
+/// enrichment pass, by every identifier they were known by.
+#[cfg(feature = "enrichment")]
+struct KnownVulns {
+    by_component: HashMap<crate::model::CanonicalId, std::collections::HashSet<String>>,
+}
+
+#[cfg(feature = "enrichment")]
+impl KnownVulns {
+    fn identifier(identifier: &str) -> String {
+        identifier.trim().to_ascii_uppercase()
+    }
+
+    fn of(sbom: &NormalizedSbom) -> Self {
+        Self {
+            by_component: sbom
+                .components
+                .iter()
+                .map(|(id, component)| {
+                    let known = component
+                        .vulnerabilities
+                        .iter()
+                        .flat_map(|vuln| vuln.identifiers().map(Self::identifier))
+                        .collect();
+                    (id.clone(), known)
+                })
+                .collect(),
+        }
+    }
+
+    /// The ids of the vulnerabilities some component of `sbom` carries now
+    /// and did not carry before, each once, sorted.
+    ///
+    /// The comparison is per component, the same rule the diff uses for
+    /// "introduced": a CVE the SBOM already had on one component is still a
+    /// discovery when enrichment finds it on another. A vulnerability the
+    /// component already carried under another of its identifiers is not.
+    fn newly_discovered(&self, sbom: &NormalizedSbom) -> Vec<String> {
+        let mut discovered = std::collections::BTreeSet::new();
+        for (id, component) in &sbom.components {
+            let known = self.by_component.get(id);
+            for vuln in &component.vulnerabilities {
+                let was_known = known.is_some_and(|known| {
+                    vuln.identifiers()
+                        .any(|identifier| known.contains(&Self::identifier(identifier)))
+                });
+                if !was_known {
+                    discovered.insert(vuln.id.clone());
+                }
+            }
+        }
+        discovered.into_iter().collect()
     }
 }
 
@@ -650,6 +666,71 @@ mod tests {
     use httpmock::prelude::*;
     use std::time::Duration;
 
+    fn watched_sbom(components: &[(&str, &[&str])]) -> NormalizedSbom {
+        use crate::model::{VulnerabilityRef, VulnerabilitySource};
+        let mut sbom = NormalizedSbom::default();
+        for (name, vulnerabilities) in components {
+            let mut component = Component::new((*name).to_string(), format!("{name}@1.0.0"));
+            for id in *vulnerabilities {
+                component.vulnerabilities.push(VulnerabilityRef::new(
+                    (*id).to_string(),
+                    VulnerabilitySource::Osv,
+                ));
+            }
+            sbom.add_component(component);
+        }
+        sbom
+    }
+
+    /// An enrichment pass reports a CVE on a second component. The SBOM
+    /// already had that CVE on the first, so the old SBOM-wide check raised
+    /// no alert for a newly vulnerable component.
+    #[test]
+    fn a_known_cve_found_on_another_component_is_newly_discovered() {
+        let before = watched_sbom(&[("lodash", &["CVE-2021-23337"]), ("lodash-es", &[])]);
+        let after = watched_sbom(&[
+            ("lodash", &["CVE-2021-23337"]),
+            ("lodash-es", &["CVE-2021-23337"]),
+        ]);
+        assert_eq!(
+            KnownVulns::of(&before).newly_discovered(&after),
+            ["CVE-2021-23337"]
+        );
+    }
+
+    #[test]
+    fn nothing_is_newly_discovered_when_enrichment_changes_nothing() {
+        let sbom = watched_sbom(&[("lodash", &["CVE-2021-23337"]), ("express", &[])]);
+        assert!(KnownVulns::of(&sbom).newly_discovered(&sbom).is_empty());
+    }
+
+    /// One id per alert, however many components gained it, in a fixed order.
+    #[test]
+    fn newly_discovered_ids_are_distinct_and_sorted() {
+        let before = watched_sbom(&[("a", &[]), ("b", &[]), ("c", &[])]);
+        let after = watched_sbom(&[
+            ("a", &["CVE-2024-0002"]),
+            ("b", &["CVE-2024-0002", "CVE-2024-0001"]),
+            ("c", &[]),
+        ]);
+        assert_eq!(
+            KnownVulns::of(&before).newly_discovered(&after),
+            ["CVE-2024-0001", "CVE-2024-0002"]
+        );
+    }
+
+    /// OSV refiling a CVE under its GHSA id, with the CVE as an alias, is
+    /// not a discovery.
+    #[test]
+    fn a_vulnerability_now_named_by_an_alias_is_not_newly_discovered() {
+        let before = watched_sbom(&[("lodash", &["CVE-2021-23337"])]);
+        let mut after = watched_sbom(&[("lodash", &["GHSA-35jh-r3h4-6jhm"])]);
+        for component in after.components.values_mut() {
+            component.vulnerabilities[0].add_alias("CVE-2021-23337");
+        }
+        assert!(KnownVulns::of(&before).newly_discovered(&after).is_empty());
+    }
+
     fn hf_model_body() -> serde_json::Value {
         serde_json::json!({
             "id": "google-bert/bert-base-uncased",
@@ -681,6 +762,41 @@ mod tests {
         }
     }
 
+    /// `watch --vex doc` without `--enrich-vulns` did not apply the document:
+    /// the watch ran every source, or none, on the OSV switch alone.
+    #[test]
+    fn a_vex_document_is_applied_without_osv_enrichment() {
+        let enrichment = EnrichmentConfig::default()
+            .with_vex_paths(vec!["tests/fixtures/vex/openvex-sample.json".into()]);
+        let config = watch_config(enrichment);
+        let mut state = WatchState::new(10);
+        let path = Path::new("tests/fixtures/demo-old.cdx.json");
+
+        process_initial(path, &config, &mut state);
+
+        let sbom = state.sboms[path]
+            .current_sbom
+            .as_ref()
+            .expect("the SBOM was parsed");
+        let statuses: Vec<_> = sbom
+            .components
+            .values()
+            .flat_map(|component| &component.vulnerabilities)
+            .filter(|vulnerability| vulnerability.id == "CVE-2021-23337")
+            .map(|vulnerability| {
+                vulnerability
+                    .vex_status
+                    .as_ref()
+                    .map(|vex| vex.status.clone())
+            })
+            .collect();
+        assert_eq!(
+            statuses,
+            [Some(crate::model::VexState::NotAffected)],
+            "the document says the SBOM's lodash is not affected"
+        );
+    }
+
     /// Regression: `watch --huggingface` (enable_huggingface) was accepted but
     /// `enrich_watched_sbom` had no HuggingFace dispatch, so ML-model weight
     /// hashes were never injected during watch cycles. With the HF block added,
@@ -700,7 +816,7 @@ mod tests {
             .with_purl("pkg:huggingface/google-bert/bert-base-uncased@1.0.0".to_string())
             .with_version("1.0.0".to_string());
         model.component_type = ComponentType::MachineLearningModel;
-        model.ml_model = Some(MlModelInfo::default());
+        model.ml_model = Some(Box::new(MlModelInfo::default()));
 
         let mut sbom = NormalizedSbom::default();
         sbom.add_component(model);
@@ -726,6 +842,31 @@ mod tests {
             "watch HF enrichment must inject the sha256 weight hash; got {hashes:?}"
         );
     }
+}
+
+/// Offline mode means no network call. The webhook and the standards probe
+/// exist to make one, so a watch asked for both is refused before it scans
+/// anything: a watch that ran on without its alerts would look healthy and
+/// tell nobody.
+fn refuse_network_options_offline(config: &WatchConfig) -> Result<(), WatchError> {
+    #[cfg(feature = "enrichment")]
+    if config.enrichment.offline || crate::enrichment::source::is_offline() {
+        if config.webhook_url.is_some() {
+            return Err(WatchError::NetworkOptionOffline {
+                option: "--webhook",
+                does: "posts each alert to a URL",
+            });
+        }
+        if config.cra_standards_enabled {
+            return Err(WatchError::NetworkOptionOffline {
+                option: "--cra-standards",
+                does: "requests the URL of each tracked standard",
+            });
+        }
+    }
+    #[cfg(not(feature = "enrichment"))]
+    let _ = config;
+    Ok(())
 }
 
 /// Probe the curated CRA-standards catalogue and emit

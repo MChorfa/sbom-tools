@@ -14,14 +14,14 @@
 
 use super::audit::{self, AssessedSbom};
 use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType};
-use crate::diff::{DiffResult, SlaStatus, VulnerabilityDetail};
+use crate::diff::{DiffResult, SlaPolicy, SlaStatus, VulnerabilityDetail};
 use crate::model::NormalizedSbom;
 use crate::quality::{
-    ComplianceLevel, ComplianceResult, FindingIdentity, PassedCheck, StandardRef, Violation,
-    ViolationSeverity, compose_finding_key, finding_fingerprint, finding_id,
-    generic_rule_id_for_level, rule_meta, standard_key,
+    ComplianceLevel, ComplianceResult, FindingIdentity, PassedCheck, Violation, ViolationSeverity,
+    compose_finding_key, finding_fingerprint, finding_id, generic_rule_id_for_level, rule_meta,
+    standard_key,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -103,7 +103,7 @@ impl SarifOptions {
     /// format, spec version and how the document was read). `validate`
     /// sets it.
     #[must_use]
-    pub fn with_subject(mut self, assessed: &AssessedSbom<'_>, as_of: DateTime<Utc>) -> Self {
+    pub fn with_subject(mut self, assessed: &AssessedSbom<'_>, as_of: Timestamp) -> Self {
         let mut fields: Vec<audit::AuditField<'_>> = audit::run_fields(as_of);
         fields.extend(audit::subject_fields(assessed));
         self.subject = Some(SarifSubject {
@@ -308,18 +308,120 @@ impl ReportGenerator for SarifReporter {
                     results.push(sarif_result(
                         "SBOM-TOOLS-003",
                         SarifLevel::Note,
-                        format!(
-                            "Component modified: {} {} -> {}",
-                            comp.name,
-                            comp.old_version.as_deref().unwrap_or("unknown"),
-                            comp.new_version.as_deref().unwrap_or("unknown")
-                        ),
+                        match comp.renamed_from.as_deref() {
+                            Some(old_name) => format!(
+                                "Component renamed: {} {} -> {} {}",
+                                old_name,
+                                comp.old_version.as_deref().unwrap_or("unknown"),
+                                comp.name,
+                                comp.new_version.as_deref().unwrap_or("unknown")
+                            ),
+                            None => format!(
+                                "Component modified: {} {} -> {}",
+                                comp.name,
+                                comp.old_version.as_deref().unwrap_or("unknown"),
+                                comp.new_version.as_deref().unwrap_or("unknown")
+                            ),
+                        },
                         new_keys.claim(DIFF_SCOPE, "SBOM-TOOLS-003", None, Some(&comp.id)),
                         locate(new, Some(&comp.id)),
                         SarifResultProperties::default(),
                     ));
                 }
+
+                // Dedicated AI-BOM diff findings so provenance loss, PII escalation,
+                // and architecture/quantization swaps are surfaced cleanly in CI SARIF.
+                for fc in &comp.field_changes {
+                    if fc.field == "ml_training_dataset"
+                        && fc.old_value.is_some()
+                        && fc.new_value.is_none()
+                    {
+                        let ds = fc.old_value.as_deref().unwrap_or("unknown");
+                        results.push(sarif_result(
+                            "SBOM-AI-DIFF-002",
+                            SarifLevel::Warning,
+                            format!(
+                                "Training dataset provenance removed from {}: {}",
+                                comp.name, ds
+                            ),
+                            new_keys.claim(
+                                DIFF_SCOPE,
+                                "SBOM-AI-DIFF-002",
+                                Some(ds),
+                                Some(&comp.id),
+                            ),
+                            locate(new, Some(&comp.id)),
+                            SarifResultProperties::default(),
+                        ));
+                    } else if fc.field == "dataset_sensitivity"
+                        && fc.old_value.is_none()
+                        && let Some(tag) = fc.new_value.as_deref()
+                    {
+                        if !crate::model::DatasetInfo::is_benign_sensitivity(tag) {
+                            results.push(sarif_result(
+                                "SBOM-AI-DIFF-003",
+                                SarifLevel::Warning,
+                                format!(
+                                    "Dataset sensitivity classification added on {}: {}",
+                                    comp.name, tag
+                                ),
+                                new_keys.claim(
+                                    DIFF_SCOPE,
+                                    "SBOM-AI-DIFF-003",
+                                    Some(tag),
+                                    Some(&comp.id),
+                                ),
+                                locate(new, Some(&comp.id)),
+                                SarifResultProperties::default(),
+                            ));
+                        }
+                    } else if self.include_info
+                        && matches!(fc.field.as_str(), "ml_architecture" | "ml_quantization")
+                    {
+                        results.push(sarif_result(
+                            "SBOM-AI-DIFF-004",
+                            SarifLevel::Note,
+                            format!(
+                                "ML model {} changed on {}: {} -> {}",
+                                fc.field,
+                                comp.name,
+                                fc.old_value.as_deref().unwrap_or("-"),
+                                fc.new_value.as_deref().unwrap_or("-")
+                            ),
+                            new_keys.claim(
+                                DIFF_SCOPE,
+                                "SBOM-AI-DIFF-004",
+                                Some(&fc.field),
+                                Some(&comp.id),
+                            ),
+                            locate(new, Some(&comp.id)),
+                            SarifResultProperties::default(),
+                        ));
+                    }
+                }
             }
+        }
+
+        // ML metric regressions (always emitted as Warning so `diff --fail-on-ml-regression -o sarif`
+        // produces actionable findings matching exit code 7).
+        for reg in &result.ml_regressions {
+            let comp_id = result
+                .components
+                .modified
+                .iter()
+                .find(|c| c.name == reg.component)
+                .map(|c| c.id.as_str());
+            results.push(sarif_result(
+                "SBOM-AI-DIFF-001",
+                SarifLevel::Warning,
+                format!(
+                    "ML metric regression in {}: {} moved {} -> {}",
+                    reg.component, reg.metric, reg.previous_value, reg.new_value
+                ),
+                new_keys.claim(DIFF_SCOPE, "SBOM-AI-DIFF-001", Some(&reg.metric), comp_id),
+                locate(new, comp_id),
+                SarifResultProperties::default(),
+            ));
         }
 
         // Add vulnerability results
@@ -330,7 +432,7 @@ impl ReportGenerator for SarifReporter {
                     Some(_) => " [Transitive]",
                     None => "",
                 };
-                let sla_label = format_sla_label(vuln);
+                let sla_label = format_sla_label(vuln, &config.sla);
                 let vex_label = format_vex_label(vuln.vex_state.as_ref());
                 results.push(sarif_result(
                     "SBOM-TOOLS-005",
@@ -363,7 +465,7 @@ impl ReportGenerator for SarifReporter {
                         Some(_) => " [Transitive]",
                         None => "",
                     };
-                    let sla_label = format_sla_label(vuln);
+                    let sla_label = format_sla_label(vuln, &config.sla);
                     let vex_label = format_vex_label(vuln.vex_state.as_ref());
                     results.push(sarif_result(
                         "SBOM-TOOLS-006",
@@ -414,6 +516,41 @@ impl ReportGenerator for SarifReporter {
                     ),
                     new_keys.claim(DIFF_SCOPE, "SBOM-TOOLS-004", Some(&license.license), None),
                     locate(new, declaring),
+                    SarifResultProperties::default(),
+                ));
+            }
+        }
+
+        // Add dependency graph change results (`--graph-diff`). A change is a
+        // note; one with a critical or high impact is a warning.
+        if config.includes(ReportType::Dependencies) {
+            for change in &result.graph_changes {
+                let level = match change.impact {
+                    crate::diff::GraphChangeImpact::Critical
+                    | crate::diff::GraphChangeImpact::High => SarifLevel::Warning,
+                    crate::diff::GraphChangeImpact::Medium
+                    | crate::diff::GraphChangeImpact::Low => SarifLevel::Note,
+                };
+                if level == SarifLevel::Note && !self.include_info {
+                    continue;
+                }
+                let row = super::graph_changes::GraphChangeRow::of(change);
+                // The kind and what it concerns tell one change of a
+                // component from another.
+                let detail = format!("{}:{}", change.change.kind(), row.details());
+                let component = change.component_id.value();
+                results.push(sarif_result(
+                    "SBOM-TOOLS-009",
+                    level,
+                    format!(
+                        "Dependency graph change ({} impact): {} {}: {}",
+                        row.impact,
+                        row.component,
+                        row.kind.to_lowercase(),
+                        row.details()
+                    ),
+                    new_keys.claim(DIFF_SCOPE, "SBOM-TOOLS-009", Some(&detail), Some(component)),
+                    locate(new, Some(component)),
                     SarifResultProperties::default(),
                 ));
             }
@@ -632,13 +769,7 @@ pub fn generate_ai_readiness_sarif_with(
                 ),
                 keys.claim(AI_READINESS_SCOPE, rule_id, detail, None),
                 locate(artifact, None),
-                SarifResultProperties {
-                    standard_ids: vec![format!("AIBOM:{}", check.id)],
-                    standard_help_uris: rules::rule_help_uri(rule_id)
-                        .map(|u| vec![u.to_string()])
-                        .unwrap_or_default(),
-                    ..SarifResultProperties::default()
-                },
+                SarifResultProperties::default(),
             )
         })
         .collect();
@@ -1292,8 +1423,8 @@ fn severity_to_level(severity: &str) -> SarifLevel {
 }
 
 /// Format SLA status for SARIF message
-fn format_sla_label(vuln: &VulnerabilityDetail) -> String {
-    match vuln.sla_status() {
+fn format_sla_label(vuln: &VulnerabilityDetail, policy: &SlaPolicy) -> String {
+    match vuln.sla_status(policy) {
         SlaStatus::Overdue(days) => format!(" [SLA: {days}d late]"),
         SlaStatus::DueSoon(days) | SlaStatus::OnTrack(days) => format!(" [SLA: {days}d left]"),
         SlaStatus::NoDueDate => vuln
@@ -1486,30 +1617,6 @@ fn violation_result(
 ) -> SarifResult {
     let prefix = label.map(|l| format!("{l} - ")).unwrap_or_default();
     let element = v.element.as_deref().unwrap_or("unknown");
-    // Fallback violations carry no standard_refs (the generic CRA bucket has
-    // none); resolve them from the family-generic rule so fallback results
-    // still carry `properties.standardIds` when the running standard is
-    // known.
-    let fallback_refs: Vec<StandardRef>;
-    let refs: &[StandardRef] = if is_unmapped(v) && v.standard_refs.is_empty() {
-        fallback_refs = rule_meta(rule_id)
-            .map(|m| {
-                m.refs
-                    .iter()
-                    .map(|(kind, id)| StandardRef::new(*kind, *id))
-                    .collect()
-            })
-            .unwrap_or_default();
-        &fallback_refs
-    } else {
-        &v.standard_refs
-    };
-    let standard_ids: Vec<String> = refs
-        .iter()
-        .map(|sr| format!("{}:{}", sarif_standard_label(sr.standard), sr.id))
-        .collect();
-    let standard_help_uris: Vec<String> =
-        refs.iter().filter_map(|sr| sr.help_uri.clone()).collect();
     sarif_result(
         rule_id,
         violation_severity_to_level(v.severity),
@@ -1524,8 +1631,6 @@ fn violation_result(
         key,
         locate(artifact, v.component_id.as_deref()),
         SarifResultProperties {
-            standard_ids,
-            standard_help_uris,
             audit: SarifProperties::of(&audit::violation_fields(result.level, v)),
             ..SarifResultProperties::default()
         },
@@ -1556,16 +1661,6 @@ fn pass_result(
     artifact: Option<&SarifArtifact>,
 ) -> SarifResult {
     let element = pass.element.as_deref().unwrap_or("unknown");
-    let standard_ids: Vec<String> = pass
-        .standard_refs
-        .iter()
-        .map(|sr| format!("{}:{}", sarif_standard_label(sr.standard), sr.id))
-        .collect();
-    let standard_help_uris: Vec<String> = pass
-        .standard_refs
-        .iter()
-        .filter_map(|sr| sr.help_uri.clone())
-        .collect();
     let mut sarif = sarif_result(
         pass.sarif_rule_id(),
         SarifLevel::None,
@@ -1579,41 +1674,12 @@ fn pass_result(
         key,
         locate(artifact, pass.component_id.as_deref()),
         SarifResultProperties {
-            standard_ids,
-            standard_help_uris,
             audit: SarifProperties::of(&audit::pass_fields(result.level, pass)),
             ..SarifResultProperties::default()
         },
     );
     sarif.kind = Some(SarifKind::Pass);
     sarif
-}
-
-/// Compact, hyphen-safe label for a `StandardKind` used in SARIF
-/// `properties.standardIds` strings.
-fn sarif_standard_label(kind: crate::quality::StandardKind) -> &'static str {
-    use crate::quality::StandardKind;
-    match kind {
-        StandardKind::CraArticle => "CRA",
-        StandardKind::CraAnnex => "CRA-Annex",
-        StandardKind::Pren40000_1_3 => "prEN-40000-1-3",
-        StandardKind::BsiTr03183_2 => "BSI-TR-03183-2",
-        StandardKind::NistSsdf => "NIST-SSDF",
-        StandardKind::Eo14028 => "EO-14028",
-        StandardKind::FdaPremarket => "FDA",
-        StandardKind::NtiaMinimum => "NTIA",
-        StandardKind::Csaf2 => "CSAF",
-        StandardKind::Cnsa2 => "CNSA-2.0",
-        StandardKind::NistPqc => "NIST-PQC",
-        StandardKind::EuAiAct => "EU-AI-Act",
-        StandardKind::BsiSbomForAi => "BSI-G7-SBOM-for-AI",
-        StandardKind::Eucc => "EUCC",
-        StandardKind::CisaMinimum2026 => "CISA-2026",
-        StandardKind::PciDss4 => "PCI-DSS-v4",
-        StandardKind::CisaFsct => "CISA-FSCT-3e",
-        StandardKind::EnisaSbomAdvisory => "ENISA-SBOM-TA",
-        StandardKind::Other => "Other",
-    }
 }
 
 // SARIF structures
@@ -1844,18 +1910,6 @@ struct SarifResultProperties {
     /// `sbomtools:v1:` + the first 16 hex digits of the key's SHA-256
     /// (`quality::finding_id`).
     finding_id: String,
-    /// Standard reference IDs in the form `<standard>:<id>`
-    /// (e.g., `prEN-40000-1-3:PRE-7-RQ-07`, `CRA:Art. 13(8)`).
-    /// Plural to match SARIF `properties` extensibility convention.
-    /// Deprecated in v0.4.0 and removed in v0.5.0: a compliance result
-    /// carries its references as `-o json` does, in `standardRefs`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    standard_ids: Vec<String>,
-    /// The canonical URLs of the references that have one, in reference
-    /// order — lifted from `StandardRef::help_uri`. Empty when none of the
-    /// references has a canonical home. Deprecated with `standardIds`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    standard_help_uris: Vec<String>,
     /// Recommendation priority (1 = highest) — quality recommendations only.
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<u8>,
@@ -2174,7 +2228,7 @@ mod tests {
 #[cfg(test)]
 mod passed_check_tests {
     use super::*;
-    use crate::quality::{PassedCheck, StandardKind};
+    use crate::quality::{PassedCheck, StandardKind, StandardRef};
     use serde_json::Value;
     use std::borrow::Cow;
 
@@ -2235,9 +2289,10 @@ mod passed_check_tests {
                 "crypto/algorithm/ml-kem-1024"
             );
             assert_eq!(
-                pass["properties"]["standardIds"][0],
-                "NIST-PQC:FIPS 203/204/205"
+                pass["properties"]["standardRefs"][0]["id"],
+                "FIPS 203/204/205"
             );
+            assert!(pass["properties"].get("standardIds").is_none());
             assert!(
                 pass["message"]["text"]
                     .as_str()

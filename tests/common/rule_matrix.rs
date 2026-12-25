@@ -158,6 +158,9 @@ pub const SPDX3_SBOM_TYPE_NOT_READ: &str = "open gap: the SPDX 3 parser does not
      software_sbomType, as the registry advice says, so no SPDX 3 document declares a \
      lifecycle phase";
 
+/// `(type, url, (alg, content) pairs)` for an external reference with hashes.
+pub type HashedExternalRef = (String, String, Vec<(String, String)>);
+
 /// One component of a [`SbomFixture`]: a CycloneDX `components[]` entry
 /// (or `metadata.component` for the primary), an SPDX package.
 #[derive(Debug, Clone)]
@@ -191,7 +194,7 @@ pub struct ComponentFixture {
     pub external_refs: Vec<(String, String)>,
     /// External references that carry `hashes[]`, rendered after
     /// [`Self::external_refs`]: `(type, url, (alg, content) pairs)`.
-    pub hashed_external_refs: Vec<(String, String, Vec<(String, String)>)>,
+    pub hashed_external_refs: Vec<HashedExternalRef>,
     /// SPDX license ids rendered as `{"license": {"id": …}}` entries (the
     /// SPDX declared licence).
     pub licenses: Vec<String>,
@@ -410,10 +413,14 @@ pub struct CryptoAssetFixture {
     pub algorithm: Option<AlgorithmFixture>,
     /// `certificateProperties.signatureAlgorithmRef`.
     pub signature_algorithm_ref: Option<String>,
+    /// `certificateProperties.subjectPublicKeyRef`.
+    pub subject_public_key_ref: Option<String>,
     /// `certificateProperties.notValidAfter` (RFC 3339).
     pub not_valid_after: Option<String>,
     /// `relatedCryptoMaterialProperties` as `(type, size in bits)`.
     pub material: Option<(String, Option<u32>)>,
+    /// `relatedCryptoMaterialProperties.algorithmRef`.
+    pub material_algorithm_ref: Option<String>,
     pub protocol: Option<ProtocolFixture>,
 }
 
@@ -426,8 +433,10 @@ impl CryptoAssetFixture {
             oid: None,
             algorithm: None,
             signature_algorithm_ref: None,
+            subject_public_key_ref: None,
             not_valid_after: None,
             material: None,
+            material_algorithm_ref: None,
             protocol: None,
         }
     }
@@ -457,6 +466,26 @@ impl CryptoAssetFixture {
         let mut asset = Self::new(bom_ref, "certificate");
         asset.signature_algorithm_ref = Some(signature_algorithm_ref.to_string());
         asset
+    }
+
+    /// A certificate asset that names no signature algorithm.
+    pub fn unsigned_certificate(bom_ref: &str) -> Self {
+        Self::new(bom_ref, "certificate")
+    }
+
+    /// Set a certificate's `subjectPublicKeyRef`: the key it certifies, as
+    /// a key-material asset, an algorithm asset or a raw reference.
+    #[must_use]
+    pub fn subject_key(mut self, bom_ref: &str) -> Self {
+        self.subject_public_key_ref = Some(bom_ref.to_string());
+        self
+    }
+
+    /// Set key material's `algorithmRef`.
+    #[must_use]
+    pub fn algorithm_ref(mut self, bom_ref: &str) -> Self {
+        self.material_algorithm_ref = Some(bom_ref.to_string());
+        self
     }
 
     /// A key-material asset (`relatedCryptoMaterialProperties`), e.g.
@@ -905,9 +934,8 @@ fn check_sbom(
         checker = checker.with_sidecar(sidecar.clone());
     }
     if let Some(deadline) = &fixture.deadline {
-        let as_of = chrono::DateTime::parse_from_rfc3339(deadline.as_of)
-            .expect("DeadlineFixture::as_of is RFC 3339")
-            .with_timezone(&chrono::Utc);
+        let as_of = sbom_tools::utils::time::parse_rfc3339(deadline.as_of)
+            .expect("DeadlineFixture::as_of is RFC 3339");
         checker = checker
             .with_as_of(as_of)
             .with_pqc_mode(PqcMode::Deadline)

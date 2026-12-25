@@ -24,48 +24,65 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust
-        # toolchain "1.88" below matches rust-toolchain.toml; action pinned to master (no releases)
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.88"
+          toolchain: stable
           components: clippy, rustfmt
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy (default features)
-        run: cargo clippy -- -D warnings
-      - name: Clippy (all features)
-        run: cargo clippy --all-features -- -D warnings
+      - name: Check formatting (workspace + fuzz + dagger)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo fmt --manifest-path dagger/rust-sdk/Cargo.toml -- --check
+      - name: Clippy (workspace, all targets & features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: ShellCheck scripts
+        run: shellcheck --severity=warning scripts/*.sh
 
-  # ── MSRV check ─────────────────────────────────────────────────
+  # ── MSRV & feature-combination check ───────────────────────────
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (1.95) & Features
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust 1.88
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - name: Install Rust 1.95
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.88"
+          toolchain: "1.95"
       - name: Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check (no default features)
-        run: cargo check --locked --no-default-features --features ffi
-      - name: Check (all features)
-        run: cargo check --locked --all-features
+      - name: Check feature combinations (zero warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --locked --no-default-features
+          cargo check --locked --no-default-features --features schema
+          cargo check --locked --no-default-features --features tui
+          cargo check --locked --no-default-features --features cli
+          cargo check --locked --no-default-features --features enrichment
+          cargo check --locked --no-default-features --features ffi
+          cargo check --locked --workspace --all-features
+      - name: Test library without default features
+        run: cargo test --locked --no-default-features --lib
 
   # ── Test matrix ────────────────────────────────────────────────
+  # `--all-features` adds only `ffi = []` (zero extra deps) on top of the
+  # default feature set, so running it once per runner covers both default
+  # functionality and the FFI ABI without compiling/linking all tests twice.
   test:
     name: Test (${{ matrix.os }} / ${{ matrix.toolchain }})
     runs-on: ${{ matrix.os }}
+    # Twice the longest run so far. Without it, a test that hangs keeps the job
+    # for GitHub's limit of six hours, and on main later commits wait for it.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -78,7 +95,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Rust ${{ matrix.toolchain }}
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ matrix.toolchain }}
       - name: Cache
@@ -86,8 +103,6 @@ jobs:
         with:
           shared-key: ${{ matrix.toolchain }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test (default features)
-        run: cargo test --locked --verbose
       - name: Test (all features)
         run: cargo test --locked --all-features --verbose
 
@@ -100,13 +115,14 @@ jobs:
         checks:
           - advisories
           - bans licenses sources
-    # Advisory failures are informational — don't block PRs on surprise CVEs
+    # Advisory failures are informational — unmaintained/notice items shouldn't
+    # block PRs (the `audit` job below gates on actual RustSec vulnerabilities).
     continue-on-error: ${{ matrix.checks == 'advisories' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: cargo-deny
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check ${{ matrix.checks }}
           arguments: --all-features
@@ -124,13 +140,21 @@ jobs:
         run: cargo audit
 
   # ── Status gate (single required check) ────────────────────────
+  # Only `success` will do. A job that never got a runner is `abandoned`, a value
+  # GitHub does not document, and the jobs that need it are `skipped`. A failure
+  # that `continue-on-error` allows arrives here as `success`.
   ci:
     name: CI
     if: always()
     needs: [lint, msrv, test, deny, audit]
     runs-on: ubuntu-latest
     steps:
-      - name: Evaluate results
+      - name: Require every job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          result="${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}"
-          [[ "$result" == "false" ]] || exit 1
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          if ! jq -e 'length > 0 and all(.result == "success")' <<< "$NEEDS" > /dev/null; then
+            echo "::error::Not every job succeeded. An abandoned job never got a runner: re-run the failed jobs."
+            exit 1
+          fi

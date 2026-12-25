@@ -42,6 +42,9 @@ pub struct ViewApp {
     /// hit-test so render geometry and click geometry cannot drift.
     pub(crate) tab_window: crate::tui::shared::TabWindow,
 
+    /// Last rendered frame width for pane X-bound mouse hit-testing.
+    pub(crate) last_frame_width: u16,
+
     /// Tree search query (inline filter)
     pub(crate) tree_search_query: String,
 
@@ -110,6 +113,9 @@ pub struct ViewApp {
     /// Cached statistics
     pub(crate) stats: SbomStats,
 
+    /// Cached cryptography metrics (computed once at load instead of per frame)
+    pub(crate) crypto_metrics: crate::quality::CryptographyMetrics,
+
     /// Quality report for the SBOM
     pub(crate) quality_report: QualityReport,
 
@@ -160,6 +166,10 @@ pub struct ViewApp {
 
     /// Optional export filename template (from `--export-template` CLI arg).
     pub(crate) export_template: Option<String>,
+
+    /// The days a remediation deadline allows by severity (the
+    /// `output.sla_days` config block), for the exports.
+    pub(crate) sla_policy: crate::diff::SlaPolicy,
 
     /// The compliance run every check of this view uses (the compliance tab
     /// and its exports, the CRA section of exported reports, the quality
@@ -231,10 +241,27 @@ impl ViewApp {
         let quality_report = scorer.score(unfiltered_sbom.as_ref().unwrap_or(&sbom));
         let quality_state = QualityViewState::new(quality_report.recommendations.len());
 
-        let compliance_state = StandardComplianceState::new();
+        let mut compliance_state = StandardComplianceState::new();
+        // Default Compliance tab standard to the BOM profile's primary standard.
+        let profile_std = match bom_profile {
+            crate::model::BomProfile::Cbom => Some(crate::quality::ComplianceLevel::Cnsa2),
+            crate::model::BomProfile::AiBom => Some(crate::quality::ComplianceLevel::EuAiAct),
+            crate::model::BomProfile::Sbom => None,
+        };
+        if let Some(level) = profile_std
+            && let Some(idx) = crate::quality::ComplianceLevel::all()
+                .iter()
+                .position(|l| *l == level)
+        {
+            compliance_state.selected_standard = idx;
+        }
 
         // Build index for fast lookups (O(1) instead of O(n))
         let sbom_index = sbom.build_index();
+
+        // Precompute cryptography metrics once so CBOM overview & status bar
+        // never rescan components every frame.
+        let crypto_metrics = crate::quality::CryptographyMetrics::from_sbom(&sbom);
 
         // Build source panel state from raw content
         let source_state = SourcePanelState::new(raw_content);
@@ -263,6 +290,7 @@ impl ViewApp {
             tree_group_by: TreeGroupBy::Ecosystem,
             tree_filter: TreeFilter::All,
             tab_window: crate::tui::shared::TabWindow::default(),
+            last_frame_width: 0,
             tree_search_query: String::new(),
             tree_search_active: false,
             cached_tree_nodes: Vec::new(),
@@ -286,6 +314,7 @@ impl ViewApp {
             should_quit: false,
             tick: 0,
             stats,
+            crypto_metrics,
             quality_report,
             quality_state,
             compliance_results: None,
@@ -306,6 +335,7 @@ impl ViewApp {
             ai_readiness_scroll: 0,
             bookmarked: HashSet::new(),
             export_template: None,
+            sla_policy: crate::diff::SlaPolicy::default(),
             compliance_run: compliance,
         };
 
@@ -358,6 +388,44 @@ impl ViewApp {
         let idx = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0);
         self.active_tab = tabs[(idx + tabs.len() - 1) % tabs.len()];
         self.focus_panel = FocusPanel::Left;
+    }
+
+    /// Switch the active BOM profile and re-score `quality_report` using that
+    /// profile's scoring path so the Quality / Overview / AI-Readiness panels
+    /// stay consistent with the visible tab bar.
+    pub fn switch_bom_profile(&mut self, profile: crate::model::BomProfile) {
+        if self.bom_profile == profile {
+            return;
+        }
+        self.bom_profile = profile;
+        let scoring_profile = crate::tui::scoring_profile_for(profile);
+        let scorer = crate::quality::QualityScorer::new(scoring_profile)
+            .with_compliance(self.compliance_run.clone());
+        self.quality_report = scorer.score(self.judged_sbom());
+        self.quality_state = QualityViewState::new(self.quality_report.recommendations.len());
+    }
+
+    /// Ensure `tab` exists in the active profile's tab bar before jumping to
+    /// it (e.g. Source map `t`/`u` or global search jumping to `Tree` or
+    /// `Vulnerabilities` while viewing an AI-BOM or CBOM). Switching profiles
+    /// re-scores `quality_report` so the tab bar and quality views stay honest.
+    pub fn ensure_tab_visible(&mut self, tab: ViewTab) {
+        if ViewTab::tabs_for_profile(self.bom_profile).contains(&tab) {
+            return;
+        }
+        let target_profile = match tab {
+            ViewTab::Models | ViewTab::Datasets | ViewTab::AiReadiness => {
+                crate::model::BomProfile::AiBom
+            }
+            ViewTab::Crypto
+            | ViewTab::Algorithms
+            | ViewTab::Certificates
+            | ViewTab::Keys
+            | ViewTab::Protocols
+            | ViewTab::PqcCompliance => crate::model::BomProfile::Cbom,
+            _ => crate::model::BomProfile::Sbom,
+        };
+        self.switch_bom_profile(target_profile);
     }
 
     /// Select a specific tab, resetting focus to the left (list) panel.
@@ -513,20 +581,99 @@ impl ViewApp {
     // AI-BOM per-tab selection helpers
     // ========================================================================
 
+    /// Visible models in exact `Models` tab order: properly typed
+    /// `MachineLearningModel` components sorted by name, followed by mistyped
+    /// carriers (holding parsed `ml_model` metadata under another CycloneDX
+    /// `type`) sorted by name.
+    ///
+    /// Shared across `views::models`, `views::overview`, `ml_model_count`,
+    /// yank (`y`), and AI-BOM search navigation so every surface agrees.
+    #[must_use]
+    pub fn visible_models(&self) -> Vec<&Component> {
+        use crate::model::ComponentType;
+        let mut typed: Vec<&Component> = self
+            .sbom
+            .components
+            .values()
+            .filter(|c| c.component_type == ComponentType::MachineLearningModel)
+            .collect();
+        typed.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut mistyped: Vec<&Component> = self
+            .sbom
+            .components
+            .values()
+            .filter(|c| {
+                c.component_type != ComponentType::MachineLearningModel && c.ml_model.is_some()
+            })
+            .collect();
+        mistyped.sort_by(|a, b| a.name.cmp(&b.name));
+        typed.extend(mistyped);
+        typed
+    }
+
+    /// Visible datasets in exact `Datasets` tab order: properly typed `Data`
+    /// components sorted by name, followed by mistyped carriers (holding
+    /// parsed `dataset` metadata under another `type`) sorted by name.
+    #[must_use]
+    pub fn visible_datasets(&self) -> Vec<&Component> {
+        use crate::model::ComponentType;
+        let mut typed: Vec<&Component> = self
+            .sbom
+            .components
+            .values()
+            .filter(|c| c.component_type == ComponentType::Data)
+            .collect();
+        typed.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut mistyped: Vec<&Component> = self
+            .sbom
+            .components
+            .values()
+            .filter(|c| c.component_type != ComponentType::Data && c.dataset.is_some())
+            .collect();
+        mistyped.sort_by(|a, b| a.name.cmp(&b.name));
+        typed.extend(mistyped);
+        typed
+    }
+
+    /// When in AI-BOM mode, jump directly to the `Models` or `Datasets` tab if
+    /// `component_id` belongs to one of those inventories so searching an AI
+    /// artifact does not force the user out of AI-BOM mode.
+    pub fn jump_to_model_or_dataset(&mut self, component_id: &str) -> bool {
+        if self.bom_profile != crate::model::BomProfile::AiBom {
+            return false;
+        }
+        if let Some(idx) = self
+            .visible_models()
+            .iter()
+            .position(|c| c.canonical_id.value() == component_id)
+        {
+            self.models_selected = idx;
+            self.models_detail_scroll = 0;
+            self.active_tab = ViewTab::Models;
+            self.focus_panel = FocusPanel::Left;
+            return true;
+        }
+        if let Some(idx) = self
+            .visible_datasets()
+            .iter()
+            .position(|c| c.canonical_id.value() == component_id)
+        {
+            self.datasets_selected = idx;
+            self.datasets_detail_scroll = 0;
+            self.active_tab = ViewTab::Datasets;
+            self.focus_panel = FocusPanel::Left;
+            return true;
+        }
+        false
+    }
+
     /// Count the components the Models tab lists: `MachineLearningModel`
     /// components plus mistyped carriers (a parsed model card under a wrong
     /// CycloneDX `type`, which the tab surfaces badged). Keeping this count
     /// in sync with the tab keeps j/k selection and the status bar honest.
     #[must_use]
     pub fn ml_model_count(&self) -> usize {
-        use crate::model::ComponentType;
-        self.sbom
-            .components
-            .values()
-            .filter(|c| {
-                c.component_type == ComponentType::MachineLearningModel || c.ml_model.is_some()
-            })
-            .count()
+        self.visible_models().len()
     }
 
     /// Max scroll offset for the AI-Readiness tab: one shared offset drives
@@ -544,15 +691,10 @@ impl ViewApp {
             .saturating_sub(1)
     }
 
-    /// Count `Data` components (Datasets tab).
+    /// Count `Data` components plus mistyped dataset carriers (Datasets tab).
     #[must_use]
     pub fn dataset_count(&self) -> usize {
-        use crate::model::ComponentType;
-        self.sbom
-            .components
-            .values()
-            .filter(|c| c.component_type == ComponentType::Data)
-            .count()
+        self.visible_datasets().len()
     }
 
     // ========================================================================
@@ -1010,6 +1152,7 @@ impl ViewApp {
                 crate::quality::ComplianceLevel::CraPhase2,
                 self.judged_sbom(),
             )),
+            sla: self.sla_policy,
             ..ReportConfig::with_types(vec![report_type])
         };
         let result = export_view(
@@ -1045,6 +1188,31 @@ impl ViewApp {
             format,
             results,
             self.compliance_state.selected_standard,
+            None,
+            self.export_template.as_deref(),
+        );
+        if result.success {
+            self.set_status_message(result.message);
+            self.status_sticky = true;
+        } else {
+            self.set_status_message(format!("Export failed: {}", result.message));
+        }
+    }
+
+    /// Export CNSA 2.0 + NIST PQC compliance results from the CBOM PQC Compliance tab.
+    pub fn export_pqc_compliance(&mut self, format: crate::tui::export::ExportFormat) {
+        use crate::quality::ComplianceLevel;
+        use crate::tui::export::export_compliance;
+
+        let pqc_levels = [ComplianceLevel::Cnsa2, ComplianceLevel::NistPqc];
+        let pqc_results = self
+            .compliance_run
+            .check_levels(&pqc_levels, self.judged_sbom());
+
+        let result = export_compliance(
+            format,
+            &pqc_results,
+            usize::MAX, // Export both CNSA 2.0 and NIST PQC standards
             None,
             self.export_template.as_deref(),
         );
@@ -3240,9 +3408,19 @@ impl SbomStats {
                 .map_or_else(|| "Unknown".to_string(), std::string::ToString::to_string);
             *ecosystem_counts.entry(eco).or_insert(0) += 1;
 
-            // Count licenses
-            for lic in &comp.licenses.declared {
-                *license_counts.entry(lic.expression.clone()).or_insert(0) += 1;
+            // Count licenses: components per licence, so one that states a
+            // licence twice counts once for it. A count is then never more
+            // than the number of components, which the bars rely on.
+            let mut stated: Vec<&str> = comp
+                .licenses
+                .declared
+                .iter()
+                .map(|lic| lic.expression.as_str())
+                .collect();
+            stated.sort_unstable();
+            stated.dedup();
+            for expression in stated {
+                *license_counts.entry(expression.to_string()).or_insert(0) += 1;
             }
             if comp.licenses.declared.is_empty() {
                 *license_counts.entry("Unknown".to_string()).or_insert(0) += 1;
@@ -3413,9 +3591,8 @@ mod tests {
                 .error_count
         }
         // The shared test clock (tests/common/clock.rs).
-        let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc);
+        let as_of =
+            crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
         let mut plain = ViewApp::new_with_compliance(
             NormalizedSbom::default(),
             "",
@@ -3608,17 +3785,17 @@ mod tests {
         for i in 0..5 {
             let mut c = crate::model::Component::new(format!("algo-{i}"), format!("algo-{i}@1.0"));
             c.component_type = crate::model::ComponentType::Cryptographic;
-            c.crypto_properties = Some(crate::model::CryptoProperties::new(
+            c.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
                 crate::model::CryptoAssetType::Algorithm,
-            ));
+            )));
             sbom.add_component(c);
         }
         for i in 0..2 {
             let mut c = crate::model::Component::new(format!("cert-{i}"), format!("cert-{i}@1.0"));
             c.component_type = crate::model::ComponentType::Cryptographic;
-            c.crypto_properties = Some(crate::model::CryptoProperties::new(
+            c.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
                 crate::model::CryptoAssetType::Certificate,
-            ));
+            )));
             sbom.add_component(c);
         }
 
@@ -3649,16 +3826,16 @@ mod tests {
         for i in 0..3 {
             let mut c = crate::model::Component::new(format!("algo-{i}"), format!("algo-{i}@1.0"));
             c.component_type = crate::model::ComponentType::Cryptographic;
-            c.crypto_properties = Some(crate::model::CryptoProperties::new(
+            c.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
                 crate::model::CryptoAssetType::Algorithm,
-            ));
+            )));
             sbom.add_component(c);
         }
         let mut c = crate::model::Component::new("cert-0".to_string(), "cert-0@1.0".to_string());
         c.component_type = crate::model::ComponentType::Cryptographic;
-        c.crypto_properties = Some(crate::model::CryptoProperties::new(
+        c.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
             crate::model::CryptoAssetType::Certificate,
-        ));
+        )));
         sbom.add_component(c);
 
         let mut app = ViewApp::new(sbom, "", crate::model::BomProfile::Cbom);
@@ -3685,9 +3862,9 @@ mod tests {
         for i in 0..5 {
             let mut c = crate::model::Component::new(format!("algo-{i}"), format!("algo-{i}@1.0"));
             c.component_type = crate::model::ComponentType::Cryptographic;
-            c.crypto_properties = Some(crate::model::CryptoProperties::new(
+            c.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
                 crate::model::CryptoAssetType::Algorithm,
-            ));
+            )));
             sbom.add_component(c);
         }
         let mut app = ViewApp::new(sbom, "", crate::model::BomProfile::Cbom);

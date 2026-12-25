@@ -7,7 +7,7 @@
 use crate::tui::app_states::SourceViewMode;
 use crate::tui::app_states::source::SourceDiffState;
 use crate::tui::traits::{EventResult, Shortcut, ViewContext, ViewState};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Source tab view implementing the `ViewState` trait.
 pub struct SourceView {
@@ -345,10 +345,6 @@ impl ViewState for SourceView {
         }
     }
 
-    fn handle_mouse(&mut self, _mouse: MouseEvent, _ctx: &mut ViewContext) -> EventResult {
-        EventResult::Ignored
-    }
-
     fn title(&self) -> &'static str {
         "Source"
     }
@@ -379,8 +375,7 @@ fn handle_panel_search(
     match key.code {
         KeyCode::Esc => {
             panel.stop_search();
-            panel.search_query.clear();
-            panel.search_matches.clear();
+            panel.clear_search();
             EventResult::Consumed
         }
         KeyCode::Enter => {

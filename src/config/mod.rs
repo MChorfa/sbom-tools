@@ -60,14 +60,15 @@ pub use types::{
     DiffPaths, EcosystemRulesConfig, EnrichmentConfig, FilterConfig, FuzzyPreset,
     GraphAwareDiffConfig, MatchingConfig, MatchingRulesPathConfig, MatrixConfig, MultiDiffConfig,
     OutputConfig, QueryConfig, StreamingConfig, ThemeName, TimelineConfig, TuiConfig,
-    TuiPreferences, VexConfig, ViewConfig,
+    TuiPreferences, VexConfig, ViewConfig, matcher_config,
 };
 pub use validation::{ConfigError, Validatable};
 
 // Re-export file utilities
 pub use file::{
-    ConfigFileError, discover_config_file, generate_example_config, generate_full_example_config,
-    load_config_file, load_or_default, load_strict,
+    CONFIG_FILE_NAMES, ConfigFileError, config_search_dirs, discover_config_file,
+    generate_example_config, generate_full_example_config, load_config_file, load_or_default,
+    load_strict,
 };
 
 /// Generate a JSON Schema for the `AppConfig` configuration format.
@@ -75,6 +76,7 @@ pub use file::{
 /// This schema documents all configuration options that can be set in
 /// `.sbom-tools.yaml` config files. It can be used by editors for
 /// validation and autocompletion.
+#[cfg(feature = "schema")]
 #[must_use]
 pub fn generate_json_schema() -> String {
     let schema = schemars::schema_for!(AppConfig);

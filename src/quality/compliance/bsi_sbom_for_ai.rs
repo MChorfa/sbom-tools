@@ -75,6 +75,7 @@ impl ComplianceChecker {
             ctx.ev
                 .components_at(&scope.untyped_models)
                 .map(|c| c.name()),
+            ViolationSeverity::Warning,
             "BSI-AI",
             "BSI/G7 SBOM-for-AI: applicability (mistyped ML content)",
             "SBOM-BSIAI-UNTYPED-ML",
@@ -89,7 +90,7 @@ impl ComplianceChecker {
         self.check_bsiai_models_cluster(&ml_components, violations);
         self.check_bsiai_datasets_cluster(&dataset_components, violations);
         self.check_bsiai_infrastructure_cluster(&ml_components, violations);
-        self.check_bsiai_security_cluster(violations);
+        self.check_bsiai_security_cluster(&ml_components, &dataset_components, violations);
     }
 
     /// Metadata cluster — the document-level minimum elements: author/creator,
@@ -150,7 +151,7 @@ impl ComplianceChecker {
             });
         }
 
-        // Timestamp present (MUST). DocumentMetadata::created is DateTime<Utc>,
+        // Timestamp present (MUST). DocumentMetadata::created is Timestamp,
         // always ISO-8601; the risk is the source SBOM not carrying one, which
         // parsers surface as the UNIX_EPOCH sentinel (see
         // DocumentMetadata::has_known_timestamp).
@@ -612,11 +613,12 @@ impl ComplianceChecker {
         ml_components: &[ComponentView<'_, '_>],
         violations: &mut Vec<Violation>,
     ) {
-        // Does any ML component participate in a dependency edge, or carry an
+        // Does any ML component participate in a runtime/framework dependency
+        // edge (excluding `trained-on` dataset links), or carry an
         // ExternalRefType::Bom link to a runtime/framework BOM?
         let has_infra_link = ml_components
             .iter()
-            .any(|c| c.touched() || c.references_bom());
+            .any(|c| c.touched_non_training() || c.references_bom());
 
         if !ml_components.is_empty() && !has_infra_link {
             violations.push(Violation {
@@ -642,10 +644,16 @@ impl ComplianceChecker {
         }
     }
 
-    /// Security cluster — AI-specific security controls and exploitability
-    /// references have no model home yet, so both elements emit an
-    /// informational "not declared" finding to keep the scorecard complete.
-    fn check_bsiai_security_cluster(&self, violations: &mut Vec<Violation>) {
+    /// Security cluster — AI-specific security controls have no SBOM schema
+    /// home yet (informational placeholder), while exploitability references
+    /// are checked against actual component vulnerabilities and security /
+    /// advisory external references (sharing `AI-011` logic).
+    fn check_bsiai_security_cluster<'e, 'a>(
+        &self,
+        ml_components: &[ComponentView<'e, 'a>],
+        dataset_components: &[ComponentView<'e, 'a>],
+        violations: &mut Vec<Violation>,
+    ) {
         violations.push(Violation {
             severity: ViolationSeverity::Info,
             category: ViolationCategory::SecurityInfo,
@@ -665,25 +673,62 @@ impl ComplianceChecker {
             field: None,
             observed: None,
         });
-        violations.push(Violation {
-            severity: ViolationSeverity::Info,
-            category: ViolationCategory::SecurityInfo,
-            message: "[BSI-AI] Security readiness: no exploitability reference is declared \
-                      (no SBOM field carries it today)"
-                .to_string(),
-            element: None,
-            requirement: "BSI/G7 SBOM-for-AI — Security / Exploitability reference".to_string(),
-            rule_id: "SBOM-BSIAI-SEC-EXPLOITABILITY",
-            component_id: None,
-            counts: None,
-            standard_refs: Cow::Borrowed(&[]),
-            remediation: None,
-            finding_detail: None,
-            severity_override: None,
-            deadline: None,
-            field: None,
-            observed: None,
-        });
+
+        // Check exploitability/advisory linkage on ML components (or datasets
+        // for dataset-only AI-BOMs), mirroring AI-011.
+        let cohort = if ml_components.is_empty() {
+            dataset_components
+        } else {
+            ml_components
+        };
+        let without_exploitability: Vec<String> = cohort
+            .iter()
+            .filter(|c| !c.has_exploitability_reference())
+            .map(|c| c.name().to_string())
+            .collect();
+        if cohort.is_empty() || !without_exploitability.is_empty() {
+            let (message, element, counts) = if cohort.is_empty() {
+                (
+                    "[BSI-AI] Security readiness: no exploitability or security/advisory \
+                     reference is declared"
+                        .to_string(),
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    format!(
+                        "[BSI-AI] Security readiness: {}/{} AI component(s) declare no \
+                         vulnerability or security/advisory exploitability reference: {}",
+                        without_exploitability.len(),
+                        cohort.len(),
+                        truncate_list(&without_exploitability, 5)
+                    ),
+                    without_exploitability.first().cloned(),
+                    Some(ViolationCounts {
+                        affected: without_exploitability.len(),
+                        total: cohort.len(),
+                    }),
+                )
+            };
+            violations.push(Violation {
+                severity: ViolationSeverity::Info,
+                category: ViolationCategory::SecurityInfo,
+                message,
+                element,
+                requirement: "BSI/G7 SBOM-for-AI — Security / Exploitability reference".to_string(),
+                rule_id: "SBOM-BSIAI-SEC-EXPLOITABILITY",
+                component_id: None,
+                counts,
+                standard_refs: Cow::Borrowed(&[]),
+                remediation: None,
+                finding_detail: None,
+                severity_override: None,
+                deadline: None,
+                field: None,
+                observed: None,
+            });
+        }
     }
 }
 
@@ -775,9 +820,8 @@ mod tests {
 
     /// Pinned to the shared test clock (tests/common/clock.rs).
     fn checker(level: ComplianceLevel) -> ComplianceChecker {
-        let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc);
+        let as_of =
+            crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
         ComplianceChecker::new(level).with_as_of(as_of)
     }
 
@@ -794,7 +838,7 @@ mod tests {
             HashAlgorithm::Sha256,
             "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
         ));
-        c.ml_model = Some(MlModelInfo {
+        c.ml_model = Some(Box::new(MlModelInfo {
             architecture_family: Some("transformer".to_string()),
             model_card_url: Some("https://example.test/card".to_string()),
             use_cases: vec!["sentiment-analysis".to_string()],
@@ -805,14 +849,14 @@ mod tests {
             }],
             limitations: Some("English only".to_string()),
             ..MlModelInfo::default()
-        });
+        }));
         c
     }
 
     fn bare_ml_component(name: &str) -> Component {
         let mut c = Component::new(name.to_string(), name.to_string());
         c.component_type = ComponentType::MachineLearningModel;
-        c.ml_model = Some(MlModelInfo::default());
+        c.ml_model = Some(Box::new(MlModelInfo::default()));
         c
     }
 
@@ -1047,10 +1091,10 @@ mod tests {
         let mut c = Component::new("sentiment-model".to_string(), "sentiment-model".to_string())
             .with_version("1.0.0".to_string());
         c.component_type = ComponentType::Application;
-        c.ml_model = Some(MlModelInfo {
+        c.ml_model = Some(Box::new(MlModelInfo {
             architecture_family: Some("transformer".to_string()),
             ..MlModelInfo::default()
-        });
+        }));
         add(&mut sbom, c);
 
         let result = checker(ComplianceLevel::BsiSbomForAi).check(&sbom);

@@ -22,8 +22,8 @@ fits in the end-to-end workflow.
 
 ### Prerequisites
 
-- Go 1.21+
-- `libsbom_tools.a` compiled from the Rust crate (`crates/sbom-tools-ffi`)
+- Go 1.22+
+- `libsbom_tools_ffi.a` compiled from the Rust crate (`crates/sbom-tools-ffi`)
 
 ### Building the Library
 
@@ -39,8 +39,8 @@ cargo build -p sbom-tools-ffi
 
 The library will be available at:
 
-- Release: `target/*/release/libsbom_tools.a`
-- Debug: `target/*/debug/libsbom_tools.a`
+- Release: `target/release/libsbom_tools_ffi.a` (or `target/<triple>/release/libsbom_tools_ffi.a`)
+- Debug: `target/debug/libsbom_tools_ffi.a` (or `target/<triple>/debug/libsbom_tools_ffi.a`)
 
 The Go bindings use CGo to link against this library automatically (see `cgo` directives in `sbomtools.go`).
 
@@ -282,7 +282,7 @@ components := len(sbom.Components)
 fmt.Printf("Parsed %d components\n", components)
 ```
 
-**Supports all formats:** SPDX 2.x (JSON, RDF/XML, Tag-Value), SPDX 3.0 (JSON-LD), CycloneDX (JSON, XML).
+**Supports all formats:** SPDX 2.x (JSON, Tag-Value), SPDX 3.0 (JSON-LD), CycloneDX (JSON, XML).
 
 ---
 
@@ -843,7 +843,7 @@ To rebuild the Go bindings after changes to the Rust FFI:
 # Ensure the Rust library is built
 cargo build -p sbom-tools-ffi --release
 
-# Run Go tests (will link against libsbom_tools.a)
+# Run Go tests (will link against libsbom_tools_ffi.a)
 cd bindings/go
 go test ./...
 

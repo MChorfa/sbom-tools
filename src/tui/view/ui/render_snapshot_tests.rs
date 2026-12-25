@@ -47,9 +47,7 @@ fn render_tab(active_tab: ViewTab, width: u16, height: u16) -> String {
 /// (tests/common/clock.rs).
 fn pin_view_reports(app: &mut ViewApp) {
     use crate::quality::{ComplianceChecker, ComplianceLevel, QualityScorer};
-    let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-        .expect("valid instant")
-        .with_timezone(&chrono::Utc);
+    let as_of = crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
     let profile = crate::tui::scoring_profile_for(app.bom_profile);
     app.quality_report = QualityScorer::new(profile)
         .with_as_of(as_of)
@@ -81,7 +79,7 @@ const VIEW_TABS: [(&str, ViewTab); 8] = [
 #[test]
 fn snapshot_all_view_tabs() {
     // The Overview tab renders the document's relative age (e.g. "1 year ago")
-    // next to its fixed creation timestamp. The age is derived from `Utc::now()`
+    // next to its fixed creation timestamp. The age is derived from `Timestamp::now()`
     // and drifts over time (and is truncated at narrow widths), so anchor on the
     // ISO timestamp and redact everything after it on that line.
     let mut settings = insta::Settings::clone_current();
@@ -316,8 +314,8 @@ fn models_tab_surfaces_mistyped_model_card_carriers() {
     );
 }
 
-/// Compliance help bar: the grouping toggle is labeled with the verb "group"
-/// (shared vocabulary with the Diff app) and a capitalized state.
+/// Compliance violations title surfaces Grouped vs Flat state cleanly without
+/// spending 3 vertical rows on a duplicate boxed help bar.
 #[test]
 fn compliance_help_bar_labels_grouping_toggle() {
     let mut app = demo_view_app(ViewTab::Compliance);
@@ -325,16 +323,16 @@ fn compliance_help_bar_labels_grouping_toggle() {
         render(frame, &mut app);
     });
     assert!(
-        text.contains("g group [Grouped]"),
-        "grouping hint must read 'g group [Grouped]':\n{text}"
+        text.contains("[Grouped:"),
+        "grouped state must be visible in Violations title:\n{text}"
     );
     handle_key_event(&mut app, key(KeyCode::Char('g')));
     let text = render_to_text(120, 40, |frame| {
         render(frame, &mut app);
     });
     assert!(
-        text.contains("g group [Flat]"),
-        "toggled grouping hint must read 'g group [Flat]':\n{text}"
+        text.contains("[Flat:"),
+        "toggled Flat state must be visible in Violations title:\n{text}"
     );
 }
 
@@ -811,19 +809,31 @@ fn aibom_tab_click_selects_a_profile_specific_tab() {
     let text = render_to_text(240, 40, |frame| {
         render(frame, &mut app);
     });
-    let tab_row = text.lines().nth(2).expect("tab bar row").to_string();
+    let tab_row = text.lines().nth(1).expect("tab bar row").to_string();
     let needle = target.title();
     let byte = tab_row
         .rfind(needle)
         .unwrap_or_else(|| panic!("{needle} not in tab row: {tab_row:?}"));
     let col = UnicodeWidthStr::width(&tab_row[..byte]) as u16;
 
+    // Header row 0 must not trigger tab switches.
     handle_mouse_event(
         &mut app,
         MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: col,
-            row: 2,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        },
+    );
+    assert_eq!(app.active_tab, first, "header row 0 must not switch tabs");
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row: 1,
             modifiers: KeyModifiers::empty(),
         },
     );
@@ -982,9 +992,8 @@ fn view_overview_eol_compact_snapshot() {
 fn cbom_view_app(active_tab: ViewTab) -> ViewApp {
     pin_theme();
     let (mut sbom, profile) = crate::tui::test_support::cbom_single();
-    let far_future = chrono::DateTime::parse_from_rfc3339("2099-01-01T23:59:59Z")
-        .expect("valid instant")
-        .with_timezone(&chrono::Utc);
+    let far_future =
+        crate::utils::time::parse_rfc3339("2099-01-01T23:59:59Z").expect("valid instant");
     for comp in sbom.components.values_mut() {
         if let Some(cert) = comp
             .crypto_properties
@@ -1242,7 +1251,7 @@ fn crypto_header_surfaces_danger_counts_at_80_cols() {
     let mut add = |name: &str, cp: CryptoProperties| {
         let mut c = Component::new(name.to_string(), format!("{name}-ref"));
         c.component_type = crate::model::ComponentType::Cryptographic;
-        c.crypto_properties = Some(cp);
+        c.crypto_properties = Some(Box::new(cp));
         sbom.components
             .insert(CanonicalId::from_name_version(name, None), c);
     };
@@ -1261,14 +1270,14 @@ fn crypto_header_surfaces_danger_counts_at_80_cols() {
         "expired-cert",
         CryptoProperties::new(CryptoAssetType::Certificate).with_certificate_properties(
             CertificateProperties::new()
-                .with_not_valid_after(chrono::Utc::now() - chrono::Duration::days(30)),
+                .with_not_valid_after(jiff::Timestamp::now() - crate::utils::time::days(30)),
         ),
     );
     add(
         "expiring-cert",
         CryptoProperties::new(CryptoAssetType::Certificate).with_certificate_properties(
             CertificateProperties::new()
-                .with_not_valid_after(chrono::Utc::now() + chrono::Duration::days(30)),
+                .with_not_valid_after(jiff::Timestamp::now() + crate::utils::time::days(30)),
         ),
     );
     add(
@@ -1653,9 +1662,9 @@ fn pqc_cnsa_cell_ignores_non_error_violations() {
         let mut sbom = NormalizedSbom::default();
         let mut comp = Component::new("ALGO-X".to_string(), "algo-x-ref".to_string());
         comp.component_type = crate::model::ComponentType::Cryptographic;
-        comp.crypto_properties = Some(crate::model::CryptoProperties::new(
+        comp.crypto_properties = Some(Box::new(crate::model::CryptoProperties::new(
             crate::model::CryptoAssetType::Algorithm,
-        ));
+        )));
         sbom.components
             .insert(CanonicalId::from_name_version("ALGO-X", None), comp);
         let mut app = ViewApp::new(sbom, "", crate::model::BomProfile::Cbom);
@@ -1758,10 +1767,11 @@ fn ai_readiness_rec_pane_clamps_to_its_own_length_at_max_scroll() {
         text.contains("Recommendations (4)"),
         "precondition: the recommendations pane must render:\n{text}"
     );
-    // Bracketed rec-pane-only format: the checks table renders 'AI-011'
+    // Bracketed rec-pane-only format: the checks table renders 'AI-009'
     // without brackets, so this needle cannot be satisfied by the table.
+    // With impact-sorted recommendations, AI-009 (+7.3pts) sits at the bottom.
     assert!(
-        text.contains("[P2] [Completeness] [AI-011]"),
+        text.contains("[P2] [Completeness] [AI-009]"),
         "the recommendations pane must still show content at max checks scroll \
          (an unclamped shared offset of 10 blanks the 9-line pane):\n{text}"
     );
@@ -1810,11 +1820,11 @@ fn crypto_header_renders_all_clear_when_no_danger_metrics() {
     // Level 5 => quantum-safe (not QVuln); name is not weak-by-name; Kem is
     // not the hybrid Combiner primitive; no certs/keys exist — so every
     // CryptographyMetrics danger counter stays 0.
-    comp.crypto_properties = Some(
+    comp.crypto_properties = Some(Box::new(
         CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(
             AlgorithmProperties::new(CryptoPrimitive::Kem).with_nist_quantum_security_level(5),
         ),
-    );
+    ));
     sbom.components
         .insert(CanonicalId::from_name_version("ML-KEM-1024", None), comp);
     let mut app = ViewApp::new(sbom, "", crate::model::BomProfile::Cbom);
@@ -2211,4 +2221,1365 @@ fn model_detail_resolves_dataset_refs_and_scrolls() {
     handle_key_event(&mut app, key(KeyCode::Char('J')));
     let after = render_to_text(80, 24, |frame| render(frame, &mut app));
     assert_ne!(before, after, "J must scroll the model detail pane");
+}
+
+/// A component that states one licence twice (tools that list a licence per
+/// file do) was counted twice for it, so a licence could have more
+/// components than the SBOM has. The Overview drew a bar longer than its
+/// track for it and took the difference of the two lengths: a panic, on the
+/// first screen of `view`.
+#[test]
+fn overview_draws_a_license_stated_twice_by_one_component() {
+    use crate::model::{
+        CanonicalId, Component, DocumentMetadata, LicenseExpression, NormalizedSbom,
+    };
+
+    pin_theme();
+    let mut sbom = NormalizedSbom::new(DocumentMetadata::default());
+    let mut twice = Component::new("alpha".to_string(), "alpha".to_string());
+    for _ in 0..3 {
+        twice
+            .licenses
+            .add_declared(LicenseExpression::new("MIT".to_string()));
+    }
+    sbom.components
+        .insert(CanonicalId::from_name_version("alpha", None), twice);
+    sbom.components.insert(
+        CanonicalId::from_name_version("beta", None),
+        Component::new("beta".to_string(), "beta".to_string()),
+    );
+
+    let mut app = ViewApp::new(sbom, "", crate::model::BomProfile::Sbom);
+    app.active_tab = ViewTab::Overview;
+    for (width, height) in [(80, 24), (120, 40), (200, 60)] {
+        let text = render_to_text(width, height, |frame| render(frame, &mut app));
+        assert!(text.contains("MIT"), "{width}x{height}:\n{text}");
+    }
+    assert_eq!(
+        app.stats.license_counts.get("MIT"),
+        Some(&1),
+        "one component has the licence"
+    );
+
+    // A bar is never longer than its track, whatever the counts say.
+    app.stats.license_counts.insert("MIT".to_string(), 9);
+    for (width, height) in [(80, 24), (120, 40)] {
+        let text = render_to_text(width, height, |frame| render(frame, &mut app));
+        assert!(text.contains("MIT"), "{width}x{height}:\n{text}");
+    }
+}
+
+/// Searching the Source tab for a character of two or more bytes closed the
+/// TUI: the highlight stepped one byte past the start of each match and
+/// sliced the line inside the character.
+#[test]
+fn source_search_for_a_non_ascii_character_keeps_the_tui_open() {
+    const RAW: &str = r#"{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    { "type": "library", "name": "café-crème", "version": "1.0.0" },
+    { "type": "library", "name": "名前テスト", "version": "2.0.0" }
+  ]
+}"#;
+    pin_theme();
+    let sbom = crate::parsers::parse_sbom_str(RAW).expect("the SBOM parses");
+    let mut app = ViewApp::new(sbom, RAW, crate::model::BomProfile::Sbom);
+    app.active_tab = ViewTab::Source;
+
+    // Tree view with every node open, then the raw view: the same highlight
+    // runs over the rows of both.
+    app.source_state.expand_all();
+    for raw_view in [false, true] {
+        if raw_view {
+            handle_key_event(&mut app, key(KeyCode::Char('v')));
+        }
+        for query in ["é", "テス", "crè"] {
+            handle_key_event(&mut app, key(KeyCode::Char('/')));
+            for ch in query.chars() {
+                handle_key_event(&mut app, key(KeyCode::Char(ch)));
+            }
+            assert!(
+                !app.source_state.search_matches.is_empty(),
+                "{query} is in the source (raw view: {raw_view})"
+            );
+            for (width, height) in [(80, 24), (120, 40)] {
+                let text = render_to_text(width, height, |frame| render(frame, &mut app));
+                assert!(
+                    text.contains("café"),
+                    "{query} at {width}x{height}, raw view: {raw_view}:\n{text}"
+                );
+            }
+            // Leave the search with its highlight on, draw, then clear it.
+            handle_key_event(&mut app, key(KeyCode::Enter));
+            let _ = render_to_text(120, 40, |frame| render(frame, &mut app));
+            handle_key_event(&mut app, key(KeyCode::Char('/')));
+            handle_key_event(&mut app, key(KeyCode::Esc));
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// The two apps answer the shared keys alike
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// `diff` and `view` are two apps by design. The keys that are not about a
+// tab (help, export, legend, search, Esc, quit) must still do the same in
+// both, or a user learns the tool twice. Each app is driven with the same
+// keys and the two are compared on what a user can see of the result.
+
+/// What a key sequence leaves behind, in terms both apps have.
+#[derive(Debug, PartialEq, Eq)]
+struct SharedState {
+    help: bool,
+    export: bool,
+    legend: bool,
+    search: bool,
+    quit: bool,
+}
+
+fn diff_after(keys: &[KeyCode]) -> SharedState {
+    use crate::tui::test_support::{DEMO_OLD, demo_diff};
+
+    pin_theme();
+    let (diff, old, new) = demo_diff();
+    let mut app = crate::tui::App::new_diff(diff, old, new, DEMO_OLD, DEMO_NEW);
+    app.active_tab = crate::tui::app::TabKind::Summary;
+    for code in keys {
+        crate::tui::events::handle_key_event(&mut app, key(*code));
+    }
+    SharedState {
+        help: app.overlays.shortcuts.visible,
+        export: app.overlays.show_export,
+        legend: app.overlays.show_legend,
+        search: app.overlays.search.active,
+        quit: app.should_quit,
+    }
+}
+
+fn view_after(keys: &[KeyCode]) -> SharedState {
+    let mut app = demo_view_app(ViewTab::Overview);
+    for code in keys {
+        handle_key_event(&mut app, key(*code));
+    }
+    SharedState {
+        help: app.show_help,
+        export: app.show_export,
+        legend: app.show_legend,
+        search: app.search_state.active,
+        quit: app.should_quit,
+    }
+}
+
+#[test]
+fn the_two_apps_answer_the_shared_keys_alike() {
+    use KeyCode::{Char, Esc};
+
+    let sequences: &[&[KeyCode]] = &[
+        // One key from a fresh app.
+        &[Char('?')],
+        &[Char('e')],
+        &[Char('l')],
+        &[Char('/')],
+        &[Esc],
+        &[Char('q')],
+        // An overlay, then the key that closes it.
+        &[Char('?'), Esc],
+        &[Char('e'), Esc],
+        &[Char('l'), Esc],
+        &[Char('/'), Esc],
+        &[Char('?'), Char('?')],
+        &[Char('e'), Char('e')],
+        &[Char('l'), Char('l')],
+        // `q` under an overlay closes the overlay, not the app.
+        &[Char('?'), Char('q')],
+        &[Char('e'), Char('q')],
+        &[Char('l'), Char('q')],
+        // In the search box a letter is text.
+        &[Char('/'), Char('q')],
+        &[Char('/'), Char('e')],
+        // One overlay at a time.
+        &[Char('e'), Char('l')],
+        &[Char('l'), Char('e')],
+        &[Char('?'), Char('e')],
+        // Esc twice never quits.
+        &[Esc, Esc],
+    ];
+
+    let mut differences = Vec::new();
+    for keys in sequences {
+        let (diff, view) = (diff_after(keys), view_after(keys));
+        if diff != view {
+            differences.push(format!("{keys:?}\n  diff: {diff:?}\n  view: {view:?}"));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{} of {} key sequences leave the two apps in different states:\n{}",
+        differences.len(),
+        sequences.len(),
+        differences.join("\n")
+    );
+
+    // The comparison sees the keys: each overlay opens in both.
+    assert!(diff_after(&[Char('?')]).help && diff_after(&[Char('e')]).export);
+    assert!(diff_after(&[Char('l')]).legend && diff_after(&[Char('/')]).search);
+    assert!(diff_after(&[Char('q')]).quit && !diff_after(&[Esc]).quit);
+}
+
+/// `view` opens on the Tree tab with the first group selected, and the
+/// panel beside the tree shows that group's statistics. It found each of
+/// the group's components by scanning every component of the SBOM, on
+/// every frame: 0.3 s a frame for a group of 6,000, the square of that for
+/// more (measured in a debug build).
+#[test]
+fn a_frame_with_a_large_group_selected_takes_time_in_proportion_to_it() {
+    let components: Vec<String> = (0..20_000)
+        .map(|i| {
+            format!(
+                r#"{{"type":"library","bom-ref":"ref-{i}","name":"package-{i}","version":"1.{i}.0","purl":"pkg:npm/package-{i}@1.{i}.0"}}"#
+            )
+        })
+        .collect();
+    let raw = format!(
+        r#"{{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[{}]}}"#,
+        components.join(",")
+    );
+    let sbom = crate::parsers::parse_sbom_str(&raw).expect("the document parses");
+    let profile = crate::model::BomProfile::detect(&sbom);
+    pin_theme();
+    let mut app = ViewApp::new(sbom, &raw, profile);
+    app.active_tab = ViewTab::Tree;
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 50))
+        .expect("TestBackend terminal");
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("the first frame draws");
+    let selected = app
+        .get_selected_group_info()
+        .map(|(label, children)| (label, children.len()));
+    assert_eq!(
+        selected.as_ref().map(|(_, children)| *children),
+        Some(20_000),
+        "the test needs the group of all components selected, not {selected:?}"
+    );
+    let started = std::time::Instant::now();
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("the second frame draws");
+    let took = started.elapsed();
+
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "one frame with a group of 20,000 components selected took {took:?}"
+    );
+}
+
+/// The scroll step of the Source tree kept the cursor inside a window one
+/// row taller than the one drawn (it did not count the path line), so at
+/// the bottom of a scrolled list the cursor row was shown nowhere.
+#[test]
+fn the_source_tree_keeps_its_cursor_row_on_screen() {
+    let mut app = demo_view_app(ViewTab::Source);
+    app.source_state.expand_all();
+    let selection = crate::tui::theme::colors().selection;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
+        .expect("TestBackend terminal");
+    let mut scrolled = false;
+    for step in 0..40 {
+        if step > 0 {
+            handle_key_event(&mut app, key(KeyCode::Down));
+        }
+        let frame = terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("the frame draws");
+        // The source panel is the left 70 % of the tab.
+        let rows: Vec<u16> = (0..24u16)
+            .filter(|&y| (0..80u16).any(|x| frame.buffer[(x, y)].bg == selection))
+            .collect();
+        scrolled |= app.source_state.scroll_offset > 0;
+        assert_eq!(
+            rows.len(),
+            1,
+            "after {step} presses of Down the cursor (row {} of {}, list scrolled by {}) \
+             is on screen rows {rows:?}",
+            app.source_state.selected,
+            app.source_state.cached_flat_items.len(),
+            app.source_state.scroll_offset
+        );
+    }
+    assert!(scrolled, "the test needs a list longer than the panel");
+}
+
+/// A click on a row of the Source tab selects that row and gives the list
+/// the focus. The view app ignored the click: the tab was left out of the
+/// mouse handling because the first row of its list is not at a fixed
+/// place.
+#[test]
+fn a_click_on_a_source_row_selects_that_row() {
+    use crate::tui::view::app::FocusPanel;
+    use crate::tui::view::events::handle_mouse_event;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    // Click on the text `needle` of the last frame, then draw the next one.
+    fn click_on(app: &mut ViewApp, needle: &str) {
+        let text = render_to_text(120, 40, |frame| render(frame, app));
+        let (row, column) = text
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(needle)
+                    .map(|at| (row as u16, line[..at].chars().count() as u16))
+            })
+            .unwrap_or_else(|| panic!("{needle} is not on the screen:\n{text}"));
+        handle_mouse_event(
+            app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        render_to_text(120, 40, |frame| render(frame, app));
+    }
+    fn selected_node(app: &ViewApp) -> &str {
+        &app.source_state.cached_flat_items[app.source_state.selected].node_id
+    }
+    fn selected_line(app: &ViewApp) -> &str {
+        &app.source_state.raw_lines[app.source_state.selected]
+    }
+
+    // The tree.
+    let mut app = demo_view_app(ViewTab::Source);
+    click_on(&mut app, "specVersion: \"1.5\"");
+    assert!(
+        selected_node(&app).ends_with("specVersion"),
+        "selected {}",
+        selected_node(&app)
+    );
+    click_on(&mut app, "dependencies: []");
+    assert!(
+        selected_node(&app).ends_with("dependencies"),
+        "selected {}",
+        selected_node(&app)
+    );
+
+    // The list takes the focus from the map; a click on the map leaves the
+    // list's selection alone.
+    app.focus_panel = FocusPanel::Right;
+    click_on(&mut app, "bomFormat: \"CycloneDX\"");
+    assert!(selected_node(&app).ends_with("bomFormat"));
+    assert_eq!(app.focus_panel, FocusPanel::Left);
+    click_on(&mut app, "9 components");
+    assert!(selected_node(&app).ends_with("bomFormat"));
+
+    // The text.
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    click_on(&mut app, "\"purl\": \"pkg:npm/lodash@4.17.21\"");
+    assert!(
+        selected_line(&app).contains("pkg:npm/lodash@4.17.21"),
+        "selected {}",
+        selected_line(&app)
+    );
+
+    // With a region folded, the lines below it are drawn right under its
+    // first line: the click selects the line that is drawn, not the one
+    // that would be there without the fold.
+    click_on(&mut app, "\"components\": [");
+    assert!(selected_line(&app).contains("\"components\": ["));
+    handle_key_event(&mut app, key(KeyCode::Char('z')));
+    assert_eq!(
+        app.source_state.folded_lines.len(),
+        1,
+        "components is folded"
+    );
+    click_on(&mut app, "\"dependencies\": [");
+    assert!(
+        selected_line(&app).contains("\"dependencies\": ["),
+        "selected {}",
+        selected_line(&app)
+    );
+}
+
+/// The text view of the Source tab shows every line it draws whole,
+/// whichever line is selected. The guide of the selected scope was drawn at
+/// the scope's own indent on every line at least as deep, in and out of the
+/// scope: on a line exactly as deep, that column holds the first character
+/// of the text, so `"bomFormat"` was shown as `┆bomFormat"`.
+#[test]
+fn the_text_view_shows_each_line_whole_whichever_line_is_selected() {
+    let mut app = demo_view_app(ViewTab::Source);
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    assert!(
+        app.source_state.show_indent_guides,
+        "guides are on by default"
+    );
+
+    for selected in 0..60 {
+        let text = render_to_text(120, 40, |frame| render(frame, &mut app));
+        assert_eq!(app.source_state.selected, selected);
+        let mut checked = 0;
+        for row in text.lines() {
+            // A row of the list: "│", a fold marker or a space, the line
+            // number, " │ ", the text.
+            let Some((gutter, shown)) = row.strip_prefix('│').and_then(|r| r.split_once(" │ "))
+            else {
+                continue;
+            };
+            let Ok(number) = gutter
+                .trim_start_matches(['▼', '▶', ' '])
+                .trim()
+                .parse::<usize>()
+            else {
+                continue;
+            };
+            let line = app.source_state.raw_lines[number - 1].trim();
+            assert!(
+                shown.contains(line),
+                "line {number} with line {} selected: {line:?} is drawn as {shown:?}",
+                selected + 1
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 20,
+            "{checked} lines were read from the frame:\n{text}"
+        );
+        handle_key_event(&mut app, key(KeyCode::Down));
+    }
+}
+
+/// Whether a row of the Source tree has `query` in its key or its value.
+fn source_row_has(item: &crate::tui::shared::source::FlatJsonItem, query: &str) -> bool {
+    item.display_key.to_lowercase().contains(query)
+        || item.value_preview.to_lowercase().contains(query)
+}
+
+/// The map of the Source tab describes the entry the cursor is on, and
+/// Enter goes to it. Both took the number of the entry in its array of the
+/// document as a position in the parsed SBOM, whose first component is the
+/// main one from the metadata: on a document that names its main component
+/// every component was described as the one before it, and Enter opened
+/// the wrong one. A vulnerability was taken by position among the
+/// vulnerabilities of the components in their order, and a dependency as a
+/// component of that position.
+#[test]
+fn the_source_map_describes_the_entry_under_the_cursor() {
+    /// The map panel of a drawn frame: each line from the panel's left edge.
+    fn map_panel(text: &str) -> String {
+        let column = text
+            .lines()
+            .find_map(|line| line.find("┌ SBOM Map").map(|at| line[..at].chars().count()))
+            .expect("the map panel is drawn");
+        text.lines()
+            .map(|line| line.chars().skip(column).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    /// Put the cursor on a node of the open tree and draw.
+    fn select(app: &mut ViewApp, node_id: &str) -> String {
+        app.source_state.expand_all();
+        app.source_state.ensure_flat_cache();
+        let row = app
+            .source_state
+            .cached_flat_items
+            .iter()
+            .position(|item| item.node_id == node_id)
+            .unwrap_or_else(|| panic!("{node_id} is a row of the tree"));
+        app.source_state.select_row(row);
+        render_to_text(220, 40, |frame| render(frame, app))
+    }
+    fn text<'a>(entry: &'a serde_json::Value, field: &str) -> &'a str {
+        entry[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{field} in {entry}"))
+    }
+
+    let document: serde_json::Value =
+        serde_json::from_str(crate::tui::test_support::DEMO_NEW).expect("the demo is JSON");
+    assert!(
+        document["metadata"]["component"].is_object(),
+        "the demo names its main component"
+    );
+    let components = document["components"].as_array().expect("components");
+    assert!(components.len() >= 3);
+
+    for (index, component) in components.iter().enumerate() {
+        let label = format!("{}@{}", text(component, "name"), text(component, "version"));
+        let mut app = demo_view_app(ViewTab::Source);
+        let node_id = format!("root.components.[{index}]");
+        let map = map_panel(&select(&mut app, &node_id));
+        assert!(
+            map.contains(&format!("components > {label}")),
+            "the path of {node_id} names {label}:\n{map}"
+        );
+        assert!(
+            map.contains(&format!(" {label} (")),
+            "the map describes {label} at {node_id}:\n{map}"
+        );
+
+        // A field of the entry is the same entry.
+        let map = map_panel(&select(&mut app, &format!("{node_id}.name")));
+        assert!(
+            map.contains(&format!(" {label} (")),
+            "{node_id}.name:\n{map}"
+        );
+
+        // A number further down the path is not a component's: the first
+        // license of this component was labelled as the first component.
+        let map = map_panel(&select(&mut app, &format!("{node_id}.licenses.[0]")));
+        assert!(
+            map.contains(&format!("components > {label} > licenses > [0]")),
+            "{node_id}.licenses.[0]:\n{map}"
+        );
+
+        // The text view describes the same entry on the same line.
+        select(&mut app, &format!("{node_id}.name"));
+        handle_key_event(&mut app, key(KeyCode::Char('v')));
+        let map = map_panel(&render_to_text(220, 40, |frame| render(frame, &mut app)));
+        assert!(
+            map.contains(&format!(" {label} (")),
+            "{node_id}.name in the text view:\n{map}"
+        );
+        handle_key_event(&mut app, key(KeyCode::Char('v')));
+
+        // Enter on the entry goes to that component.
+        select(&mut app, &node_id);
+        handle_key_event(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.active_tab, ViewTab::Tree, "{node_id}");
+        let crumb = app.navigation_ctx.breadcrumbs.last().expect("a way back");
+        assert_eq!(crumb.label, label, "{node_id}");
+        let selected = app.selected_component.as_deref().expect("a component");
+        let opened = app
+            .sbom
+            .components
+            .iter()
+            .find(|(id, _)| id.value() == selected)
+            .map(|(_, component)| component.name.as_str());
+        assert_eq!(opened, Some(text(component, "name")), "{node_id}");
+    }
+
+    let vulnerabilities = document["vulnerabilities"]
+        .as_array()
+        .expect("vulnerabilities");
+    assert!(vulnerabilities.len() >= 2);
+    for (index, vulnerability) in vulnerabilities.iter().enumerate() {
+        let id = text(vulnerability, "id");
+        let mut app = demo_view_app(ViewTab::Source);
+        let node_id = format!("root.vulnerabilities.[{index}]");
+        let map = map_panel(&select(&mut app, &node_id));
+        assert!(
+            map.contains(&format!(" {id} (")),
+            "{node_id} is {id}:\n{map}"
+        );
+
+        handle_key_event(&mut app, key(KeyCode::Enter));
+        assert_eq!(app.active_tab, ViewTab::Vulnerabilities, "{node_id}");
+        let crumb = app.navigation_ctx.breadcrumbs.last().expect("a way back");
+        assert_eq!(crumb.label, id, "{node_id}");
+    }
+
+    // A dependency is described by the component its `ref` names, here by
+    // package URL.
+    let dependencies = document["dependencies"].as_array().expect("dependencies");
+    assert!(dependencies.len() >= 3);
+    for (index, dependency) in dependencies.iter().enumerate() {
+        let reference = text(dependency, "ref");
+        let component = components
+            .iter()
+            .find(|component| component["purl"].as_str() == Some(reference))
+            .unwrap_or_else(|| panic!("{reference} is a component of the demo"));
+        let label = format!("{}@{}", text(component, "name"), text(component, "version"));
+        let mut app = demo_view_app(ViewTab::Source);
+        let node_id = format!("root.dependencies.[{index}]");
+        let map = map_panel(&select(&mut app, &node_id));
+        assert!(
+            map.contains(&format!(" {label}")),
+            "{node_id} ({reference}) is {label}:\n{map}"
+        );
+    }
+}
+
+/// The row a search goes to is drawn. The search bar is drawn in the last
+/// row of the panel, and the list used all of the panel's rows: a match
+/// that the list had to scroll down to was put in the last row, under the
+/// bar, and the reader saw the count change and no match.
+#[test]
+fn the_search_bar_does_not_cover_the_selected_match() {
+    fn draw(app: &mut ViewApp) -> String {
+        render_to_text(80, 24, |frame| render(frame, app))
+    }
+    /// The row of the Source panel that has the cursor mark, if one is drawn.
+    fn cursor_row(text: &str) -> Option<&str> {
+        text.lines().find(|line| line.starts_with("│>"))
+    }
+
+    let mut app = demo_view_app(ViewTab::Source);
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "type".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let text = draw(&mut app);
+    let count = app.source_state.search_match_count();
+    assert!(
+        count >= 8,
+        "{count} rows of the demo have \"type\":\n{text}"
+    );
+
+    for position in 1..=count {
+        let text = draw(&mut app);
+        assert!(
+            text.contains(&format!("/type ({position}/{count})")),
+            "{text}"
+        );
+        let selected = &app.source_state.cached_flat_items[app.source_state.selected];
+        let row = cursor_row(&text)
+            .unwrap_or_else(|| panic!("match {position} ({}) is drawn:\n{text}", selected.node_id));
+        assert!(
+            row.contains(selected.display_key.as_str()),
+            "the cursor is on {}: {row}",
+            selected.node_id
+        );
+        handle_key_event(&mut app, key(KeyCode::Char('n')));
+    }
+
+    // The text view has the same bar.
+    let mut app = demo_view_app(ViewTab::Source);
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "version".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let count = app.source_state.search_match_count();
+    assert!(count >= 8, "{count} lines of the demo have \"version\"");
+    for position in 1..=count {
+        let text = draw(&mut app);
+        assert!(
+            text.contains(&format!("/version ({position}/{count})")),
+            "{text}"
+        );
+        let line = &app.source_state.raw_lines[app.source_state.selected];
+        assert!(
+            text.contains(line.trim()),
+            "line {} is drawn ({}):\n{text}",
+            app.source_state.selected + 1,
+            line.trim()
+        );
+        handle_key_event(&mut app, key(KeyCode::Char('n')));
+    }
+}
+
+/// A search of the Source tree finds a match inside a closed node: it is
+/// counted, and going to it opens the nodes above it. The search looked
+/// through the rows of the list only. The tree opens with its top level
+/// shown, so a search for a package name said "no matches" until the
+/// reader had opened the right nodes by hand.
+#[test]
+fn a_tree_search_finds_a_match_in_a_closed_node() {
+    fn draw(app: &mut ViewApp) -> String {
+        render_to_text(120, 40, |frame| render(frame, app))
+    }
+    fn type_query(app: &mut ViewApp, query: &str) {
+        handle_key_event(app, key(KeyCode::Char('/')));
+        for c in query.chars() {
+            handle_key_event(app, key(KeyCode::Char(c)));
+        }
+    }
+    fn selected(app: &ViewApp) -> &crate::tui::shared::source::FlatJsonItem {
+        &app.source_state.cached_flat_items[app.source_state.selected]
+    }
+
+    // What the whole tree holds, counted with every node open.
+    let expected = {
+        let mut open = demo_view_app(ViewTab::Source);
+        open.source_state.expand_all();
+        open.source_state.ensure_flat_cache();
+        open.source_state
+            .cached_flat_items
+            .iter()
+            .filter(|item| source_row_has(item, "lodash"))
+            .count()
+    };
+    assert!(expected >= 3, "{expected} rows of the demo have lodash");
+
+    let mut app = demo_view_app(ViewTab::Source);
+    assert!(
+        !draw(&mut app).contains("lodash"),
+        "the tree opens with its top level only"
+    );
+
+    type_query(&mut app, "lodash");
+    let text = draw(&mut app);
+    assert!(!text.contains("no matches"), "{text}");
+    assert!(text.contains(&format!("(1/{expected})")), "{text}");
+    assert!(
+        source_row_has(selected(&app), "lodash"),
+        "the first match is selected: {}",
+        selected(&app).node_id
+    );
+    assert!(text.contains("lodash"), "and drawn:\n{text}");
+
+    // `n` goes through every match, in the order of the tree, and back to
+    // the first; `N` goes the other way.
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let first = selected(&app).node_id.clone();
+    let mut seen = vec![first.clone()];
+    for position in 2..=expected {
+        handle_key_event(&mut app, key(KeyCode::Char('n')));
+        let text = draw(&mut app);
+        assert!(
+            source_row_has(selected(&app), "lodash"),
+            "match {position} is selected: {}",
+            selected(&app).node_id
+        );
+        assert!(text.contains(&format!("({position}/{expected})")), "{text}");
+        seen.push(selected(&app).node_id.clone());
+    }
+    let mut distinct = seen.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), expected, "each match once: {seen:?}");
+    handle_key_event(&mut app, key(KeyCode::Char('n')));
+    draw(&mut app);
+    assert_eq!(selected(&app).node_id, first, "after the last, the first");
+    handle_key_event(&mut app, key(KeyCode::Char('N')));
+    draw(&mut app);
+    assert_eq!(&selected(&app).node_id, seen.last().unwrap());
+
+    // With the tree closed again the matches are still counted, and `n`
+    // opens the way to the next one.
+    app.source_state.collapse_all();
+    let text = draw(&mut app);
+    assert!(text.contains(&format!("({expected}/{expected})")), "{text}");
+    handle_key_event(&mut app, key(KeyCode::Char('n')));
+    let text = draw(&mut app);
+    assert_eq!(selected(&app).node_id, first);
+    assert!(text.contains(&format!("(1/{expected})")), "{text}");
+
+    // The same with a pattern.
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    app.source_state.collapse_all();
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+    );
+    for c in "lod.sh".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    let text = draw(&mut app);
+    assert!(text.contains(&format!("(1/{expected})")), "{text}");
+    assert!(source_row_has(selected(&app), "lodash"));
+
+    // And a text that is nowhere in the document.
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    type_query(&mut app, "no-such-package");
+    assert!(draw(&mut app).contains("no matches"));
+
+    // The text view has lines, not rows of the tree: a switch of view runs
+    // the query again there, and does not move the cursor.
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    type_query(&mut app, "lodash");
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    draw(&mut app);
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    let line = app.source_state.selected;
+    let text = draw(&mut app);
+    assert_eq!(app.source_state.selected, line);
+    let lines: Vec<usize> = app
+        .source_state
+        .raw_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.to_lowercase().contains("lodash"))
+        .map(|(number, _)| number)
+        .collect();
+    assert_eq!(app.source_state.search_matches, lines);
+    assert!(text.contains(&format!("/{})", lines.len())), "{text}");
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    let text = draw(&mut app);
+    assert!(text.contains(&format!("/{expected})")), "{text}");
+    for &row in &app.source_state.search_matches {
+        assert!(source_row_has(
+            &app.source_state.cached_flat_items[row],
+            "lodash"
+        ));
+    }
+}
+
+/// The tree of an XML document names a node by the element names on the way
+/// to it, so two `<component>` elements go by one name. A search tells its
+/// matches apart by where they are in the tree, not by that name: each one
+/// is counted and gone to.
+#[test]
+fn a_tree_search_of_an_xml_document_goes_to_each_match() {
+    const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" version="1">
+  <components>
+    <component type="library"><name>alpha-lib</name><version>1.0.0</version></component>
+    <component type="library"><name>beta-lib</name><version>2.0.0</version></component>
+    <component type="library"><name>gamma-lib</name><version>3.0.0</version></component>
+  </components>
+</bom>"#;
+    pin_theme();
+    let sbom = crate::parsers::parse_sbom_str(XML).expect("the document parses");
+    let mut app = ViewApp::new(sbom, XML, crate::model::BomProfile::Sbom);
+    app.active_tab = ViewTab::Source;
+    render_to_text(120, 40, |frame| render(frame, &mut app));
+    app.source_state.collapse_all();
+
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "-lib".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    let mut found = Vec::new();
+    for position in 1..=3 {
+        let text = render_to_text(120, 40, |frame| render(frame, &mut app));
+        assert!(text.contains(&format!("({position}/3)")), "{text}");
+        let state = &app.source_state;
+        assert!(state.is_current_search_row(state.selected));
+        found.push(
+            state.cached_flat_items[state.selected]
+                .value_preview
+                .clone(),
+        );
+        handle_key_event(&mut app, key(KeyCode::Char('n')));
+    }
+    assert_eq!(found, ["\"alpha-lib\"", "\"beta-lib\"", "\"gamma-lib\""]);
+}
+
+#[test]
+fn utf8_hashes_and_control_chars_render_without_panicking() {
+    use crate::model::{
+        BomProfile, Component, DependencyEdge, DependencyType, DocumentMetadata, Hash,
+        HashAlgorithm, NormalizedSbom,
+    };
+    use crate::tui::app_states::SourceViewMode;
+    use crate::tui::view::app::{ComponentDetailTab, FocusPanel};
+
+    let mut sbom = NormalizedSbom::new(DocumentMetadata::default());
+    let mut root = Component::new("root\x1b[31mAPP\x1b[0m".to_string(), "root-ref".to_string());
+    root.version = Some("1.0.0".to_string());
+    let root_id = root.canonical_id.clone();
+    sbom.add_component(root);
+
+    let mut comp = Component::new(
+        "evil\x1b[31mRED\x1b[0m\t🔥中文".to_string(),
+        "comp-ref".to_string(),
+    );
+    comp.version = Some("2.0.0".to_string());
+    // Byte indices 8 and 16 both fall inside 4-byte '🔥' characters.
+    comp.hashes.push(Hash::new(
+        HashAlgorithm::Sha256,
+        "a🔥🔥🔥🔥🔥🔥🔥🔥".to_string(),
+    ));
+    let comp_id = comp.canonical_id.clone();
+    sbom.add_component(comp);
+    sbom.add_edge(DependencyEdge::new(
+        root_id,
+        comp_id.clone(),
+        DependencyType::DependsOn,
+    ));
+
+    let raw = "{\n\t\"bomFormat\": \"CycloneDX\",\n\t\"components\": [{\"name\": \"evil\x1b[31mRED\x1b[0m\x07\r\n\"}]\n}";
+    let mut app = ViewApp::new(sbom, raw, BomProfile::Sbom);
+    app.selected_component = Some(comp_id.value().to_string());
+    app.component_tab = ComponentDetailTab::Identifiers;
+    app.focus_panel = FocusPanel::Right;
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30))
+        .expect("TestBackend terminal");
+
+    // Tree detail (Identifiers tab) — previously panicked on UTF-8 hash slice.
+    app.active_tab = ViewTab::Tree;
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("Tree Identifiers with UTF-8 hash renders");
+
+    // Dependencies tab (tree + detail) — previously panicked on `&hash.value[..8]`
+    // and raw control characters in `cell.set_char`.
+    app.active_tab = ViewTab::Dependencies;
+    app.dependency_state.selected = 1;
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("Dependencies with UTF-8 hash and control chars renders");
+
+    // Source tab in both Tree and Raw modes — previously panicked in
+    // `ratatui_core::buffer::cell_width` on embedded control chars.
+    app.active_tab = ViewTab::Source;
+    app.source_state.expand_all();
+    app.source_state.view_mode = SourceViewMode::Tree;
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("Source Tree with control chars renders");
+    app.source_state.view_mode = SourceViewMode::Raw;
+    terminal
+        .draw(|frame| render(frame, &mut app))
+        .expect("Source Raw with control chars renders");
+}
+
+/// Pins: Pressing `e` -> format on CBOM `PqcCompliance` routes to CNSA 2.0 +
+/// NIST PQC compliance export (matching the tab's "press e to export" prompt)
+/// instead of falling back to generic SBOM export.
+#[test]
+fn view_cbom_pqc_compliance_export_includes_cnsa2_and_nist_pqc() {
+    use crate::tui::export::ExportFormat;
+
+    let mut app = cbom_view_app(ViewTab::PqcCompliance);
+    let dir = tempfile::tempdir().expect("tempdir");
+    app.export_template = Some(format!("{}/pqc_out", dir.path().display()));
+
+    app.export_pqc_compliance(ExportFormat::Json);
+    let out_path = dir.path().join("pqc_out.json");
+    let json = std::fs::read_to_string(&out_path).expect("pqc export json written");
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&json).expect("valid compliance JSON");
+    assert_eq!(parsed_json.as_array().map(Vec::len), Some(2));
+    assert!(
+        json.contains("\"Cnsa2\"") && json.contains("\"NistPqc\""),
+        "PQC export must contain both Cnsa2 and NistPqc results:\n{json}"
+    );
+
+    // SARIF multi-standard export must combine runs cleanly (not error).
+    app.export_pqc_compliance(ExportFormat::Sarif);
+    let sarif_path = dir.path().join("pqc_out.sarif.json");
+    let sarif = std::fs::read_to_string(&sarif_path).expect("pqc export sarif written");
+    let parsed: serde_json::Value = serde_json::from_str(&sarif).expect("valid SARIF JSON");
+    assert_eq!(
+        parsed["runs"].as_array().map(Vec::len),
+        Some(2),
+        "SARIF must contain 2 runs (CNSA 2.0 + NIST PQC)"
+    );
+}
+
+/// Pins: `ViewApp` Models yank includes mistyped model-card carriers (non-ML
+/// components carrying `ml_model`) in the same order `render_models` paints.
+#[test]
+fn view_models_yank_includes_mistyped_carrier() {
+    use crate::model::{BomProfile, Component, ComponentType, MlModelInfo, NormalizedSbom};
+
+    let mut sbom = NormalizedSbom::default();
+    let mut typed = Component::new("alpha-model".to_string(), "m1".to_string());
+    typed.component_type = ComponentType::MachineLearningModel;
+    sbom.add_component(typed);
+
+    let mut mistyped = Component::new("beta-carrier".to_string(), "m2".to_string());
+    mistyped.component_type = ComponentType::Library;
+    mistyped.ml_model = Some(Box::new(MlModelInfo::default()));
+    sbom.add_component(mistyped);
+
+    let mut app = ViewApp::new(sbom, "{}", BomProfile::AiBom);
+    app.active_tab = ViewTab::Models;
+    app.models_selected = 1;
+    assert_eq!(
+        get_yank_text(&app).as_deref(),
+        Some("beta-carrier"),
+        "yank on mistyped carrier row must copy its name, not clamp to typed models"
+    );
+}
+
+/// Pins: Global search Enter on a CBOM routes to the matching CBOM tab
+/// (`Algorithms`/`Certificates`/`Keys`/`Protocols`) instead of stranding the
+/// user on the SBOM-only `ViewTab::Tree`.
+#[test]
+fn view_search_jump_respects_cbom_profile() {
+    let mut app = cbom_view_app(ViewTab::Overview);
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "ML-KEM".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    assert!(
+        !app.search_state.results.is_empty(),
+        "CBOM search must find ML-KEM algorithm"
+    );
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(
+        app.active_tab,
+        ViewTab::Algorithms,
+        "CBOM search jump must land on Algorithms, not hidden Tree tab"
+    );
+}
+
+/// Pins: `ViewApp` `?` help overlay surfaces tab-specific shortcuts, `g` jumps
+/// to first item on non-grouping tabs (matching `G`), and `J`/`K` scroll detail
+/// panes on Tree as well as Models/Datasets.
+#[test]
+fn view_help_shows_tab_shortcuts_and_g_and_jk_work_consistently() {
+    // 1. CBOM Algorithms: `?` renders "This Tab" shortcuts, G -> g jumps last -> first.
+    let mut cbom = cbom_view_app(ViewTab::Algorithms);
+    handle_key_event(&mut cbom, key(KeyCode::Char('?')));
+    let help_text = render_to_text(120, 40, |frame| {
+        render(frame, &mut cbom);
+    });
+    assert!(
+        help_text.contains("This Tab") && help_text.contains("Cycle sort"),
+        "help overlay must include per-tab shortcuts for Algorithms:\n{help_text}"
+    );
+    handle_key_event(&mut cbom, key(KeyCode::Esc));
+
+    handle_key_event(&mut cbom, key(KeyCode::Char('G')));
+    assert!(cbom.algorithms_selected > 0);
+    handle_key_event(&mut cbom, key(KeyCode::Char('g')));
+    assert_eq!(
+        cbom.algorithms_selected, 0,
+        "'g' must jump to first item on Algorithms"
+    );
+
+    // 2. Tree tab: J/K scroll component_detail_scroll.
+    let mut sbom = demo_view_app(ViewTab::Tree);
+    handle_key_event(&mut sbom, key(KeyCode::Char('J')));
+    assert_eq!(sbom.component_detail_scroll, 1);
+    handle_key_event(&mut sbom, key(KeyCode::Char('K')));
+    assert_eq!(sbom.component_detail_scroll, 0);
+}
+
+/// Pins: `ViewApp` status bar displays `Filtered: -N/M` when CLI display
+/// filters removed components from `sbom`.
+#[test]
+fn view_status_bar_surfaces_cli_filtered_badge() {
+    let mut app = demo_view_app(ViewTab::Overview);
+    let mut whole = app.sbom.clone();
+    whole.add_component(crate::model::Component::new(
+        "extra-filtered-pkg".to_string(),
+        "extra-1".to_string(),
+    ));
+    app.unfiltered_sbom = Some(whole);
+
+    let text = render_to_text(120, 40, |frame| {
+        render(frame, &mut app);
+    });
+    assert!(
+        text.contains("Filtered: -1/"),
+        "status bar must surface active CLI display filter:\n{text}"
+    );
+}
+
+/// Pins: `ViewApp` mouse clicks select CBOM/AI-BOM list rows only inside the
+/// left pane, wheel over right detail pane scrolls details, and wheel with Help
+/// open scrolls the help modal instead of leaking to tabs behind it.
+#[test]
+fn view_mouse_respects_panes_overlays_and_cbom_rows() {
+    use crate::tui::view::events::handle_mouse_event;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // CBOM Algorithms: left-pane click selects row; right-pane click does not.
+    let mut cbom = cbom_view_app(ViewTab::Algorithms);
+    let _ = render_to_text(120, 40, |frame| {
+        render(frame, &mut cbom);
+    });
+    assert_eq!(cbom.algorithms_selected, 0);
+    handle_mouse_event(
+        &mut cbom,
+        mouse(MouseEventKind::Down(MouseButton::Left), 20, 6),
+    );
+    assert!(
+        cbom.algorithms_selected > 0,
+        "left-pane click must select clicked algorithm row"
+    );
+    let sel_after_left = cbom.algorithms_selected;
+    handle_mouse_event(
+        &mut cbom,
+        mouse(MouseEventKind::Down(MouseButton::Left), 95, 5),
+    );
+    assert_eq!(
+        cbom.algorithms_selected, sel_after_left,
+        "right-pane click must not mutate left list selection"
+    );
+
+    // Tree: wheel over right pane scrolls detail; wheel with Help open scrolls help.
+    let mut sbom = demo_view_app(ViewTab::Tree);
+    let _ = render_to_text(120, 40, |frame| {
+        render(frame, &mut sbom);
+    });
+    let tree_sel = sbom.tree_state.selected;
+    handle_mouse_event(&mut sbom, mouse(MouseEventKind::ScrollDown, 95, 10));
+    assert!(sbom.component_detail_scroll > 0);
+    assert_eq!(sbom.tree_state.selected, tree_sel);
+
+    sbom.show_help = true;
+    let _ = render_to_text(120, 30, |frame| {
+        render(frame, &mut sbom);
+    });
+    let detail_before = sbom.component_detail_scroll;
+    handle_mouse_event(&mut sbom, mouse(MouseEventKind::ScrollDown, 95, 10));
+    assert!(sbom.help_scroll > 0);
+    assert_eq!(sbom.component_detail_scroll, detail_before);
+}
+
+/// Pins: `ViewApp` defaults Compliance standard by BOM profile (CNSA 2.0 for
+/// CBOM, EU AI Act for AI-BOM) and updates both compliance default and
+/// `quality_state.total_recommendations` when cycling profile via `'P'`.
+#[test]
+fn view_profile_defaults_compliance_standard_and_resyncs_on_p_switch() {
+    use crate::quality::ComplianceLevel;
+
+    let stds = ComplianceLevel::all();
+    let cbom = cbom_view_app(ViewTab::Overview);
+    assert_eq!(
+        stds[cbom.compliance_state.selected_standard],
+        ComplianceLevel::Cnsa2,
+        "CBOM ViewApp must default Compliance to CNSA 2.0"
+    );
+
+    let mut aibom = aibom_view_app(ViewTab::Overview);
+    assert_eq!(
+        stds[aibom.compliance_state.selected_standard],
+        ComplianceLevel::EuAiAct,
+        "AI-BOM ViewApp must default Compliance to EU AI Act"
+    );
+
+    // Cycle profile via 'P': AiBom -> Sbom -> Cbom.
+    handle_key_event(&mut aibom, key(KeyCode::Char('P')));
+    assert_eq!(aibom.bom_profile, crate::model::BomProfile::Sbom);
+    assert_eq!(
+        aibom.quality_state.total_recommendations,
+        aibom.quality_report.recommendations.len()
+    );
+    handle_key_event(&mut aibom, key(KeyCode::Char('P')));
+    assert_eq!(aibom.bom_profile, crate::model::BomProfile::Cbom);
+    assert_eq!(
+        stds[aibom.compliance_state.selected_standard],
+        ComplianceLevel::Cnsa2,
+        "switching to CBOM via 'P' must default Compliance to CNSA 2.0"
+    );
+    assert_eq!(
+        aibom.quality_state.total_recommendations,
+        aibom.quality_report.recommendations.len()
+    );
+}
+
+#[test]
+fn aibom_overview_models_datasets_parity_for_mistyped_carriers_and_nested_datasets() {
+    use crate::model::{
+        BomProfile, Component, ComponentType, DatasetInfo, DependencyEdge, DependencyType, Hash,
+        HashAlgorithm, LicenseExpression, MlModelInfo, NormalizedSbom, Organization,
+        VulnerabilityRef,
+    };
+
+    pin_theme();
+    let mut sbom = NormalizedSbom::default();
+
+    let mut mistyped_model = Component::new("hidden-llm".to_string(), "m-1".to_string())
+        .with_version("2.0.0".to_string())
+        .with_purl("pkg:huggingface/acme/hidden-llm@2.0.0".to_string());
+    mistyped_model.component_type = ComponentType::Library;
+    mistyped_model.supplier = Some(Organization::new("Acme AI".to_string()));
+    mistyped_model
+        .licenses
+        .add_declared(LicenseExpression::new("Apache-2.0".to_string()));
+    mistyped_model.hashes.push(Hash::new(
+        HashAlgorithm::Sha256,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+    ));
+    mistyped_model.vulnerabilities.push(VulnerabilityRef::new(
+        "CVE-2026-0001".to_string(),
+        crate::model::VulnerabilitySource::Osv,
+    ));
+    mistyped_model.ml_model = Some(Box::new(MlModelInfo {
+        architecture_family: Some("transformer".to_string()),
+        ..Default::default()
+    }));
+    let model_id = mistyped_model.canonical_id.clone();
+    sbom.add_component(mistyped_model);
+
+    let mut mistyped_ds =
+        Component::new("corpus-v1".to_string(), "d-1".to_string()).with_version("1.0".to_string());
+    mistyped_ds.component_type = ComponentType::Library;
+    mistyped_ds.supplier = Some(Organization::new("Data Org".to_string()));
+    mistyped_ds.hashes.push(Hash::new(
+        HashAlgorithm::Sha256,
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+    ));
+    mistyped_ds.dataset = Some(DatasetInfo {
+        sensitivity_classifications: vec!["none".to_string()],
+        confidentiality_level: Some("clear".to_string()),
+        preprocessing: vec!["tokenized".to_string()],
+        anonymization: vec!["pii-scrubbed".to_string()],
+        ..Default::default()
+    });
+    let ds_id = mistyped_ds.canonical_id.clone();
+    sbom.add_component(mistyped_ds);
+    sbom.add_edge(DependencyEdge::new(
+        model_id,
+        ds_id,
+        DependencyType::Contains,
+    ));
+
+    let mut app = ViewApp::new(sbom, "", BomProfile::AiBom);
+    assert_eq!(app.ml_model_count(), 1);
+    assert_eq!(app.dataset_count(), 1);
+
+    // Overview lists both mistyped model and mistyped dataset with [typed: library].
+    app.active_tab = ViewTab::Overview;
+    let overview = render_to_text(120, 40, |frame| render(frame, &mut app));
+    assert!(
+        overview.contains("Models: 1") && overview.contains("hidden-llm"),
+        "Overview must include mistyped models:\n{overview}"
+    );
+    assert!(
+        overview.contains("Datasets: 1") && overview.contains("corpus-v1"),
+        "Overview must include mistyped datasets:\n{overview}"
+    );
+    assert!(
+        overview.contains("[typed: library]"),
+        "Overview must badge mistyped AI carriers:\n{overview}"
+    );
+
+    // Models tab renders Supplier, License, Hashes, Vulnerabilities, and Nested Datasets.
+    app.active_tab = ViewTab::Models;
+    let models = render_to_text(120, 40, |frame| render(frame, &mut app));
+    for needle in [
+        "Supplier: Acme AI",
+        "License: Apache-2.0",
+        "Hashes: SHA-256: 0123456789abcd...",
+        "Vulnerabilities (1): CVE-2026-0001",
+        "Nested Datasets (1):",
+        "corpus-v1",
+    ] {
+        assert!(
+            models.contains(needle),
+            "Models detail missing {needle:?}:\n{models}"
+        );
+    }
+
+    // Datasets tab renders Version, Supplier, Hashes, Preprocessing, Anonymization.
+    app.active_tab = ViewTab::Datasets;
+    let datasets = render_to_text(120, 40, |frame| render(frame, &mut app));
+    for needle in [
+        "Version: 1.0",
+        "Supplier: Data Org",
+        "Hashes: SHA-256: fedcba98765432...",
+        "Preprocessing: tokenized",
+        "Anonymization: pii-scrubbed",
+    ] {
+        assert!(
+            datasets.contains(needle),
+            "Datasets detail missing {needle:?}:\n{datasets}"
+        );
+    }
+
+    // Benign sensitivity ("none") and confidentiality ("clear") must NOT use critical red.
+    let benign_lines = crate::tui::shared::components::render_ml_dataset_lines(
+        None,
+        Some(&DatasetInfo {
+            sensitivity_classifications: vec!["none".to_string()],
+            confidentiality_level: Some("clear".to_string()),
+            ..Default::default()
+        }),
+        80,
+    );
+    let scheme = crate::tui::theme::colors();
+    let sens_span = benign_lines
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .find(|s| s.content.as_ref() == "none")
+        .expect("sensitivity span");
+    assert_ne!(
+        sens_span.style.fg,
+        Some(scheme.critical),
+        "benign sensitivity must not render in critical red"
+    );
+    let conf_span = benign_lines
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .find(|s| s.content.as_ref() == "clear")
+        .expect("confidentiality span");
+    assert_ne!(
+        conf_span.style.fg,
+        Some(scheme.critical),
+        "benign confidentiality must not render in critical red"
+    );
+}
+
+#[test]
+fn aibom_multi_model_ai_readiness_and_search_navigation() {
+    use crate::model::{
+        BomProfile, Component, ComponentType, FairnessAssessment, MlModelInfo, NormalizedSbom,
+        VulnerabilityRef, VulnerabilitySource,
+    };
+    use crate::quality::ScoringProfile;
+
+    pin_theme();
+    let mut sbom = NormalizedSbom::default();
+    for (name, has_fairness, has_vuln) in
+        [("model-alpha", true, false), ("model-beta", false, true)]
+    {
+        let mut c =
+            Component::new(name.to_string(), name.to_string()).with_version("1.0.0".to_string());
+        c.component_type = ComponentType::MachineLearningModel;
+        c.ml_model = Some(Box::new(MlModelInfo {
+            architecture_family: Some("transformer".to_string()),
+            model_card_url: Some(format!("https://example.test/{name}")),
+            fairness: if has_fairness {
+                vec![FairnessAssessment {
+                    group_at_risk: Some("general".to_string()),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        }));
+        if has_vuln {
+            c.vulnerabilities.push(VulnerabilityRef::new(
+                "CVE-2026-9999".to_string(),
+                VulnerabilitySource::Osv,
+            ));
+        }
+        sbom.add_component(c);
+    }
+
+    let mut app = ViewApp::new(sbom, "", BomProfile::AiBom);
+    app.active_tab = ViewTab::AiReadiness;
+
+    // Multi-model partial pass renders "1/2" and pinpoints the missing model at 120x40.
+    let wide = render_to_text(120, 40, |frame| render(frame, &mut app));
+    assert!(
+        wide.contains("1/2") && wide.contains("missing: model-beta"),
+        "wide AI-Readiness must surface 1/2 partial pass and failing model:\n{wide}"
+    );
+    // And renders cleanly without panic at 80x24; scrolling to AI-005 surfaces
+    // the partial pass ratio even on the compact 4-column table.
+    let _compact_top = render_to_text(80, 24, |frame| render(frame, &mut app));
+    app.ai_readiness_scroll = 4; // AI-005 (0-indexed)
+    let compact = render_to_text(80, 24, |frame| render(frame, &mut app));
+    assert!(
+        compact.contains("AI-005") && compact.contains("1/2"),
+        "80x24 AI-Readiness must surface partial pass ratio for AI-005:\n{compact}"
+    );
+    app.ai_readiness_scroll = 0;
+
+    // Global search for a model stays in AI-BOM mode and opens Models tab on that model.
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for ch in "model-beta".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(app.bom_profile, BomProfile::AiBom);
+    assert_eq!(app.active_tab, ViewTab::Models);
+    assert_eq!(app.models_selected, 1);
+
+    // Global search for a vulnerability switches to SBOM mode and re-scores quality_report.
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for ch in "CVE-2026-9999".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(ch)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert_eq!(app.bom_profile, BomProfile::Sbom);
+    assert_eq!(app.active_tab, ViewTab::Vulnerabilities);
+    assert_eq!(app.quality_report.profile, ScoringProfile::Standard);
 }

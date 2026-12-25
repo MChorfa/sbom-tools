@@ -11,7 +11,7 @@
 //! ## Key Features
 //!
 //! - **Multi-Format Parsing**: Ingests CycloneDX 1.4–1.7 (JSON, XML) and SPDX 2.2–2.3
-//!   (JSON, tag-value, RDF/XML) and SPDX 3.0 (JSON-LD), with automatic format detection.
+//!   (JSON, tag-value) and SPDX 3.0 (JSON-LD), with automatic format detection.
 //! - **Intelligent Diffing**: Performs semantic diffs between two SBOMs to identify changes
 //!   in components, dependencies, licenses, and vulnerabilities.
 //! - **Data Enrichment**: Augments SBOMs with external data, including:
@@ -189,37 +189,21 @@
 //! ## Feature Flags
 //!
 //! `sbom-tools` uses feature flags to manage optional functionality and dependencies.
+//! All three below are on by default; a library that needs only parsing,
+//! diffing, scoring and reports can turn them off (`default-features = false`).
 //! - `enrichment`: Enables all data enrichment modules, such as OSV and EOL lookups.
 //!   This adds network dependencies like `reqwest`.
+//! - `tui`: The interactive terminal UI (the `tui` module), with `ratatui` and `crossterm`.
+//! - `cli`: The command functions (the `cli` module) and the watch loop, with the argument
+//!   parser `clap`. The enums that are command-line values implement
+//!   `clap::ValueEnum` only with this feature; without it their names are read
+//!   through [`utils::NamedValue`]. The binary needs this feature.
+//! - `ffi`: The C ABI (the `ffi` module). Off by default.
 //!
 //! ## Command-Line Interface (CLI)
 //!
 //! This documentation is for the `sbom-tools` library crate. If you are looking for the
 //! command-line tool, please refer to the project's README or install it via `cargo install sbom-tools`.
-
-// Lint to discourage unwrap() in production code - prefer explicit error handling
-#![warn(clippy::unwrap_used)]
-// Pedantic lints: allow categories that are design choices for this codebase
-#![allow(
-    // Cast safety: usize↔f64/f32/u16/i32 casts are pervasive in TUI layout math
-    // and statistical calculations — all values are bounded in practice
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap,
-    // Doc completeness: # Errors / # Panics sections are aspirational for 78+15 fns
-    clippy::missing_errors_doc,
-    clippy::missing_panics_doc,
-    // TUI render functions are inherently long — splitting hurts readability
-    clippy::too_many_lines,
-    // State structs legitimately use many bools for toggle flags
-    clippy::struct_excessive_bools,
-    clippy::fn_params_excessive_bools,
-    // self is kept for API consistency / future use across trait-like impls
-    clippy::unused_self,
-    // Variable names like `min`/`mid` or `old`/`new` are clear in context
-    clippy::similar_names
-)]
 
 #[cfg(feature = "cli")]
 pub mod cli;

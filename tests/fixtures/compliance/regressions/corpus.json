@@ -990,13 +990,19 @@
       "id": "v7-tls13-codepoints",
       "review_id": "V7",
       "fixture": "v7-tls13-codepoints.cdx.json",
-      "note": "The same algorithms given by IANA codepoint: groups 514 (MLKEM1024, decimal) and 0x11ED (SecP384r1MLKEM1024, hex), signature scheme 0x0906 (mldsa87). Each resolves through the IANA registry and passes both profiles; an unresolved codepoint would be unverifiable.",
+      "note": "The same algorithms given by IANA codepoint: groups 514 (MLKEM1024, decimal) and 0x11ED (SecP384r1MLKEM1024, hex), signature scheme 0x0906 (mldsa87). Each resolves through the IANA registry, so none is unverifiable; an unresolved codepoint would be. NIST PQC passes all three. CNSA 2.0 fails the suite under PROTO-002 on SecP384r1MLKEM1024, which NIAP TD1069 lists as a non-CNSA compliant TLS group.",
       "checks": [
         {
           "standard": "cnsa2",
           "expect": {
-            "compliant": true,
-            "errors": 0,
+            "compliant": false,
+            "errors": 1,
+            "rules_present": [
+              {
+                "rule": "SBOM-CNSA2-PROTO-002",
+                "severity": "error"
+              }
+            ],
             "rules_absent": [
               "SBOM-CNSA2-PROTO-UNKNOWN"
             ]
@@ -1187,13 +1193,19 @@
       "id": "v8-tls-secp384r1mlkem1024",
       "review_id": "V8",
       "fixture": "v8-tls-secp384r1mlkem1024.cdx.json",
-      "note": "SecP384r1MLKEM1024 pairs ML-KEM-1024 with ECDH P-384 and passes both profiles as an algorithm. NSA's CNSA 2.0 TLS profile negotiates ML-KEM-1024 alone; protocol-profile conformance is not judged here.",
+      "note": "SecP384r1MLKEM1024 pairs ML-KEM-1024 with ECDH P-384, as an algorithm asset a TLS 1.3 protocol references. NIST PQC passes it on its ML-KEM-1024 part. CNSA 2.0 keeps the algorithm asset on the hybrid rule and fails the TLS protocol under PROTO-002: NIAP TD1069 lists SecP384r1MLKEM1024 as a non-CNSA compliant TLS group, however the SBOM states it.",
       "checks": [
         {
           "standard": "cnsa2",
           "expect": {
-            "compliant": true,
-            "errors": 0
+            "compliant": false,
+            "errors": 1,
+            "rules_present": [
+              {
+                "rule": "SBOM-CNSA2-PROTO-002",
+                "severity": "error"
+              }
+            ]
           }
         },
         {
@@ -1278,7 +1290,7 @@
       "id": "v8-hybrid-unknown-pq",
       "review_id": "V8",
       "fixture": "v8-hybrid-unknown-pq.cdx.json",
-      "note": "Hybrids whose post-quantum part is not recognized — sntrup761x25519-sha512 (RFC 9941) and an IKEv2 additional key exchange in a private-use group — are judged by that part: NIST PQC warns that it cannot verify them instead of failing X25519 or P-384 as quantum-vulnerable. CNSA 2.0 fails the first on X25519 and cannot verify the second.",
+      "note": "Hybrids whose post-quantum part is no NIST algorithm — sntrup761x25519-sha512 (RFC 9941), whose part is known and not standardized by NIST, and an IKEv2 additional key exchange in a private-use group, whose part is not recognized — are judged by that part: NIST PQC warns on the first as not a NIST standard and that it cannot verify the second, instead of failing X25519 or P-384 as quantum-vulnerable. CNSA 2.0 fails the first on both parts and cannot verify the second.",
       "checks": [
         {
           "standard": "pqc",
@@ -1286,7 +1298,7 @@
             "errors": 0,
             "rules_present": [
               {
-                "rule": "SBOM-PQC-ALG-UNKNOWN",
+                "rule": "SBOM-PQC-ALG-DRAFT",
                 "severity": "warning"
               },
               {
@@ -1914,6 +1926,24 @@
           "standard": "cisa-2026",
           "expect": {
             "errors": 6
+          }
+        }
+      ]
+    },
+    {
+      "id": "i492-spdx3-distribution-artifact",
+      "review_id": "I492",
+      "fixture": "i492-spdx3-distribution-artifact.spdx3.json",
+      "note": "An SPDX 3.0.1 package whose SHA-512 is on the software_File it links to by hasDistributionArtifact, where BSI TR-03183-2 v2.1.0 §8.2 maps the hash of the deployable component. The relationship was kept untyped and the check read the package's own verifiedUsing only, so the mapped shape got the missing-hash warning (issue #492).",
+      "checks": [
+        {
+          "standard": "bsi",
+          "expect": {
+            "rules_absent": [
+              "SBOM-BSI-TR-03183-2-5-4",
+              "SBOM-BSI-TR-03183-2-5-4-MISSING",
+              "SBOM-BSI-TR-03183-2-5-4-LOCATION"
+            ]
           }
         }
       ]

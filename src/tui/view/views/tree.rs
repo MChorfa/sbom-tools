@@ -10,26 +10,15 @@ use ratatui::{
 };
 
 pub fn render_tree(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
-    // Split into tree (left) and detail (right) panels
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(area);
-
-    render_tree_panel(frame, chunks[0], app);
-    render_detail_panel(frame, chunks[1], app);
-}
-
-fn render_tree_panel(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
-    let chunks = Layout::default()
+    // Full-width 1-line filter/group bar above the split so both left tree and
+    // right detail boxes align cleanly on the exact same top row.
+    let vertical = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(5)])
+        .constraints([Constraint::Length(1), Constraint::Min(5)])
         .split(area);
 
     // Ensure tree nodes are cached (rebuilds only when group/filter/search change)
     app.ensure_tree_cache();
-
-    let scheme = colors();
 
     let is_filtered =
         !app.tree_search_query.is_empty() || !matches!(app.tree_filter, TreeFilter::All);
@@ -39,8 +28,25 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
         None
     };
 
-    // Filter/group bar (with optional filtered count)
-    render_filter_bar(frame, chunks[0], app, filtered_count);
+    render_filter_bar(frame, vertical[0], app, filtered_count);
+
+    // Split into tree (left) and detail (right) panels
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(vertical[1]);
+
+    render_tree_panel(frame, chunks[0], app, filtered_count);
+    render_detail_panel(frame, chunks[1], app);
+}
+
+fn render_tree_panel(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut ViewApp,
+    filtered_count: Option<usize>,
+) {
+    let scheme = colors();
 
     let border_color = if app.focus_panel == FocusPanel::Left {
         scheme.border_focused
@@ -61,8 +67,8 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
             .title(title)
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color));
-        let inner = block.inner(chunks[1]);
-        frame.render_widget(block, chunks[1]);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
 
         let (message, hint) = if !app.tree_search_query.is_empty() {
             (
@@ -102,7 +108,7 @@ fn render_tree_panel(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
         )
         .search_query(&app.tree_search_query);
 
-    frame.render_stateful_widget(tree, chunks[1], &mut app.tree_state);
+    frame.render_stateful_widget(tree, area, &mut app.tree_state);
 }
 
 fn count_tree_leaves(nodes: &[TreeNode]) -> usize {
@@ -683,7 +689,7 @@ fn render_overview_tab(
 
     // ── ML model / dataset metadata (CycloneDX ML BOM, SPDX 3.0 AI) ──
     lines.extend(crate::tui::shared::components::render_ml_dataset_lines(
-        comp.ml_model.as_ref(),
+        comp.ml_model.as_deref(),
         comp.dataset.as_ref(),
         area.width,
     ));
@@ -784,11 +790,7 @@ fn render_identifiers_tab(
         for hash in &comp.hashes {
             let algo_prefix_len = format!("  {}: ", hash.algorithm).len();
             let max_hash_width = width.saturating_sub(algo_prefix_len + 1);
-            let hash_display = if hash.value.len() > max_hash_width {
-                format!("{}...", &hash.value[..max_hash_width.saturating_sub(3)])
-            } else {
-                hash.value.clone()
-            };
+            let hash_display = truncate_str(&hash.value, max_hash_width);
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("  {}: ", hash.algorithm),
@@ -1302,16 +1304,17 @@ fn render_group_stats_panel(
     ]));
     lines.push(Line::from(""));
 
-    // Collect group components
+    // Collect group components. One pass over the SBOM for the whole group:
+    // a scan per child made a frame take the square of the group's size.
+    let by_id: std::collections::HashMap<&str, &Component> = app
+        .sbom
+        .components
+        .iter()
+        .map(|(id, comp)| (id.value(), comp))
+        .collect();
     let group_comps: Vec<&Component> = child_ids
         .iter()
-        .filter_map(|id| {
-            app.sbom
-                .components
-                .iter()
-                .find(|(cid, _)| cid.value() == id)
-                .map(|(_, c)| c)
-        })
+        .filter_map(|id| by_id.get(id.as_str()).copied())
         .collect();
 
     // Vulnerability breakdown by severity

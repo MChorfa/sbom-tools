@@ -116,18 +116,20 @@ pub(super) const ADVICE_HASH: FormatAdvice = FormatAdvice {
     },
 };
 
-/// SHA-512 component hash (BSI TR-03183-2 §5.2.2 names the algorithm).
+/// SHA-512 hash of the deployable component (BSI TR-03183-2 §5.2.2 names
+/// the algorithm, §8.2 the field: in CycloneDX, a distribution reference; in
+/// SPDX 3, the file a `hasDistributionArtifact` relationship links).
 pub(super) const ADVICE_HASH_SHA512: FormatAdvice = FormatAdvice {
     cyclonedx: FieldAdvice {
-        text: "add a components[].hashes[] entry with alg SHA-512.",
-        field: Some("components[].hashes[]"),
+        text: "add a components[].externalReferences[].hashes[] entry with alg SHA-512 on a reference of type distribution (under metadata.component for the primary component).",
+        field: Some("components[].externalReferences[].hashes[]"),
     },
     spdx2: FieldAdvice {
         text: "add a packages[].checksums[] entry with algorithm SHA512 (PackageChecksum: SHA512: <value>).",
         field: Some("packages[].checksums[]"),
     },
     spdx3: FieldAdvice {
-        text: "add a verifiedUsing[] Hash entry with algorithm sha512.",
+        text: "add a verifiedUsing[] Hash entry with algorithm sha512 to a software_File and link the package to that file by a hasDistributionArtifact Relationship.",
         field: Some("verifiedUsing[]"),
     },
 };
@@ -164,11 +166,11 @@ pub(super) const ADVICE_LICENSING_PROFILE: FormatAdvice = FormatAdvice {
     },
 };
 
-/// Concluded-licence attestation (FSCT §2.2.2.7 aspirational tier); the check runs on SPDX input only.
+/// Concluded-licence attestation (FSCT §2.2.2.7 aspirational tier); the check runs on SPDX and on CycloneDX 1.6 or later.
 pub(super) const ADVICE_LICENSE_CONCLUDED: FormatAdvice = FormatAdvice {
     cyclonedx: FieldAdvice {
-        text: "licenses[].acknowledgement is not read, so the check does not run on CycloneDX input.",
-        field: None,
+        text: "set components[].licenses[].license.acknowledgement to \"concluded\" on the concluded licence (CycloneDX 1.6+).",
+        field: Some("components[].licenses[].license.acknowledgement"),
     },
     spdx2: FieldAdvice {
         text: "record a concluded licence in packages[].licenseConcluded (PackageLicenseConcluded).",
@@ -710,8 +712,8 @@ pub(super) const ADVICE_DYNAMIC_DEPS: FormatAdvice = FormatAdvice {
         field: Some("relationships[]"),
     },
     spdx3: FieldAdvice {
-        text: "hasDynamicLink and hasProvidedDependency relationships are not yet mapped to dynamic dependencies, so SPDX 3.0 input cannot clear this note.",
-        field: None,
+        text: "add a Relationship with relationshipType hasDynamicLink or hasProvidedDependency from the component to the dependency.",
+        field: Some("relationshipType"),
     },
 };
 

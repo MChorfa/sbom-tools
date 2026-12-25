@@ -15,9 +15,12 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use super::super::crypto::{Declared, classical_bits_of, classify_crypto_component};
+use super::super::crypto::{Declared, classical_bits_of, crypto_component_identity};
 use super::{ComponentIx, ComponentView, SbomEvidence};
-use crate::model::{AlgorithmClassification, CryptoProperties, NormalizedSbom};
+use crate::model::{
+    AlgorithmClassification, AlgorithmIdentity, ComponentType, CryptoProperties, DependencyType,
+    IdentityConflict, NormalizedSbom,
+};
 
 /// The crypto facts of an SBOM.
 pub(crate) struct CryptoFacts<'a> {
@@ -25,11 +28,27 @@ pub(crate) struct CryptoFacts<'a> {
     /// components share one, the one the inventory lists last wins, as in
     /// `NormalizedSbomIndex`; an empty format id names nothing.
     bom_refs: HashMap<&'a str, ComponentIx>,
-    /// Per component: the algorithm it names, derived on first read.
-    algorithms: Box<[OnceLock<AlgorithmClassification>]>,
+    /// Per component: the algorithm it names, and the contradiction between
+    /// the fields that name it, derived on first read.
+    algorithms: Box<[OnceLock<AlgorithmIdentity>]>,
     /// Per component: what it declares beside that algorithm, derived on
     /// first read.
     declared: Box<[OnceLock<Declared>]>,
+    /// Per cryptographic asset: the components that implement it, which is
+    /// what CycloneDX `dependencies[].provides` states, in the order of the
+    /// relationships, each once. Empty for every other component.
+    implemented_by: Box<[Vec<ComponentIx>]>,
+    /// Per cryptographic asset: the components that use it (CycloneDX
+    /// `dependencies[].dependsOn`), in the order of the relationships, each
+    /// once. Not another cryptographic asset, whose own findings name what
+    /// it uses, and not the document's primary component, which uses every
+    /// asset of its own CBOM.
+    used_by: Box<[Vec<ComponentIx>]>,
+    /// Per cryptographic asset: the cryptographic assets it uses (CycloneDX
+    /// `dependencies[].dependsOn` between two of them), in the order of the
+    /// relationships, each once. This is how cdxgen says which algorithms a
+    /// protocol runs. Empty for every other component.
+    uses: Box<[Vec<ComponentIx>]>,
 }
 
 impl<'a> CryptoFacts<'a> {
@@ -44,10 +63,51 @@ impl<'a> CryptoFacts<'a> {
             }
         }
         let count = sbom.components.len();
+        let primary = sbom
+            .primary_component_id
+            .as_ref()
+            .and_then(|id| sbom.components.get_index_of(id));
+        let mut implemented_by = vec![Vec::new(); count];
+        let mut used_by = vec![Vec::new(); count];
+        let mut uses = vec![Vec::new(); count];
+        for edge in &sbom.edges {
+            let Some((to, _, asset)) = sbom.components.get_full(&edge.to) else {
+                continue;
+            };
+            if asset.component_type != ComponentType::Cryptographic {
+                continue;
+            }
+            let Some((from, _, source)) = sbom.components.get_full(&edge.from) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            let (list, other) = match edge.relationship {
+                DependencyType::Provides => (&mut implemented_by[to], from),
+                DependencyType::DependsOn | DependencyType::OptionalDependsOn
+                    if source.component_type == ComponentType::Cryptographic =>
+                {
+                    (&mut uses[from], to)
+                }
+                DependencyType::DependsOn | DependencyType::OptionalDependsOn
+                    if Some(from) != primary =>
+                {
+                    (&mut used_by[to], from)
+                }
+                _ => continue,
+            };
+            if !list.contains(&ComponentIx(other)) {
+                list.push(ComponentIx(other));
+            }
+        }
         Self {
             bom_refs,
             algorithms: (0..count).map(|_| OnceLock::new()).collect(),
             declared: (0..count).map(|_| OnceLock::new()).collect(),
+            implemented_by: implemented_by.into_boxed_slice(),
+            used_by: used_by.into_boxed_slice(),
+            uses: uses.into_boxed_slice(),
         }
     }
 }
@@ -67,15 +127,27 @@ impl<'e, 'a> ComponentView<'e, 'a> {
     /// The component's crypto properties, as read: what the CNSA 2.0 and
     /// NIST PQC checks judge of a cryptographic asset.
     pub(crate) fn crypto_properties(&self) -> Option<&'a CryptoProperties> {
-        self.component.crypto_properties.as_ref()
+        self.component.crypto_properties.as_deref()
     }
 
     /// The algorithm the component names: its algorithm properties, OID and
     /// name, classified as the crypto checks classify a crypto asset or the
-    /// target of a crypto reference (see `crypto::classify_crypto_component`).
+    /// target of a crypto reference (see `crypto::crypto_component_identity`).
     pub(crate) fn algorithm(&self) -> &'e AlgorithmClassification {
+        &self.algorithm_identity().classification
+    }
+
+    /// The contradiction between the fields that name the component's
+    /// algorithm, when they name different ones: the family "ML-DSA" on an
+    /// asset named "RSA-2048". [`Self::algorithm`] is then the most severe
+    /// of the readings.
+    pub(crate) fn algorithm_conflict(&self) -> Option<&'e IdentityConflict> {
+        self.algorithm_identity().conflict.as_ref()
+    }
+
+    fn algorithm_identity(&self) -> &'e AlgorithmIdentity {
         self.ev.crypto().algorithms[self.ix.0]
-            .get_or_init(|| classify_crypto_component(self.component))
+            .get_or_init(|| crypto_component_identity(self.component))
     }
 
     /// What the component declares beside its algorithm's identity: its
@@ -88,5 +160,38 @@ impl<'e, 'a> ComponentView<'e, 'a> {
     /// The component's declared classical security level, in bits.
     pub(crate) fn classical_bits(&self) -> Option<u32> {
         classical_bits_of(self.component)
+    }
+
+    /// The components that implement this cryptographic asset: the ones
+    /// whose CycloneDX dependency entry lists it under `provides`.
+    pub(crate) fn implemented_by(&self) -> impl ExactSizeIterator<Item = Self> + use<'e, 'a> {
+        let ev = self.ev;
+        ev.crypto().implemented_by[self.ix.0]
+            .iter()
+            .map(move |&ix| ev.component(ix))
+    }
+
+    /// The cryptographic assets this cryptographic asset uses: the ones its
+    /// CycloneDX dependency entry lists under `dependsOn`.
+    pub(crate) fn uses(&self) -> impl ExactSizeIterator<Item = Self> + use<'e, 'a> {
+        let ev = self.ev;
+        ev.crypto().uses[self.ix.0]
+            .iter()
+            .map(move |&ix| ev.component(ix))
+    }
+
+    /// Whether `bom_ref` names this component.
+    pub(crate) fn is_named_by(&self, bom_ref: &str) -> bool {
+        self.ev.crypto().bom_refs.get(bom_ref) == Some(&self.ix)
+    }
+
+    /// The components that use this cryptographic asset: the ones whose
+    /// CycloneDX dependency entry lists it under `dependsOn`, other than
+    /// cryptographic assets and the document's primary component.
+    pub(crate) fn used_by(&self) -> impl ExactSizeIterator<Item = Self> + use<'e, 'a> {
+        let ev = self.ev;
+        ev.crypto().used_by[self.ix.0]
+            .iter()
+            .map(move |&ix| ev.component(ix))
     }
 }

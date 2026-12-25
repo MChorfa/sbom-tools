@@ -34,12 +34,14 @@
 
 pub mod changes;
 mod cost;
+mod crypto;
 mod engine;
 mod engine_config;
 mod engine_matching;
 mod engine_rules;
 pub mod graph;
 pub mod incremental;
+pub mod lookalikes;
 pub mod multi;
 mod multi_engine;
 mod result;
@@ -52,6 +54,7 @@ pub use incremental::{
     CacheHitType, CacheStats, ChangedSections, DiffCache, DiffCacheConfig, DiffCacheKey,
     IncrementalDiffEngine, IncrementalDiffResult, SectionHashes,
 };
+pub use lookalikes::{Lookalike, find_lookalikes};
 pub use multi::{
     ComparisonResult, ComplianceScoreEntry, ComplianceSnapshot, ComponentEvolution,
     DependencySnapshot, DivergenceType, DivergentComponent, EvolutionSummary,
@@ -67,17 +70,22 @@ pub use multi_engine::MultiDiffEngine;
 pub(crate) use multi_engine::classify_version_strings;
 // TUI multi-dashboard drill-down matches pairwise change entries (whose ids
 // keep the version) against logical variable-component ids.
+pub use crypto::crypto_regressions;
 #[cfg(feature = "tui")]
 pub(crate) use multi_engine::strip_purl_version;
-pub use result::ml_metric_higher_is_better;
 pub use result::{
     CategoryDelta, ChangeSet, ChangeType, ComponentChange, ComponentLicenseChange,
-    ConfidenceInterval, DependencyChange, DependencyChangeType, DependencyGraphChange, DiffResult,
-    DiffSummary, FieldChange, GraphChangeImpact, GraphChangeSummary, GraphChangesByImpact,
-    LicenseChange, LicenseChanges, LicenseConflict, MatchInfo, MatchMetrics, MatchScoreComponent,
-    MetadataChange, MetadataChangeKind, MlRegression, QualityDelta, SlaStatus, VexCoverageSummary,
+    ConfidenceInterval, CryptoRegression, CryptoRegressionKind, DependencyChange,
+    DependencyChangeType, DependencyGraphChange, DiffResult, DiffSummary, FieldChange,
+    GraphChangeImpact, GraphChangeSummary, GraphChangesByImpact, LicenseChange, LicenseChanges,
+    LicenseConflict, MatchInfo, MatchMetrics, MatchScoreComponent, MetadataChange,
+    MetadataChangeKind, MlRegression, QualityDelta, SlaPolicy, SlaStatus, VexCoverageSummary,
     VexStatusChange, VulnerabilityChanges, VulnerabilityDetail,
 };
+// Outside this module only the TUI and the `diff` command need it.
+#[cfg(feature = "tui")]
+pub(crate) use result::ml_metric_pair;
+pub use result::{find_ml_regressions, ml_metric_higher_is_better};
 pub use traits::{
     ChangeComputer, ComponentChangeSet, ComponentMatches, DependencyChangeSet, LicenseChangeSet,
     VulnerabilityChangeSet,

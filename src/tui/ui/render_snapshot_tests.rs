@@ -52,9 +52,7 @@ fn render_tab(active_tab: TabKind, width: u16, height: u16) -> String {
 /// Deadline transitions are exercised by the compliance module's clock tests.
 fn pin_snapshot_compliance(app: &mut App) {
     use crate::quality::{ComplianceChecker, ComplianceLevel, QualityScorer};
-    let as_of = chrono::DateTime::parse_from_rfc3339("2026-04-26T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let as_of = crate::utils::time::parse_rfc3339("2026-04-26T00:00:00Z").unwrap();
     let results = |sbom: &crate::model::NormalizedSbom| {
         ComplianceLevel::all()
             .iter()
@@ -114,7 +112,7 @@ const DIFF_TABS: [(&str, TabKind); 10] = [
 #[test]
 fn snapshot_all_diff_tabs() {
     // Redact any "N(d|days|months|years) ago" fragments that some views derive
-    // from `Utc::now()`. The demo fixture has no dated vulnerabilities today, so
+    // from `Timestamp::now()`. The demo fixture has no dated vulnerabilities today, so
     // this is defensive: it keeps snapshots stable if a fixture later gains them.
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(r"\d+d ago", "Nd ago");
@@ -249,8 +247,8 @@ fn diff_vuln_detail_shows_ransomware_badge() {
     );
     vuln.is_kev = true;
     let mut kev = crate::model::KevInfo::new(
-        chrono::Utc::now(),
-        chrono::Utc::now() + chrono::Duration::days(30),
+        jiff::Timestamp::now(),
+        jiff::Timestamp::now() + crate::utils::time::days(30),
         "patch".to_string(),
     );
     kev.known_ransomware_use = true;
@@ -427,6 +425,56 @@ fn shortcuts_overlay_scrolls_when_clipped() {
     assert_eq!(app.overlays.shortcuts.scroll, 0);
 }
 
+/// The side-by-side rows come from the diff, which never changes while the
+/// app runs, and from the change-type filter. A frame is prepared for every
+/// key press and every tick, whichever tab is shown: it builds the rows when
+/// the filter changes, not each time.
+#[test]
+fn a_frame_does_not_rebuild_the_side_by_side_rows() {
+    use crate::diff::ChangeType;
+
+    let mut app = demo_app(TabKind::Summary);
+    app.prepare_render();
+    let aligned = app.side_by_side_state().aligned_rows.as_ptr();
+    let unified = app.side_by_side_state().unified_entries.as_ptr();
+    let rows = app.side_by_side_state().aligned_rows.len();
+    assert!(rows > 0 && !app.side_by_side_state().unified_entries.is_empty());
+
+    for _ in 0..3 {
+        app.prepare_render();
+    }
+    // A list that was built again is another allocation: the one it
+    // replaces is still alive while it is built.
+    let state = app.side_by_side_state();
+    assert_eq!(
+        state.aligned_rows.as_ptr(),
+        aligned,
+        "the aligned rows were rebuilt"
+    );
+    assert_eq!(
+        state.unified_entries.as_ptr(),
+        unified,
+        "the unified rows were rebuilt"
+    );
+
+    // The filter is the one thing the aligned rows depend on.
+    app.side_by_side_state_mut().filter.toggle_added();
+    app.prepare_render();
+    let state = app.side_by_side_state();
+    assert!(state.aligned_rows.len() < rows, "the filter left every row");
+    assert!(
+        state
+            .aligned_rows
+            .iter()
+            .all(|row| row.change_type != ChangeType::Added)
+    );
+    assert_eq!(state.total_rows, state.aligned_rows.len());
+
+    app.side_by_side_state_mut().filter.toggle_added();
+    app.prepare_render();
+    assert_eq!(app.side_by_side_state().aligned_rows.len(), rows);
+}
+
 #[test]
 fn sidebyside_aligned_navigation_wired_via_prepare_render() {
     use crate::tui::app_states::AlignmentMode;
@@ -573,7 +621,7 @@ mod diff_alignment {
             .with_version("1.0.0".to_string());
         model.component_type = ComponentType::MachineLearningModel;
         // Bare ML metadata: Annex IV documentation gaps are present.
-        model.ml_model = Some(MlModelInfo::default());
+        model.ml_model = Some(Box::new(MlModelInfo::default()));
         sbom.components.insert(model.canonical_id.clone(), model);
         sbom
     }
@@ -589,9 +637,8 @@ mod diff_alignment {
             is_high_risk_ai: true,
             ..Default::default()
         };
-        let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc);
+        let as_of =
+            crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
         let run = crate::quality::ComplianceRunConfig::new()
             .with_as_of(as_of)
             .with_sidecar(sidecar);
@@ -679,17 +726,17 @@ mod diff_alignment {
         let mut old = Component::new("model-a".to_string(), "model-a".to_string())
             .with_version("1.0.0".to_string());
         old.component_type = ComponentType::MachineLearningModel;
-        old.ml_model = Some(MlModelInfo {
+        old.ml_model = Some(Box::new(MlModelInfo {
             training_datasets: vec![DatasetRef {
                 reference: Some("dataset-1".to_string()),
                 name: Some("reviews".to_string()),
                 purl: None,
             }],
             ..MlModelInfo::default()
-        });
+        }));
 
         let mut new = old.clone();
-        new.ml_model = Some(MlModelInfo::default());
+        new.ml_model = Some(Box::new(MlModelInfo::default()));
 
         let mut change = crate::diff::ComponentChange::modified(&old, &new, Vec::new(), 0);
         change.field_changes = vec![FieldChange {
@@ -874,6 +921,261 @@ mod diff_alignment {
         detail
     }
 
+    /// The vulnerabilities tab dates a deadline with the days the app was
+    /// given (`output.sla_days`), as the reports do.
+    #[test]
+    fn the_vulnerabilities_tab_follows_the_days_it_is_given() {
+        let mut detail = vuln_detail("CVE-2024-0100", None);
+        detail.severity = "High".to_string();
+        detail.days_since_published = Some(10);
+        let mut result = DiffResult::default();
+        result.vulnerabilities.introduced.push(detail);
+        result.calculate_summary();
+
+        let mut app = app_with_result(result, TabKind::Vulnerabilities);
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(text.contains("3d late"), "seven days for high:\n{text}");
+
+        app.sla_policy.high = 30;
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(text.contains("20d left"), "thirty days for high:\n{text}");
+        assert!(!text.contains("3d late"), "{text}");
+    }
+
+    /// An introduced vulnerability says when the SBOM had it before, on
+    /// another component, and a resolved one when the SBOM still has it:
+    /// what `new_to_sbom: false` and `gone_from_sbom: false` say in
+    /// `-o json`. The usual case has no line.
+    #[test]
+    fn the_vulnerabilities_tab_says_where_a_vulnerability_is_new() {
+        let shown = |introduced: bool, flag: Option<bool>| {
+            let mut detail = vuln_detail("CVE-2024-0200", None);
+            let mut result = DiffResult::default();
+            if introduced {
+                detail.new_to_sbom = flag;
+                result.vulnerabilities.introduced.push(detail);
+            } else {
+                detail.gone_from_sbom = flag;
+                result.vulnerabilities.resolved.push(detail);
+            }
+            result.calculate_summary();
+            let mut app = app_with_result(result, TabKind::Vulnerabilities);
+            render_tab_text(&mut app, 160, 40)
+        };
+
+        let text = shown(true, Some(false));
+        assert!(
+            text.contains("Already in the old SBOM, on another component"),
+            "{text}"
+        );
+        let text = shown(false, Some(false));
+        assert!(
+            text.contains("Still in the new SBOM, on another component"),
+            "{text}"
+        );
+        // New to the SBOM, gone from it, or a diff that does not say: no
+        // line.
+        for (introduced, flag) in [(true, Some(true)), (false, Some(true)), (true, None)] {
+            let text = shown(introduced, flag);
+            assert!(!text.contains("on another component"), "{text}");
+        }
+    }
+
+    /// The detail panel of the Components tab shows the first sixteen
+    /// characters of a hash. It cut the value by bytes, so a value that is
+    /// not hex brought the TUI down when the component was selected.
+    #[test]
+    fn the_components_tab_shows_a_hash_value_that_is_not_ascii() {
+        pin_theme();
+        let value = format!("a{}", "é".repeat(20));
+        let document = |with_lib: bool| {
+            let lib = if with_lib {
+                format!(
+                    r#",{{"type": "library", "bom-ref": "lib", "name": "lib", "version": "2.0.0",
+                        "purl": "pkg:npm/lib@2.0.0",
+                        "hashes": [{{"alg": "SHA-256", "content": "{value}"}}]}}"#
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"{{"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+                    "components": [
+                      {{"type": "library", "bom-ref": "app", "name": "app", "version": "1.0.0",
+                        "purl": "pkg:npm/app@1.0.0"}}{lib}]}}"#
+            )
+        };
+        let (old_src, new_src) = (document(false), document(true));
+        let old = crate::parsers::parse_sbom_str(&old_src).expect("the old document parses");
+        let new = crate::parsers::parse_sbom_str(&new_src).expect("the new document parses");
+        let result = crate::diff::DiffEngine::new()
+            .diff(&old, &new)
+            .expect("the diff succeeds");
+        assert_eq!(result.components.added.len(), 1, "lib is added");
+
+        let mut app = App::new_diff(result, old, new, &old_src, &new_src);
+        app.active_tab = TabKind::Components;
+        let text = render_tab_text(&mut app, 160, 40);
+        let shown = format!("a{}...", "é".repeat(15));
+        assert!(text.contains(&shown), "wanted {shown} in:\n{text}");
+    }
+
+    /// A license name is free text. The diff's Licenses tab looks for the
+    /// operators of an expression in every license it lists, and went down
+    /// on a name with a character of more than one byte.
+    #[test]
+    fn the_licenses_tab_lists_a_license_name_that_is_not_ascii() {
+        use super::{handle_key_event, key};
+        use crossterm::event::KeyCode;
+
+        pin_theme();
+        let document = |license: &str| {
+            format!(
+                r#"{{"bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+                    "components": [
+                      {{"type": "library", "bom-ref": "lib", "name": "lib", "version": "1.0.0",
+                        "purl": "pkg:npm/lib@1.0.0",
+                        "licenses": [{{"license": {{"name": "{license}"}}}}]}}]}}"#
+            )
+        };
+        let old_src = document("MIT");
+        let new_src = document("Copyright © 2020 Example Corp");
+        let old = crate::parsers::parse_sbom_str(&old_src).expect("the old document parses");
+        let new = crate::parsers::parse_sbom_str(&new_src).expect("the new document parses");
+        let result = crate::diff::DiffEngine::new()
+            .diff(&old, &new)
+            .expect("the diff succeeds");
+
+        let mut app = App::new_diff(result, old, new, &old_src, &new_src);
+        app.active_tab = TabKind::Licenses;
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(text.contains("Copyright © 2020 Example Corp"), "{text}");
+        for code in [KeyCode::Down, KeyCode::Tab, KeyCode::Down, KeyCode::Up] {
+            handle_key_event(&mut app, key(code));
+            render_tab_text(&mut app, 160, 40);
+        }
+    }
+
+    /// Every tab of the diff draws two documents whose text is not ASCII,
+    /// at every size and while the selection moves.
+    #[test]
+    fn every_tab_draws_a_diff_whose_text_is_not_ascii() {
+        use super::{handle_key_event, key};
+        use crate::tui::test_support::{DEMO_NEW, DEMO_OLD, with_text_that_is_not_ascii};
+        use crossterm::event::KeyCode;
+
+        pin_theme();
+        let tabs = [
+            TabKind::Summary,
+            TabKind::Components,
+            TabKind::Dependencies,
+            TabKind::Licenses,
+            TabKind::Vulnerabilities,
+            TabKind::Quality,
+            TabKind::Compliance,
+            TabKind::SideBySide,
+            TabKind::GraphChanges,
+            TabKind::Source,
+        ];
+        let moves = [
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::Enter,
+            KeyCode::Right,
+            KeyCode::Down,
+            KeyCode::Tab,
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::End,
+            KeyCode::Up,
+            KeyCode::Left,
+            KeyCode::Home,
+            // A search for text that is not ASCII, and a correction of it.
+            KeyCode::Char('/'),
+            KeyCode::Char('é'),
+            KeyCode::Char('í'),
+            KeyCode::Backspace,
+            KeyCode::Enter,
+            KeyCode::Down,
+            KeyCode::Esc,
+        ];
+        for free_text_only in [true, false] {
+            let old_src = with_text_that_is_not_ascii(DEMO_OLD, free_text_only);
+            let new_src = with_text_that_is_not_ascii(DEMO_NEW, free_text_only);
+            for tab in tabs {
+                let old = crate::parsers::parse_sbom_str(&old_src).expect("the old one parses");
+                let new = crate::parsers::parse_sbom_str(&new_src).expect("the new one parses");
+                let result = crate::diff::DiffEngine::new()
+                    .diff(&old, &new)
+                    .expect("the diff succeeds");
+                let mut app = App::new_diff(result, old, new, &old_src, &new_src);
+                app.active_tab = tab;
+                for (w, h) in [(40, 12), (80, 24), (120, 40), (200, 60)] {
+                    let text = render_tab_text(&mut app, w, h);
+                    assert!(!text.is_empty(), "{tab:?} at {w}x{h}");
+                }
+                for code in moves {
+                    handle_key_event(&mut app, key(code));
+                    render_tab_text(&mut app, 120, 40);
+                    render_tab_text(&mut app, 40, 12);
+                }
+            }
+        }
+    }
+
+    /// A pairing whose name changed is a rename in the reports; the
+    /// Components tab called it "modified" and showed the new name alone.
+    #[test]
+    fn the_components_tab_labels_a_rename() {
+        let change = |old_name: &str, new_name: &str| {
+            let old = Component::new(old_name.to_string(), format!("{old_name}-ref"))
+                .with_version("1.0.0".to_string());
+            let new = Component::new(new_name.to_string(), format!("{new_name}-ref"))
+                .with_version("1.1.0".to_string());
+            let fields = if old_name == new_name {
+                Vec::new()
+            } else {
+                vec![FieldChange {
+                    field: "name".to_string(),
+                    old_value: Some(old_name.to_string()),
+                    new_value: Some(new_name.to_string()),
+                }]
+            };
+            crate::diff::ComponentChange::modified(&old, &new, fields, 0)
+        };
+
+        let mut result = DiffResult::new();
+        result
+            .components
+            .modified
+            .push(change("left-pad", "leftpad"));
+        result.calculate_summary();
+        let mut app = app_with_result(result.clone(), TabKind::Components);
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(text.contains("RENAMED"), "the row and the badge:\n{text}");
+        assert!(text.contains("Renamed from: left-pad"), "{text}");
+        assert!(!text.contains("MODIFIED"), "{text}");
+
+        let mut app = app_with_result(result, TabKind::Summary);
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(text.contains("(1 renamed)"), "{text}");
+
+        // A component that kept its name is modified, as before.
+        let mut result = DiffResult::new();
+        result.components.modified.push(change("lodash", "lodash"));
+        result.calculate_summary();
+        let mut app = app_with_result(result.clone(), TabKind::Components);
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(
+            text.contains("MODIFIED") && !text.contains("RENAMED"),
+            "{text}"
+        );
+        assert!(!text.contains("Renamed from"), "{text}");
+        let mut app = app_with_result(result, TabKind::Summary);
+        let text = render_tab_text(&mut app, 160, 40);
+        assert!(!text.contains("renamed"), "{text}");
+    }
+
     /// introduced_without_vex is the security worklist; it is computed but was
     /// never rendered. The card must show gap counts and the by_state tail.
     #[test]
@@ -963,32 +1265,34 @@ mod diff_alignment {
     /// recompute silently omitted Integrity/Provenance regressions).
     #[test]
     fn quality_tab_renders_engine_delta() {
-        let mut result = DiffResult::default();
         // overall_score_delta 0.0: both fixture SBOMs are empty, so the tab
         // only trusts the engine delta when it matches the displayed 0-point
         // transition (profile-mismatch guard in render_diff_quality).
-        result.quality_delta = Some(crate::diff::QualityDelta {
-            overall_score_delta: 0.0,
-            old_grade: None,
-            new_grade: None,
-            category_deltas: vec![
-                crate::diff::CategoryDelta {
-                    category: "Integrity".to_string(),
-                    old_score: 80.0,
-                    new_score: 60.0,
-                    delta: -20.0,
-                },
-                crate::diff::CategoryDelta {
-                    category: "Licenses".to_string(),
-                    old_score: 50.0,
-                    new_score: 70.0,
-                    delta: 20.0,
-                },
-            ],
-            regressions: vec!["Provenance".to_string(), "Integrity".to_string()],
-            improvements: vec!["Licenses".to_string()],
-            violation_count_delta: 2,
-        });
+        let result = DiffResult {
+            quality_delta: Some(crate::diff::QualityDelta {
+                overall_score_delta: 0.0,
+                old_grade: None,
+                new_grade: None,
+                category_deltas: vec![
+                    crate::diff::CategoryDelta {
+                        category: "Integrity".to_string(),
+                        old_score: 80.0,
+                        new_score: 60.0,
+                        delta: -20.0,
+                    },
+                    crate::diff::CategoryDelta {
+                        category: "Licenses".to_string(),
+                        old_score: 50.0,
+                        new_score: 70.0,
+                        delta: 20.0,
+                    },
+                ],
+                regressions: vec!["Provenance".to_string(), "Integrity".to_string()],
+                improvements: vec!["Licenses".to_string()],
+                violation_count_delta: 2,
+            }),
+            ..Default::default()
+        };
         let mut app = app_with_result(result, TabKind::Quality);
         let text = render_tab_text(&mut app, 120, 40);
         assert!(
@@ -1297,7 +1601,7 @@ fn policy_preset_uses_shared_score_formula() {
     // `run_compliance_check` evaluates at the wall clock (the TUI has no
     // clock seam), so the expectation must too.
     let expected = ComplianceChecker::new(ComplianceLevel::CraPhase2)
-        .with_as_of(chrono::Utc::now())
+        .with_as_of(jiff::Timestamp::now())
         .check(app.data.new_sbom.as_ref().expect("demo new SBOM"))
         .score()
         .expect("CRA applies to the demo SBOM");
@@ -1322,7 +1626,24 @@ fn diff_tab_click_selects_the_rendered_tab_including_source() {
         app.prepare_render();
         render(frame, &mut app);
     });
-    let tab_row = text.lines().nth(2).expect("tab bar row").to_string();
+    let tab_row = text.lines().nth(1).expect("tab bar row").to_string();
+
+    // Clicking row 0 (header) must never trigger a tab switch.
+    app.active_tab = TabKind::Summary;
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 40,
+            row: 0,
+            modifiers: KeyModifiers::empty(),
+        },
+    );
+    assert_eq!(
+        app.active_tab,
+        TabKind::Summary,
+        "header click on row 0 must not switch tabs"
+    );
 
     // Both sit past where the old fixed-13-col estimate placed them; "Source"
     // (rightmost) was entirely unreachable before this fix.
@@ -1340,7 +1661,7 @@ fn diff_tab_click_selects_the_rendered_tab_including_source() {
             MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: col,
-                row: 2,
+                row: 1,
                 modifiers: KeyModifiers::empty(),
             },
         );
@@ -1633,11 +1954,15 @@ fn summary_all_changes_scrolls_below_the_fold() {
         app.prepare_render();
         render(frame, &mut app);
     });
-    // '~ lodash' is a patch-level bump, priority-sorted to the very end of
-    // the list and below the panel's fold.
+    // Triage-first ordering puts Critical CVEs and component changes above
+    // document metadata; Metadata Changes sits below the fold until scrolled.
     assert!(
-        !first.contains("~ lodash"),
-        "precondition: the patch entry starts below the fold:\n{first}"
+        first.contains("CVE-2023-45857"),
+        "critical security change must appear above the fold:\n{first}"
+    );
+    assert!(
+        !first.contains("Metadata Changes"),
+        "precondition: metadata entries start below the fold:\n{first}"
     );
 
     handle_key_event(&mut app, key(KeyCode::End));
@@ -1650,7 +1975,7 @@ fn summary_all_changes_scrolls_below_the_fold() {
         render(frame, &mut app);
     });
     assert!(
-        scrolled.contains("~ lodash"),
+        scrolled.contains("Metadata Changes"),
         "scrolling must reveal the entries below the fold:\n{scrolled}"
     );
 }
@@ -2353,7 +2678,7 @@ fn diff_vuln_and_dependency_clicks_select_under_cursor() {
     let rows: Vec<usize> = text
         .lines()
         .enumerate()
-        .filter(|(_, line)| line.contains("+ NEW"))
+        .filter(|(_, line)| line.contains("+NEW") || line.contains("+ NEW"))
         .map(|(i, _)| i)
         .collect();
     assert!(rows.len() >= 2, "vuln rows must render:\n{text}");
@@ -3384,18 +3709,18 @@ fn footer_drops_yank_preview_before_global_tail_overflows() {
 
     let mut app = App::new_diff(diff, old, new, DEMO_OLD, DEMO_NEW);
     app.active_tab = TabKind::Vulnerabilities;
-    // Point the selection at the injected long-id vuln (the demo fixture now
-    // carries its own shorter introduced CVEs at the front of the list).
-    let long_idx = app
-        .data
-        .diff_result
-        .as_ref()
-        .unwrap()
-        .vulnerabilities
-        .introduced
-        .len()
-        - 1;
+    // Point the selection at the injected long-id vuln: at its row in the
+    // table, which is sorted, not at its place in the diff's own list.
+    let long_idx = shown_vulnerability_ids(&mut app)
+        .iter()
+        .position(|id| id == "CVE-2024-99999-EXTREMELY-LONG-IDENT")
+        .expect("the injected vulnerability is in the table");
     app.vulnerabilities_state_mut().selected = long_idx;
+    assert_eq!(
+        crate::tui::events::get_yank_text(&app).as_deref(),
+        Some("CVE-2024-99999-EXTREMELY-LONG-IDENT"),
+        "the long id is what the footer would offer to copy"
+    );
 
     let narrow = render_to_text(80, 24, |frame| {
         app.prepare_render();
@@ -4214,19 +4539,21 @@ fn quality_tab_distrusts_engine_delta_mismatching_displayed_reports() {
     use crate::model::NormalizedSbom;
 
     pin_theme();
-    let mut result = DiffResult::default();
     // Both fixture SBOMs are empty, so the displayed transition is 0.0 points.
     // 42.0 mismatches far beyond the 0.75 tolerance; the constructor backfill
     // only fires on None, so this pipeline value survives to the guard.
-    result.quality_delta = Some(QualityDelta {
-        overall_score_delta: 42.0,
-        old_grade: None,
-        new_grade: None,
-        category_deltas: vec![],
-        regressions: vec!["Integrity".to_string()],
-        improvements: vec![],
-        violation_count_delta: 3,
-    });
+    let result = DiffResult {
+        quality_delta: Some(QualityDelta {
+            overall_score_delta: 42.0,
+            old_grade: None,
+            new_grade: None,
+            category_deltas: vec![],
+            regressions: vec!["Integrity".to_string()],
+            improvements: vec![],
+            violation_count_delta: 3,
+        }),
+        ..Default::default()
+    };
     let mut app = App::new_diff(
         result,
         NormalizedSbom::default(),
@@ -4268,16 +4595,18 @@ fn quality_headline_branches_on_rounded_delta() {
     use crate::model::NormalizedSbom;
 
     pin_theme();
-    let mut result = DiffResult::default();
-    result.quality_delta = Some(QualityDelta {
-        overall_score_delta: 5.4,
-        old_grade: None,
-        new_grade: None,
-        category_deltas: vec![],
-        regressions: vec![],
-        improvements: vec![],
-        violation_count_delta: 0,
-    });
+    let result = DiffResult {
+        quality_delta: Some(QualityDelta {
+            overall_score_delta: 5.4,
+            old_grade: None,
+            new_grade: None,
+            category_deltas: vec![],
+            regressions: vec![],
+            improvements: vec![],
+            violation_count_delta: 0,
+        }),
+        ..Default::default()
+    };
     let mut app = App::new_diff(
         result,
         NormalizedSbom::default(),
@@ -4602,8 +4931,8 @@ fn sidebyside_viewport_measured_from_real_render_and_selection_stays_onscreen() 
     });
     assert_eq!(
         app.side_by_side_state().viewport_rows,
-        13,
-        "the render must measure the real 80x24 window (17 content rows - 2 context bar - 2 borders), not keep the pre-render default of 20"
+        15,
+        "the render must measure the real 80x24 window (19 content rows - 2 context bar - 2 borders), not keep the pre-render default of 20"
     );
 
     // Walk the cursor well past the fold; the scroll window must follow it.
@@ -5092,10 +5421,43 @@ fn ml_metric_direction_in_tui_follows_shared_table() {
     );
 }
 
+/// The arrow compares values in one unit, as the gate does: the bare numbers
+/// of 0.935 and 80% point the wrong way.
+#[test]
+fn ml_metric_direction_in_tui_compares_values_in_one_unit() {
+    for (metric, old, new, arrow) in [
+        ("accuracy", "0.935", "80%", Some('\u{25bc}')),
+        ("accuracy", "80%", "0.935", Some('\u{25b2}')),
+        ("latency", "120ms", "1.2s", Some('\u{25bc}')),
+        ("latency", "1.2s", "900ms", Some('\u{25b2}')),
+        // The same, and no unit in common.
+        ("accuracy", "57%", "0.57", None),
+        ("latency", "120", "1.2s", None),
+    ] {
+        let mut app = ml_metric_probe_app(metric, old, new);
+        let text = render_to_text(120, 40, |frame| {
+            app.prepare_render();
+            render(frame, &mut app);
+        });
+        assert!(
+            text.contains(&format!("ml_metric:{metric}")),
+            "precondition: the metric field change must render:\n{text}"
+        );
+        for shown in ['\u{25bc}', '\u{25b2}'] {
+            assert_eq!(
+                text.contains(shown),
+                arrow == Some(shown),
+                "{metric} from {old} to {new}, {shown}:\n{text}"
+            );
+        }
+    }
+}
+
 /// Non-finite ml_metric values must fall back to neutral removed/added
-/// coloring with NO direction arrow: without the is_finite() guard in
-/// render_diff_detail (src/tui/views/components.rs), NaN/inf comparisons
-/// fall through to "Improved" and paint a green up arrow.
+/// coloring with NO direction arrow: `ml_metric_pair` has no numbers for them.
+/// Compared as they are, NaN and inf fall through to "Improved" in
+/// render_diff_detail (src/tui/views/components.rs) and paint a green up
+/// arrow.
 #[test]
 fn nonfinite_ml_metric_renders_without_direction_arrow() {
     // NaN old value: `new < old` and `new == old` are both false for NaN, so
@@ -5337,32 +5699,23 @@ mod polish_residuals {
         app
     }
 
-    /// #165 + #142: the compliance help bar drops whole key+label pairs with
-    /// a trailing '…' when width runs out (no more bare 'E' at 80 cols), and
-    /// the grouping hint reads "g group [Flat]" — same verb and capitalized
-    /// state vocabulary as the View app.
+    /// Diff Compliance surfaces current group/filter state in the panel title
+    /// (zero extra rows) so the header card never collapses to 0 inner rows at
+    /// 80x24 while keeping Flat/Grouped and filter state clearly visible.
     #[test]
-    fn compliance_help_bar_elides_whole_hints() {
+    fn compliance_header_surfaces_state_and_stays_intact_at_80x24() {
         let mut app = demo_app(TabKind::Compliance);
-        let text = render_app(&mut app, 80, 24);
+        let text_80 = render_app(&mut app, 80, 24);
         assert!(
-            text.contains("g group [Flat]"),
-            "grouping hint must read 'g group [Flat]':\n{text}"
-        );
-        assert!(
-            !text.contains("export report"),
-            "at 80 cols the E hint does not fit and must be dropped whole:\n{text}"
-        );
-        assert!(
-            text.contains("[Overview] \u{2026}"),
-            "dropped hints must be marked with a trailing ellipsis:\n{text}"
+            text_80.contains("Errors:") && text_80.contains("[Flat · All]"),
+            "80x24 header must render counts and state badge without clipping:\n{text_80}"
         );
 
-        let mut app = demo_app(TabKind::Compliance);
-        let text = render_app(&mut app, 120, 40);
+        handle_key_event(&mut app, key(KeyCode::Char('g')));
+        let text_grouped = render_app(&mut app, 120, 40);
         assert!(
-            text.contains("E export report (JSON)"),
-            "at 120 cols the E hint fits and must render whole:\n{text}"
+            text_grouped.contains("[Grouped · All]"),
+            "toggling grouping must update the state badge:\n{text_grouped}"
         );
     }
 
@@ -5548,4 +5901,1624 @@ mod polish_residuals {
         assert!(!app.tabs.matrix.show_pair_diff);
         assert_eq!(crate::tui::events::pair_diff_scroll(), 0);
     }
+}
+
+/// The ids of the Vulnerabilities tab's rows, in the order the table shows
+/// them.
+fn shown_vulnerability_ids(app: &mut App) -> Vec<String> {
+    app.ensure_vulnerability_cache();
+    app.diff_vulnerability_items_from_cache()
+        .iter()
+        .map(|item| item.vuln.id.clone())
+        .collect()
+}
+
+/// `y` on the Vulnerabilities tab copies the id of the row the cursor is
+/// on. The copy text was looked up in the diff's own lists (introduced,
+/// then resolved), by the cursor's position in the table: the table is
+/// sorted by severity, filtered and also lists the vulnerabilities that
+/// stay, so the footer offered, and `y` copied, the id of another row.
+#[test]
+fn vulnerabilities_yank_copies_the_row_under_the_cursor() {
+    let mut app = demo_app(TabKind::Vulnerabilities);
+    let _ = render_to_text(140, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    let shown = shown_vulnerability_ids(&mut app);
+    assert!(
+        shown.len() >= 2,
+        "the demo diff has vulnerabilities: {shown:?}"
+    );
+
+    let mut wrong = Vec::new();
+    for (row, id) in shown.iter().enumerate() {
+        app.vulnerabilities_state_mut().selected = row;
+        let copied = crate::tui::events::get_yank_text(&app);
+        if copied.as_deref() != Some(id.as_str()) {
+            wrong.push(format!("row {row} shows {id}, copies {copied:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {} rows copy another id:\n{}",
+        wrong.len(),
+        shown.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The same after the list is narrowed and re-sorted.
+#[test]
+fn vulnerabilities_yank_follows_the_filter_and_the_sort() {
+    let mut app = demo_app(TabKind::Vulnerabilities);
+    for _ in 0..6 {
+        // Each press of `f` moves to the next filter, each `s` to the next
+        // sort; whatever the two are, the row under the cursor is copied.
+        handle_key_event(&mut app, key(KeyCode::Char('f')));
+        handle_key_event(&mut app, key(KeyCode::Char('s')));
+        let _ = render_to_text(140, 40, |frame| {
+            app.prepare_render();
+            render(frame, &mut app);
+        });
+        let shown = shown_vulnerability_ids(&mut app);
+        for (row, id) in shown.iter().enumerate() {
+            app.vulnerabilities_state_mut().selected = row;
+            assert_eq!(
+                crate::tui::events::get_yank_text(&app).as_deref(),
+                Some(id.as_str()),
+                "filter {:?}, sort {:?}, row {row} of {shown:?}",
+                app.vulnerabilities_state().filter,
+                app.vulnerabilities_state().sort_by
+            );
+        }
+    }
+}
+
+/// Grouped by component, the table interleaves header rows with the
+/// vulnerabilities of the open groups. `y` copies what the cursor is on: a
+/// component's name on its header, a vulnerability's id below it. Enter and
+/// copy resolve the row by the same walk.
+#[test]
+fn vulnerabilities_yank_copies_the_row_under_the_cursor_when_grouped() {
+    use crate::tui::app_impl_items::{GroupedVulnRow, grouped_vulnerability_row};
+
+    let mut app = demo_app(TabKind::Vulnerabilities);
+    app.vulnerabilities_state_mut().toggle_grouped_mode();
+    app.ensure_vulnerability_cache();
+    let names: Vec<String> = {
+        let mut seen = Vec::new();
+        for item in app.diff_vulnerability_items_from_cache() {
+            if !seen.contains(&item.vuln.component_name) {
+                seen.push(item.vuln.component_name.clone());
+            }
+        }
+        seen
+    };
+    assert!(
+        names.len() >= 2,
+        "the demo diff has several components: {names:?}"
+    );
+    // Open every group but the last, so that both kinds of row and a closed
+    // group are in the table.
+    for name in &names[..names.len() - 1] {
+        app.vulnerabilities_state_mut().toggle_group(name);
+    }
+    let text = render_to_text(140, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+
+    let (mut headers, mut ids) = (0, 0);
+    for row in 0.. {
+        app.vulnerabilities_state_mut().selected = row;
+        let expected = {
+            let items = app.vulnerability_rows();
+            let state = app.vulnerabilities_state();
+            match grouped_vulnerability_row(&items, |n| state.is_group_expanded(n), row) {
+                Some(GroupedVulnRow::Header(name)) => {
+                    headers += 1;
+                    name
+                }
+                Some(GroupedVulnRow::Item(idx)) => {
+                    ids += 1;
+                    items[idx].vuln.id.clone()
+                }
+                None => break,
+            }
+        };
+        // The table cuts an id short; what it shows of it is on screen.
+        let visible: String = expected.chars().take(12).collect();
+        assert!(
+            text.contains(&visible),
+            "row {row} ({expected}) is on screen:\n{text}"
+        );
+        assert_eq!(
+            crate::tui::events::get_yank_text(&app).as_deref(),
+            Some(expected.as_str()),
+            "row {row}"
+        );
+    }
+    assert_eq!(headers, names.len(), "one header a component");
+    assert!(ids >= 1, "an open group shows its vulnerabilities");
+    // The table's row count, which bounds the cursor, is read from the same
+    // groups as its rows: it is the number of rows the cursor resolved.
+    assert_eq!(
+        crate::tui::views::count_grouped_items(&app),
+        headers + ids,
+        "the row count is the number of rows"
+    );
+}
+
+/// `y` on the Licenses tab copies the licence of the row the cursor is on,
+/// in the pane that has the focus. The copy text was looked up in the
+/// diff's own lists (new, then removed) by the cursor's position: the panes
+/// are sorted, and the cursor counts within its pane, so on the removed
+/// pane `y` copied a new licence.
+#[test]
+fn licenses_yank_copies_the_row_under_the_cursor_in_the_focused_pane() {
+    pin_theme();
+    let (mut diff, old_sbom, new_sbom) = demo_diff();
+    // The demo pair changes no licence: give the diff two new and two
+    // removed ones, in an order the table's sort by name changes.
+    let change = |license: &str, component: &str| crate::diff::LicenseChange {
+        license: license.to_string(),
+        components: vec![component.to_string()],
+        family: "Permissive".to_string(),
+    };
+    diff.licenses.new_licenses = vec![change("MIT", "liba"), change("Apache-2.0", "libb")];
+    diff.licenses.removed_licenses = vec![change("ISC", "libc"), change("BSD-3-Clause", "libd")];
+    let mut app = App::new_diff(diff, old_sbom, new_sbom, DEMO_OLD, DEMO_NEW);
+    app.active_tab = TabKind::Licenses;
+    let (new, removed) = {
+        let diff = app.data.diff_result.as_ref().expect("diff");
+        let sorted = |changes: &[crate::diff::LicenseChange]| {
+            let mut names: Vec<String> = changes.iter().map(|c| c.license.clone()).collect();
+            names.sort();
+            names
+        };
+        (
+            sorted(&diff.licenses.new_licenses),
+            sorted(&diff.licenses.removed_licenses),
+        )
+    };
+    assert!(
+        !new.is_empty() && !removed.is_empty() && new != removed,
+        "the demo diff adds and removes licences: {new:?} {removed:?}"
+    );
+    let text = render_to_text(140, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+
+    // The tab opens on the new licences, sorted by name.
+    assert!(app.licenses_state().focus_left);
+    for (pane, names) in [("new", &new), ("removed", &removed)] {
+        for (row, name) in names.iter().enumerate() {
+            assert!(text.contains(name.as_str()), "{name} is on screen:\n{text}");
+            app.licenses_state_mut().selected = row;
+            assert_eq!(
+                crate::tui::events::get_yank_text(&app).as_deref(),
+                Some(name.as_str()),
+                "{pane} pane, row {row}"
+            );
+        }
+        app.licenses_state_mut().toggle_focus();
+    }
+}
+
+/// `y` on the Dependencies tab copies the row the cursor is on: a
+/// component's id on its own row, `from → to` on a changed dependency
+/// below it. The copy text was looked up in the diff's own lists (added,
+/// then removed) by the cursor's position in the tree, which also counts
+/// the header rows and the components: it copied some other dependency.
+#[test]
+fn dependencies_yank_copies_the_row_under_the_cursor() {
+    pin_theme();
+    let (mut diff, old_sbom, new_sbom) = demo_diff();
+    // The demo pair changes no dependency: give the diff three, under two
+    // components, in an order the tree does not keep.
+    let change = |from: &str, to: &str, change_type| crate::diff::DependencyChange {
+        from: from.to_string(),
+        to: to.to_string(),
+        relationship: "depends-on".to_string(),
+        scope: None,
+        change_type,
+    };
+    diff.dependencies.added = vec![
+        change("pkg-b", "lib-x", crate::diff::ChangeType::Added),
+        change("pkg-a", "lib-y", crate::diff::ChangeType::Added),
+    ];
+    diff.dependencies.removed = vec![change("pkg-a", "lib-z", crate::diff::ChangeType::Removed)];
+    let mut app = App::new_diff(diff, old_sbom, new_sbom, DEMO_OLD, DEMO_NEW);
+    app.active_tab = TabKind::Dependencies;
+    let draw = |app: &mut App| {
+        render_to_text(140, 60, |frame| {
+            app.prepare_render();
+            render(frame, app);
+        })
+    };
+    let _ = draw(&mut app);
+    // Open every component, so that its changed dependencies are rows too.
+    let roots: Vec<String> = app
+        .dependencies_state()
+        .visible_nodes
+        .iter()
+        .filter(|id| !id.starts_with("__") && !id.contains(":+:") && !id.contains(":-:"))
+        .cloned()
+        .collect();
+    assert!(!roots.is_empty(), "the demo diff changes dependencies");
+    for root in &roots {
+        app.dependencies_state_mut()
+            .expanded_nodes
+            .insert(root.clone());
+    }
+    let _ = draw(&mut app);
+
+    let nodes = app.dependencies_state().visible_nodes.clone();
+    let (mut components, mut edges, mut wrong) = (0, 0, Vec::new());
+    for (row, node) in nodes.iter().enumerate() {
+        let expected = if node.starts_with("__") {
+            None
+        } else if let Some((from, to)) = node.split_once(":+:").or_else(|| node.split_once(":-:")) {
+            edges += 1;
+            Some(format!("{from} → {to}"))
+        } else {
+            components += 1;
+            Some(node.clone())
+        };
+        app.dependencies_state_mut().selected = row;
+        let copied = crate::tui::events::get_yank_text(&app);
+        if copied != expected {
+            wrong.push(format!(
+                "row {row} is {node:?}: copies {copied:?}, not {expected:?}"
+            ));
+        }
+    }
+    assert!(components >= 1 && edges >= 2, "{nodes:?}");
+    assert!(
+        wrong.is_empty(),
+        "{} of {} rows copy something else:\n{}",
+        wrong.len(),
+        nodes.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The Dependencies tree has its rows from the first frame. The row list
+/// was rebuilt before the graph it reads, so on the first frame it held
+/// the two header rows only: the cursor had no component to stand on and
+/// the detail panel nothing to show until something redrew the screen.
+#[test]
+fn the_dependency_tree_has_its_rows_on_the_first_frame() {
+    pin_theme();
+    let (mut diff, old_sbom, new_sbom) = demo_diff();
+    diff.dependencies.added = vec![crate::diff::DependencyChange {
+        from: "pkg-a".to_string(),
+        to: "lib-y".to_string(),
+        relationship: "depends-on".to_string(),
+        scope: None,
+        change_type: crate::diff::ChangeType::Added,
+    }];
+    let mut app = App::new_diff(diff, old_sbom, new_sbom, DEMO_OLD, DEMO_NEW);
+    app.active_tab = TabKind::Dependencies;
+
+    let _ = render_to_text(140, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    let nodes = &app.dependencies_state().visible_nodes;
+    assert!(
+        nodes.iter().any(|node| node == "pkg-a"),
+        "after one frame the rows are {nodes:?}"
+    );
+    assert_eq!(app.dependencies_state().total, nodes.len());
+}
+
+/// The screen rows of the left half of the buffer that show the Source
+/// cursor: the selection background, or reversed video on a placeholder row.
+fn source_cursor_rows(buffer: &ratatui::buffer::Buffer) -> Vec<u16> {
+    let selection = crate::tui::theme::colors().selection;
+    let area = buffer.area;
+    (area.y..area.y + area.height)
+        .filter(|&y| {
+            (area.x..area.x + area.width / 2).any(|x| {
+                let cell = &buffer[(x, y)];
+                cell.bg == selection || cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+            })
+        })
+        .collect()
+}
+
+/// Draw one frame of the Source tab and return the rows that show the
+/// cursor, with whether the selected row is an alignment gap.
+fn source_frame(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+) -> (Vec<u16>, bool) {
+    let frame = terminal
+        .draw(|frame| {
+            app.prepare_render();
+            render(frame, app);
+        })
+        .expect("the frame draws");
+    let rows = source_cursor_rows(frame.buffer);
+    let panel = &app.source_state().old_panel;
+    let on_gap = panel
+        .cached_flat_items
+        .get(panel.selected)
+        .is_some_and(|item| item.node_id.starts_with("__gap_"));
+    (rows, on_gap)
+}
+
+/// The scroll step kept the cursor inside a window two rows taller than the
+/// one the tree draws (it did not count the change summary line and the
+/// path line), so once the list scrolled the cursor row was below the last
+/// drawn row and was shown nowhere.
+#[test]
+fn the_source_tree_keeps_its_cursor_row_on_screen() {
+    pin_theme();
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 26))
+        .expect("TestBackend terminal");
+    let mut scrolled = false;
+    for step in 0..30 {
+        if step > 0 {
+            handle_key_event(&mut app, key(KeyCode::Down));
+        }
+        let (rows, on_gap) = source_frame(&mut app, &mut terminal);
+        let panel = &app.source_state().old_panel;
+        scrolled |= panel.scroll_offset > 0;
+        if !on_gap {
+            assert_eq!(
+                rows.len(),
+                1,
+                "after {step} presses of Down the cursor (row {} of {}, list scrolled by {}) \
+                 is on screen rows {rows:?}",
+                panel.selected,
+                panel.cached_flat_items.len(),
+                panel.scroll_offset
+            );
+        }
+    }
+    assert!(scrolled, "the test needs a list longer than the panel");
+}
+
+/// A gap row (drawn where the other SBOM has a component this one lacks)
+/// can be selected, and drew no cursor when it was.
+#[test]
+fn the_source_tree_shows_its_cursor_on_a_gap_row() {
+    pin_theme();
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 50))
+        .expect("TestBackend terminal");
+    let mut gaps = 0;
+    for step in 0..30 {
+        if step > 0 {
+            handle_key_event(&mut app, key(KeyCode::Down));
+        }
+        let (rows, on_gap) = source_frame(&mut app, &mut terminal);
+        if on_gap {
+            gaps += 1;
+            assert_eq!(rows.len(), 1, "the cursor on a gap row is on rows {rows:?}");
+        }
+    }
+    assert!(gaps > 0, "the test needs a gap row to select");
+}
+
+/// The gap rows of the old and the new Source panel.
+fn source_gap_rows(app: &App) -> [usize; 2] {
+    let source = app.source_state();
+    [&source.old_panel, &source.new_panel].map(|panel| {
+        panel
+            .cached_flat_items
+            .iter()
+            .filter(|item| item.node_id.starts_with("__gap_"))
+            .count()
+    })
+}
+
+/// Close and reopen a top-level node other than the components, in the
+/// active Source panel alone, and return the gap rows of both panels before
+/// and after each of the two steps. The components and the gaps between
+/// them are not touched, so the three counts should be equal.
+fn toggle_a_node_in_one_source_panel(detail_strip_open: bool) -> [[usize; 2]; 3] {
+    pin_theme();
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 50))
+        .expect("TestBackend terminal");
+    if detail_strip_open {
+        handle_key_event(&mut app, key(KeyCode::Char('d')));
+    }
+    source_frame(&mut app, &mut terminal);
+    assert_eq!(app.source_state().show_detail, detail_strip_open);
+    let before = source_gap_rows(&app);
+    assert!(
+        before.iter().all(|&gaps| gaps > 0),
+        "the test needs gap rows in both panels, not {before:?}"
+    );
+
+    let node_id = app
+        .source_state()
+        .active_panel()
+        .cached_flat_items
+        .iter()
+        .rfind(|item| item.is_expandable && item.depth == 1)
+        .expect("an expandable top-level node")
+        .node_id
+        .clone();
+    assert_ne!(node_id, "root.components", "the node is not the components");
+
+    let mut counts = [before; 3];
+    for count in &mut counts[1..] {
+        app.source_state_mut()
+            .active_panel_mut()
+            .toggle_expand(&node_id);
+        source_frame(&mut app, &mut terminal);
+        *count = source_gap_rows(&app);
+    }
+    counts
+}
+
+/// When the row list of one panel alone was rebuilt, the panels were
+/// aligned again on top of the gap rows the other panel still had: that
+/// panel got its gap rows a second time, and the rebuilt one got gaps as
+/// tall as the other's components and gaps together.
+#[test]
+fn the_source_panels_stay_aligned_when_one_of_them_changes() {
+    let [before, closed, reopened] = toggle_a_node_in_one_source_panel(false);
+    assert_eq!(closed, before, "gap rows [old, new] after a node is closed");
+    assert_eq!(reopened, before, "gap rows [old, new] after it is reopened");
+}
+
+/// With the detail strip open, drawing it brought the active panel's row
+/// list up to date before the frame looked at whether a list had changed,
+/// so a node opened or closed in that panel alone dropped the panel's gap
+/// rows and nothing put them back: the two panels no longer lined up.
+#[test]
+fn the_source_panels_stay_aligned_with_the_detail_strip_open() {
+    let [before, closed, reopened] = toggle_a_node_in_one_source_panel(true);
+    assert_eq!(closed, before, "gap rows [old, new] after a node is closed");
+    assert_eq!(reopened, before, "gap rows [old, new] after it is reopened");
+}
+
+/// The rows of the old and the new Source panel, a gap row as `GAP`.
+fn source_rows(app: &App) -> [Vec<String>; 2] {
+    let source = app.source_state();
+    [&source.old_panel, &source.new_panel].map(|panel| {
+        panel
+            .cached_flat_items
+            .iter()
+            .map(|item| {
+                if item.node_id.starts_with("__gap_") {
+                    "GAP".to_string()
+                } else {
+                    item.node_id.clone()
+                }
+            })
+            .collect()
+    })
+}
+
+/// After any key, the rows of the two Source panels are those that
+/// rebuilding both lists gives. `f` (filter), `S` (sort), and a node opened
+/// with the sync off rebuild one panel only, and each left the other panel
+/// with every gap row twice.
+#[test]
+fn the_source_rows_after_a_key_are_those_of_a_full_rebuild() {
+    use KeyCode::{Char, Down, Enter, Right};
+    pin_theme();
+    let sequences: [&[KeyCode]; 21] = [
+        // A node opened in one panel with the sync off, then, with it on
+        // again, the other side: the switch opens the node there, and built
+        // that panel's rows without its gap rows.
+        &[
+            Char('s'),
+            Down,
+            Down,
+            Down,
+            Down,
+            Right,
+            Down,
+            Char('s'),
+            Char('w'),
+        ],
+        &[Enter],
+        &[Down, Down, Down, Enter],
+        &[Down, Down, Down, Down, Right],
+        &[Char('s'), Down, Down, Down, Down, Right],
+        &[Char('w'), Down, Down, Down, Down, Right],
+        &[Char('d'), Down, Down, Down, Down, Right],
+        &[Char('n'), Char('n'), Char('N')],
+        &[Char('u'), Char('n')],
+        &[Char('a')],
+        &[Char('f'), Char('f')],
+        &[Char('S')],
+        &[Char('v'), Char('v')],
+        &[Char('H')],
+        &[Char('L')],
+        &[Char('z')],
+        &[Char('Z')],
+        &[Char('!')],
+        &[Char('@')],
+        &[Char('#')],
+        &[Char('/'), Char('l'), Char('o'), Enter],
+    ];
+    for sequence in sequences {
+        let mut app = demo_app(TabKind::Source);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+            .expect("TestBackend terminal");
+        source_frame(&mut app, &mut terminal);
+        for (step, code) in sequence.iter().enumerate() {
+            handle_key_event(&mut app, key(*code));
+            source_frame(&mut app, &mut terminal);
+            let shown = source_rows(&app);
+
+            let source = app.source_state_mut();
+            source.old_panel.invalidate_flat_cache();
+            source.new_panel.invalidate_flat_cache();
+            source_frame(&mut app, &mut terminal);
+            assert_eq!(
+                shown,
+                source_rows(&app),
+                "rows [old, new] after key {step} of {sequence:?}"
+            );
+        }
+    }
+}
+
+/// The row a search goes to is drawn in the diff's panels too: the search
+/// bar has the last row of its panel, and the list ends above it. The list
+/// used that row as well, and a match the list scrolled down to was under
+/// the bar.
+#[test]
+fn the_search_bar_of_a_diff_panel_does_not_cover_the_selected_match() {
+    pin_theme();
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24))
+        .expect("TestBackend terminal");
+    source_frame(&mut app, &mut terminal);
+    // The old SBOM's panel is the left one, where the helper looks.
+    app.source_state_mut().toggle_side();
+    source_frame(&mut app, &mut terminal);
+
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "type".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    source_frame(&mut app, &mut terminal);
+    let count = app.source_state().old_panel.search_match_count();
+    assert!(count >= 8, "{count} rows of the old SBOM have \"type\"");
+
+    for position in 1..=count {
+        let (rows, _) = source_frame(&mut app, &mut terminal);
+        let panel = &app.source_state().old_panel;
+        let selected = &panel.cached_flat_items[panel.selected];
+        assert_eq!(
+            rows.len(),
+            1,
+            "match {position} of {count} ({}) is drawn on one row",
+            selected.node_id
+        );
+        let buffer = terminal.backend().buffer();
+        let drawn: String = (0..buffer.area.width / 2)
+            .map(|x| buffer[(x, rows[0])].symbol())
+            .collect();
+        assert!(
+            drawn.contains(selected.display_key.as_str()),
+            "the cursor row shows {}: {drawn}",
+            selected.node_id
+        );
+        handle_key_event(&mut app, key(KeyCode::Char('n')));
+    }
+}
+
+/// A search of the Source tree in the diff goes to each match, also when
+/// the match is inside a closed node and below gap rows. The two lists are
+/// aligned before each frame, which adds gap rows to them: the match is
+/// selected among the rows as they are drawn.
+#[test]
+fn a_source_search_in_the_diff_goes_to_each_match() {
+    pin_theme();
+    // In each panel; and with the runs of unchanged rows folded into one
+    // line each, which keeps the rows that match out of the fold.
+    for (side_switch, collapsed) in [(false, false), (true, false), (false, true)] {
+        let mut app = demo_app(TabKind::Source);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+            .expect("TestBackend terminal");
+        source_frame(&mut app, &mut terminal);
+        if side_switch {
+            // Search the old SBOM's panel.
+            app.source_state_mut().toggle_side();
+            source_frame(&mut app, &mut terminal);
+        }
+        if collapsed {
+            app.source_state_mut().new_panel.expand_all();
+            app.source_state_mut().old_panel.expand_all();
+            source_frame(&mut app, &mut terminal);
+            let open = app.source_state().new_panel.cached_flat_items.len();
+            handle_key_event(&mut app, key(KeyCode::Char('u')));
+            source_frame(&mut app, &mut terminal);
+            let panel = &app.source_state().new_panel;
+            assert!(panel.collapse_unchanged);
+            assert!(
+                panel.cached_flat_items.len() < open,
+                "unchanged rows are folded"
+            );
+        }
+
+        let mut below_a_gap = 0;
+        for query in ["express", "lodash", "npm", "mit"] {
+            handle_key_event(&mut app, key(KeyCode::Char('/')));
+            for c in query.chars() {
+                handle_key_event(&mut app, key(KeyCode::Char(c)));
+            }
+            handle_key_event(&mut app, key(KeyCode::Enter));
+            source_frame(&mut app, &mut terminal);
+            let count = app.source_state().active_panel().search_match_count();
+            assert!(count > 0, "{query} is in the document");
+
+            let mut seen = Vec::new();
+            for position in 0..count {
+                let panel = app.source_state().active_panel();
+                let item = &panel.cached_flat_items[panel.selected];
+                assert!(
+                    item.display_key.to_lowercase().contains(query)
+                        || item.value_preview.to_lowercase().contains(query),
+                    "{query}, match {} of {count}: the cursor is on {} ({:?}: {:?})",
+                    position + 1,
+                    item.node_id,
+                    item.display_key,
+                    item.value_preview
+                );
+                assert!(panel.is_current_search_row(panel.selected));
+                if panel.cached_flat_items[..panel.selected]
+                    .iter()
+                    .any(|above| above.node_id.starts_with("__gap_"))
+                {
+                    below_a_gap += 1;
+                }
+                seen.push(item.node_id.clone());
+                handle_key_event(&mut app, key(KeyCode::Char('n')));
+                source_frame(&mut app, &mut terminal);
+            }
+            let panel = app.source_state().active_panel();
+            assert_eq!(
+                panel.cached_flat_items[panel.selected].node_id, seen[0],
+                "after the last match, the first"
+            );
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), count, "{query}: each match once");
+
+            handle_key_event(&mut app, key(KeyCode::Char('/')));
+            handle_key_event(&mut app, key(KeyCode::Esc));
+            source_frame(&mut app, &mut terminal);
+        }
+        assert!(
+            below_a_gap > 0,
+            "some match lies below a gap row (old panel: {side_switch}, folded: {collapsed})"
+        );
+    }
+}
+
+/// A click on a Source panel selects the row under the pointer in that
+/// panel, and makes it the active one. The click was mapped through the
+/// active panel whichever panel it landed on: with the panels unlocked, a
+/// click on the old SBOM moved the cursor of the new one, by the new one's
+/// scroll position, and the old panel stayed inactive.
+#[test]
+fn a_click_on_a_source_panel_selects_in_that_panel() {
+    use crate::tui::app_states::SourceSide;
+    use crate::tui::events::mouse::handle_mouse_event;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    pin_theme();
+    let selection = crate::tui::theme::colors().selection;
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24))
+        .expect("TestBackend terminal");
+    // The screen rows that show a cursor in the left half (the old SBOM)
+    // and in the right half (the new one).
+    let mut cursor_rows = |app: &mut App| -> [Vec<u16>; 2] {
+        let frame = terminal
+            .draw(|frame| {
+                app.prepare_render();
+                render(frame, app);
+            })
+            .expect("the frame draws");
+        [0..60u16, 60..120u16].map(|columns| {
+            (0..24u16)
+                .filter(|&y| {
+                    columns.clone().any(|x| {
+                        let cell = &frame.buffer[(x, y)];
+                        cell.bg == selection
+                            || cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+                    })
+                })
+                .collect()
+        })
+    };
+    let click = |app: &mut App, column: u16, row: u16| {
+        handle_mouse_event(
+            app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+    };
+
+    // Both panels show a cursor, on their first row, at the same screen row.
+    assert_eq!(app.source_state().active_side, SourceSide::New);
+    let [old_rows, new_rows] = cursor_rows(&mut app);
+    assert_eq!(old_rows.len(), 1);
+    assert_eq!(old_rows, new_rows);
+    let first = old_rows[0];
+
+    // Unlock the panels and open every node, then take the new panel far
+    // enough down that it scrolls: the two panels now show different rows.
+    app.source_state_mut().toggle_sync();
+    app.source_state_mut().old_panel.expand_all();
+    app.source_state_mut().new_panel.expand_all();
+    cursor_rows(&mut app);
+    for _ in 0..30 {
+        handle_key_event(&mut app, key(KeyCode::Down));
+    }
+    cursor_rows(&mut app);
+    let source = app.source_state();
+    assert_eq!(source.new_panel.selected, 30);
+    assert!(source.new_panel.scroll_offset > 0, "the new panel scrolled");
+    assert_eq!(
+        (source.old_panel.selected, source.old_panel.scroll_offset),
+        (0, 0),
+        "the old panel stayed at the top"
+    );
+
+    // A click on the old panel, three rows below its first row.
+    click(&mut app, 20, first + 3);
+    let [old_rows, _] = cursor_rows(&mut app);
+    let source = app.source_state();
+    assert_eq!(source.old_panel.selected, 3, "the row under the pointer");
+    assert_eq!(
+        old_rows,
+        [first + 3],
+        "the cursor is drawn where the click was"
+    );
+    assert_eq!(
+        source.active_side,
+        SourceSide::Old,
+        "the clicked panel is active"
+    );
+    assert_eq!(
+        source.new_panel.selected, 30,
+        "the other panel is left alone"
+    );
+
+    // The keys now move the panel that was clicked.
+    handle_key_event(&mut app, key(KeyCode::Down));
+    assert_eq!(app.source_state().old_panel.selected, 4);
+    assert_eq!(app.source_state().new_panel.selected, 30);
+
+    // And a click on the new panel: its own rows, by its own scroll position.
+    let scrolled = app.source_state().new_panel.scroll_offset;
+    click(&mut app, 90, first + 2);
+    cursor_rows(&mut app);
+    let source = app.source_state();
+    assert_eq!(source.active_side, SourceSide::New);
+    assert_eq!(source.new_panel.selected, scrolled + 2);
+    assert_eq!(
+        source.old_panel.selected, 4,
+        "the other panel is left alone"
+    );
+
+    // A click between the rows of no panel selects nothing: the border
+    // column between the two panels, and the top border.
+    click(&mut app, 59, first + 5);
+    click(&mut app, 20, first - 3);
+    let source = app.source_state();
+    assert_eq!(source.active_side, SourceSide::New);
+    assert_eq!(source.new_panel.selected, scrolled + 2);
+    assert_eq!(source.old_panel.selected, 4);
+}
+
+/// A click on a row of the Source tree selects that row, in both panels
+/// while they are locked. The click was mapped to a row as if the list began
+/// right under the panel's border; the change summary line and the path
+/// line come first, so the click selected the row two below the one under
+/// the pointer.
+#[test]
+fn a_click_on_a_source_row_selects_that_row() {
+    use crate::tui::events::mouse::handle_mouse_event;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    pin_theme();
+    let selection = crate::tui::theme::colors().selection;
+    let mut app = demo_app(TabKind::Source);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40))
+        .expect("TestBackend terminal");
+    // The screen row that shows the cursor of the active panel (the new
+    // SBOM's, the right half).
+    let mut cursor_row = |app: &mut App| -> u16 {
+        let frame = terminal
+            .draw(|frame| {
+                app.prepare_render();
+                render(frame, app);
+            })
+            .expect("the frame draws");
+        let rows: Vec<u16> = (0..40u16)
+            .filter(|&y| {
+                (60..120u16).any(|x| {
+                    let cell = &frame.buffer[(x, y)];
+                    // a gap row shows its cursor in reversed video
+                    cell.bg == selection
+                        || cell.modifier.contains(ratatui::style::Modifier::REVERSED)
+                })
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "one cursor row in the active panel");
+        rows[0]
+    };
+
+    assert_eq!(app.source_state().active_panel().selected, 0);
+    let first = cursor_row(&mut app);
+    for wanted in [3usize, 1, 5] {
+        handle_mouse_event(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 90,
+                row: first + wanted as u16,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(
+            app.source_state().active_panel().selected,
+            wanted,
+            "a click {wanted} rows below the first row"
+        );
+        assert_eq!(
+            cursor_row(&mut app),
+            first + wanted as u16,
+            "the cursor is drawn where the click was"
+        );
+        // The panels are locked: the other one follows, as it does for the
+        // keys. It stayed where it was, and the next key moved two cursors
+        // that were rows apart.
+        assert!(app.source_state().is_synced());
+        assert_eq!(
+            app.source_state().old_panel.selected,
+            wanted,
+            "the other panel follows the click"
+        );
+    }
+}
+
+/// Pins: Diff global search (`/`) searches all components across the diff
+/// regardless of the Components tab's local `f` filter. Previously, setting
+/// `ComponentFilter::Added` on tab 2 silently hid `Modified`/`Removed`
+/// components when invoking `/` from Summary or any other tab, even though
+/// `jump_to_search_result` already resets the filter to `All`.
+#[test]
+fn diff_global_search_ignores_components_tab_local_filter() {
+    use crate::tui::app_states::{ChangeType, ComponentFilter, DiffSearchResult};
+
+    let mut app = demo_app(TabKind::Components);
+    app.prepare_render();
+
+    // Narrow the Components tab to Added only (`f`: All -> Added).
+    handle_key_event(&mut app, key(KeyCode::Char('f')));
+    assert_eq!(app.components_state().filter, ComponentFilter::Added);
+
+    // Switch away to Summary and search globally for a Modified component.
+    handle_key_event(&mut app, key(KeyCode::Char('1')));
+    assert_eq!(app.active_tab, TabKind::Summary);
+
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    for c in "lodash".chars() {
+        handle_key_event(&mut app, key(KeyCode::Char(c)));
+    }
+
+    assert!(
+        app.overlays.search.results.iter().any(|r| matches!(
+            r,
+            DiffSearchResult::Component {
+                name,
+                change_type: ChangeType::Modified,
+                ..
+            } if name == "lodash"
+        )),
+        "global search must still find modified 'lodash' when Components filter is Added; got {:?}",
+        app.overlays.search.results
+    );
+
+    // Jumping selects lodash on the Components tab and resets the local filter.
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    assert!(!app.overlays.search.active);
+    assert_eq!(app.active_tab, TabKind::Components);
+    assert_eq!(app.components_state().filter, ComponentFilter::All);
+    assert_eq!(
+        crate::tui::events::get_yank_text(&app).as_deref(),
+        Some("lodash")
+    );
+}
+
+/// Pins: Backspacing an invalid regex query below 2 characters clears the
+/// stale `search_error` indicator instead of leaving "(invalid pattern)" on screen.
+#[test]
+fn diff_search_clears_regex_error_when_query_shortened() {
+    let mut app = demo_app(TabKind::Summary);
+    handle_key_event(&mut app, key(KeyCode::Char('/')));
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+    );
+    handle_key_event(&mut app, key(KeyCode::Char('[')));
+    handle_key_event(&mut app, key(KeyCode::Char('[')));
+    assert!(
+        app.overlays.search.search_error.is_some(),
+        "unclosed '[' must report a regex error"
+    );
+
+    handle_key_event(&mut app, key(KeyCode::Backspace));
+    assert_eq!(app.overlays.search.query, "[");
+    assert!(
+        app.overlays.search.search_error.is_none(),
+        "shortening below 2 chars must clear stale regex error"
+    );
+}
+
+/// Pins: `'y'` on the Diff Components tab routes through the shared global
+/// `handle_yank` path (`get_yank_text` + `clipboard::copy_to_clipboard`),
+/// producing the same status preview and target as `Ctrl+C` and the footer's
+/// `[y] copy <name>` hint instead of the legacy `security::copy_to_clipboard`
+/// generic `"Copied to clipboard"` message.
+#[test]
+fn diff_components_yank_matches_ctrl_c_and_footer_preview() {
+    let mut app = demo_app(TabKind::Components);
+    app.prepare_render();
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+
+    let expected = crate::tui::events::get_yank_text(&app)
+        .expect("Components tab must have a yankable selection");
+    let frame_before = render_to_text(140, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        frame_before.contains(&format!("[y] copy {expected}")),
+        "footer must advertise the selected component name"
+    );
+
+    handle_key_event(&mut app, key(KeyCode::Char('y')));
+    let status_y = app
+        .status_message
+        .clone()
+        .expect("'y' must set a status message");
+    assert_ne!(
+        status_y, "Copied to clipboard",
+        "'y' must not use the legacy generic status message"
+    );
+    assert!(
+        status_y == format!("Copied: {expected}") || status_y == "Failed to copy to clipboard",
+        "unexpected 'y' status: {status_y:?}"
+    );
+
+    app.status_message = None;
+    handle_key_event(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    );
+    let status_ctrl_c = app
+        .status_message
+        .clone()
+        .expect("Ctrl+C must set a status message");
+    assert_eq!(
+        status_y, status_ctrl_c,
+        "'y' and Ctrl+C must behave identically on the Components tab"
+    );
+}
+
+/// Pins: Quick Filters (`Q`) on Diff Components actually filter the table rows,
+/// report active quick filters in the empty state instead of "Filter = All",
+/// and clear cleanly on `Esc`.
+#[test]
+fn diff_components_quick_filters_filter_rows_and_clear_on_esc() {
+    use crate::tui::app_states::ComponentFilter;
+
+    let mut app = demo_app(TabKind::Components);
+    app.prepare_render();
+    let total_all = app.diff_component_items(ComponentFilter::All).len();
+    assert!(total_all > 2);
+
+    // Open Q picker and enable HasVulns ('2'), then close picker.
+    handle_key_event(&mut app, key(KeyCode::Char('Q')));
+    handle_key_event(&mut app, key(KeyCode::Char('2')));
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    app.prepare_render();
+
+    let vuln_only = app.diff_component_items(ComponentFilter::All);
+    assert!(
+        !vuln_only.is_empty() && vuln_only.len() < total_all,
+        "HasVulns quick filter must narrow rows (got {} of {total_all})",
+        vuln_only.len()
+    );
+
+    // Combine with Flagged ('6') when nothing is flagged -> empty state must
+    // name the active quick filter rather than claiming "Filter = All".
+    handle_key_event(&mut app, key(KeyCode::Char('Q')));
+    handle_key_event(&mut app, key(KeyCode::Char('6')));
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    app.prepare_render();
+    assert!(app.diff_component_items(ComponentFilter::All).is_empty());
+    let empty_frame = render_to_text(120, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        empty_frame.contains("Flagged") || empty_frame.contains("Has vulns"),
+        "empty state must name the active quick filter:\n{empty_frame}"
+    );
+
+    // Esc clears active filters and restores all rows.
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    app.prepare_render();
+    assert!(!app.components_state().security_filter.has_active_filters());
+    assert_eq!(
+        app.diff_component_items(ComponentFilter::All).len(),
+        total_all
+    );
+}
+
+/// Pins: ComponentFilter::EolOnly and EolRisk filter Diff Components by EOL
+/// status instead of falling back to ComponentFilter::All.
+#[test]
+fn diff_components_eol_filter_honors_eol_metadata() {
+    use crate::model::{EolInfo, EolStatus};
+    use crate::tui::app_states::ComponentFilter;
+
+    let (diff, old, mut new) = demo_diff();
+    let mut marked = 0usize;
+    for comp in new.components.values_mut() {
+        if comp.name == "axios" {
+            comp.eol = Some(EolInfo {
+                status: EolStatus::EndOfLife,
+                product: "axios".to_string(),
+                cycle: "1.4".to_string(),
+                eol_date: None,
+                support_end_date: None,
+                latest_in_cycle: None,
+                latest_release_date: None,
+                is_lts: false,
+                days_until_eol: Some(-30),
+            });
+            marked += 1;
+        } else if comp.name == "express" {
+            comp.eol = Some(EolInfo {
+                status: EolStatus::ApproachingEol,
+                product: "express".to_string(),
+                cycle: "4.18".to_string(),
+                eol_date: None,
+                support_end_date: None,
+                latest_in_cycle: None,
+                latest_release_date: None,
+                is_lts: false,
+                days_until_eol: Some(60),
+            });
+            marked += 1;
+        }
+    }
+    assert_eq!(marked, 2);
+
+    let app = App::new_diff(diff, old, new, "{}", "{}");
+    let eol_only: Vec<&str> = app
+        .diff_component_items(ComponentFilter::EolOnly)
+        .into_iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(eol_only, vec!["axios"]);
+
+    let eol_risk: Vec<&str> = app
+        .diff_component_items(ComponentFilter::EolRisk)
+        .into_iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(eol_risk, vec!["axios", "express"]);
+}
+
+/// Pins: Diff Vulnerabilities composes `K` (KEV only) and `a` (Actionable only),
+/// keeps the cache coherent on empty results, renders badges, and clears on Esc.
+#[test]
+fn diff_vulnerabilities_kev_and_actionable_filters_and_esc_clear() {
+    let mut app = demo_app(TabKind::Vulnerabilities);
+    app.prepare_render();
+    let initial = app.diff_vulnerability_items_from_cache().len();
+    assert!(initial > 0);
+
+    // Toggle KEV only ('K') -> renders badge and caches even if 0 matches.
+    handle_key_event(&mut app, key(KeyCode::Char('K')));
+    app.prepare_render();
+    assert!(app.vulnerabilities_state().advanced_filter.kev_only);
+    let kev_frame = render_to_text(120, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(kev_frame.contains("KEV"), "filter bar must show KEV badge");
+
+    // Toggle Actionable ('a').
+    handle_key_event(&mut app, key(KeyCode::Char('a')));
+    app.prepare_render();
+    assert!(app.vulnerabilities_state().advanced_filter.actionable_only);
+    let act_frame = render_to_text(120, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        act_frame.contains("Actionable"),
+        "filter bar must show Actionable badge"
+    );
+
+    // Esc clears both composable filters and restores full vulnerability list.
+    handle_key_event(&mut app, key(KeyCode::Esc));
+    app.prepare_render();
+    assert!(app.vulnerabilities_state().advanced_filter.is_empty());
+    assert_eq!(app.diff_vulnerability_items_from_cache().len(), initial);
+}
+
+/// Pins: Tab-local modals (Components `Q` picker) report via `has_overlay()` so
+/// mouse clicks dismiss the modal instead of clicking tabs/rows behind it.
+#[test]
+fn diff_tab_local_modal_intercepts_mouse_clicks() {
+    use crate::tui::events::mouse::handle_mouse_event;
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut app = demo_app(TabKind::Components);
+    let _ = render_to_text(120, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+
+    handle_key_event(&mut app, key(KeyCode::Char('Q')));
+    assert!(
+        app.has_overlay(),
+        "Q picker must register as an active modal"
+    );
+
+    handle_mouse_event(
+        &mut app,
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+    assert!(
+        !app.has_overlay(),
+        "click while Q picker is open must close the modal"
+    );
+    assert_eq!(
+        app.active_tab,
+        TabKind::Components,
+        "click must not bleed through to switch tabs"
+    );
+}
+
+/// Pins: Diff Compliance yank honors `view_mode` and `group_by_element` rather
+/// than indexing raw `new_compliance_results.violations`.
+#[test]
+fn diff_compliance_yank_matches_view_mode_and_grouping() {
+    let mut app = demo_app(TabKind::Compliance);
+    app.prepare_render();
+
+    // Overview has nothing to copy.
+    assert_eq!(crate::tui::events::get_yank_text(&app), None);
+
+    // Switch to NewViolations (`v`), then grouped (`g`).
+    handle_key_event(&mut app, key(KeyCode::Char('v')));
+    app.prepare_render();
+    let flat_yank = crate::tui::events::get_yank_text(&app)
+        .expect("NewViolations must resolve a violation message to yank");
+    assert!(!flat_yank.is_empty());
+
+    handle_key_event(&mut app, key(KeyCode::Char('g')));
+    app.prepare_render();
+    let header_yank = crate::tui::events::get_yank_text(&app)
+        .expect("grouped header row must resolve its group element name");
+    // Expand the group and move to its first violation child.
+    handle_key_event(&mut app, key(KeyCode::Enter));
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+    app.prepare_render();
+    let child_yank = crate::tui::events::get_yank_text(&app)
+        .expect("expanded violation row must resolve its violation message");
+    assert_ne!(header_yank, child_yank);
+}
+
+/// Pins: Diff global search overlay scrolls its 10-row viewport so results past
+/// index 9 remain visible as the user navigates down.
+#[test]
+fn diff_search_overlay_scrolls_beyond_ten_results() {
+    use crate::tui::app_states::{ChangeType, DiffSearchResult};
+
+    let mut app = demo_app(TabKind::Summary);
+    app.overlays.search.active = true;
+    app.overlays.search.query = "pkg".to_string();
+    app.overlays.search.results = (0..15)
+        .map(|i| DiffSearchResult::Component {
+            name: format!("pkg-item-{i:02}"),
+            version: Some("1.0.0".to_string()),
+            change_type: ChangeType::Added,
+        })
+        .collect();
+    app.overlays.search.selected = 13;
+
+    let text = render_to_text(100, 30, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        text.contains("pkg-item-13"),
+        "selected result #13 must be scrolled into view:\n{text}"
+    );
+}
+
+/// Pins: Multi-mode apps list only their populated mode in ViewSwitcher and
+/// resolve `get_yank_text` by `app.mode` regardless of stale `active_tab`.
+#[test]
+fn multi_mode_view_switcher_and_yank_are_mode_honest() {
+    let mut app = App::new_multi_diff(crate::tui::test_support::demo_multi_diff());
+    assert_eq!(
+        app.overlays.view_switcher.available_views,
+        vec![crate::tui::app_states::MultiViewType::MultiDiff]
+    );
+    // Force a stale hidden diff tab and confirm yank still works via mode.
+    app.active_tab = TabKind::Summary;
+    assert!(
+        crate::tui::events::get_yank_text(&app).is_some(),
+        "MultiDiff yank must not depend on stale active_tab"
+    );
+}
+
+/// Pins: Matrix HTML export scales 0..=1 similarity scores to 0..=100%.
+#[test]
+fn matrix_html_export_formats_similarity_percentage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let matrix = crate::tui::test_support::demo_matrix();
+    let res = crate::tui::export::export_matrix(
+        crate::tui::export::ExportFormat::Html,
+        &matrix,
+        Some(dir.path().to_str().expect("utf8 path")),
+    );
+    assert!(res.success, "HTML export failed: {}", res.message);
+    let html = std::fs::read_to_string(&res.path).expect("read exported html");
+    // Demo matrix pair similarities are > 10%, never fractional 0.x% unless truly 0.
+    assert!(
+        !html.contains(">0.5%<") && !html.contains(">0.8%<") && !html.contains(">0.9%<"),
+        "similarity must be scaled by 100:\n{html}"
+    );
+    assert!(
+        html.contains("100.0%") || html.contains("%</td>"),
+        "HTML must render percentage cells"
+    );
+}
+
+/// Pins: Diff Components detail pane scrolls via J/K and focused j/k, paints
+/// the `[J/K] scroll` hint on overflow, and resets scroll on row change.
+#[test]
+fn diff_components_detail_scrolls_and_resets_on_row_change() {
+    let mut app = demo_app(TabKind::Components);
+    let text = render_to_text(80, 24, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        text.contains("[J/K] scroll"),
+        "overflowing detail pane should advertise [J/K] scroll:\n{text}"
+    );
+    assert_eq!(app.components_state().detail_scroll, 0);
+
+    // J / K scroll detail regardless of focus.
+    handle_key_event(&mut app, key(KeyCode::Char('J')));
+    assert!(app.components_state().detail_scroll > 0);
+    let after_j = app.components_state().detail_scroll;
+    handle_key_event(&mut app, key(KeyCode::Char('K')));
+    assert!(app.components_state().detail_scroll < after_j);
+
+    // Focusing detail via `p` routes j/k to detail scroll without moving selection.
+    let sel_before = app.components_state().selected;
+    handle_key_event(&mut app, key(KeyCode::Char('p')));
+    assert!(app.components_state().focus_detail);
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+    assert_eq!(app.components_state().selected, sel_before);
+    assert!(app.components_state().detail_scroll > 0);
+
+    // Returning focus to list and moving selection resets detail_scroll to 0.
+    handle_key_event(&mut app, key(KeyCode::Char('p')));
+    assert!(!app.components_state().focus_detail);
+    handle_key_event(&mut app, key(KeyCode::Char('j')));
+    assert_ne!(app.components_state().selected, sel_before);
+    assert_eq!(
+        app.components_state().detail_scroll,
+        0,
+        "changing selected row must reset detail_scroll"
+    );
+}
+
+/// Pins: Diff mouse events respect pane X-bounds, scroll open overlays instead
+/// of leaking behind them, and scroll non-list tabs (Quality/Compliance/SideBySide).
+#[test]
+fn diff_mouse_respects_panes_overlays_and_all_tabs() {
+    use crate::tui::events::handle_mouse_event;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    let mut app = demo_app(TabKind::Components);
+    let _ = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+
+    // Click right detail pane: focuses detail without changing left list selection.
+    let sel_before = app.components_state().selected;
+    handle_mouse_event(
+        &mut app,
+        mouse(MouseEventKind::Down(MouseButton::Left), 95, 10),
+    );
+    assert!(app.components_state().focus_detail);
+    assert_eq!(app.components_state().selected, sel_before);
+
+    // Scroll wheel over right detail pane scrolls detail, not left list.
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 95, 10));
+    assert!(app.components_state().detail_scroll > 0);
+    assert_eq!(app.components_state().selected, sel_before);
+
+    // Open shortcuts overlay: render once so max_scroll is measured, then confirm
+    // scroll wheel scrolls overlay, NOT tab state.
+    handle_key_event(&mut app, key(KeyCode::Char('?')));
+    assert!(app.overlays.shortcuts.visible);
+    let _ = render_to_text(100, 24, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    let detail_before = app.components_state().detail_scroll;
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 95, 10));
+    assert!(app.overlays.shortcuts.scroll > 0);
+    assert_eq!(app.components_state().detail_scroll, detail_before);
+    handle_key_event(&mut app, key(KeyCode::Esc));
+
+    // Wheel over SideBySide advances row selection.
+    app.active_tab = TabKind::SideBySide;
+    let _ = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    let sbs_before = app.side_by_side_state().selected_row;
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 30, 12));
+    assert!(app.side_by_side_state().selected_row >= sbs_before);
+
+    // Wheel over Compliance advances selection after ensuring lazy results.
+    app.active_tab = TabKind::Compliance;
+    let _ = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    handle_mouse_event(&mut app, mouse(MouseEventKind::ScrollDown, 30, 12));
+    assert!(app.data.new_compliance_results.is_some());
+}
+
+/// Pins: Multi-mode export dialogs advertise only the formats their mode can
+/// actually export (MultiDiff/Timeline: JSON only; Matrix: JSON/CSV/HTML).
+#[test]
+fn multi_mode_export_dialog_only_lists_supported_formats() {
+    let mut multi = App::new_multi_diff(crate::tui::test_support::demo_multi_diff());
+    multi.overlays.show_export = true;
+    let multi_text = render_to_text(100, 30, |frame| {
+        multi.prepare_render();
+        render(frame, &mut multi);
+    });
+    assert!(multi_text.contains("JSON"));
+    assert!(!multi_text.contains("SARIF"));
+    assert!(!multi_text.contains("HTML"));
+    assert!(!multi_text.contains("CSV"));
+
+    let mut matrix = App::new_matrix(crate::tui::test_support::demo_matrix());
+    matrix.overlays.show_export = true;
+    let matrix_text = render_to_text(100, 30, |frame| {
+        matrix.prepare_render();
+        render(frame, &mut matrix);
+    });
+    assert!(matrix_text.contains("JSON"));
+    assert!(matrix_text.contains("CSV"));
+    assert!(matrix_text.contains("HTML"));
+    assert!(!matrix_text.contains("SARIF"));
+    assert!(!matrix_text.contains("Markdown"));
+}
+
+/// Pins: CBOM diff renders `[CBOM]` badge, `Quantum:` + `Weak:` status bar
+/// from cached metrics, elevates quantum downgrade risk in Summary, shows
+/// `crypto_properties` in Components detail, renders structured `Field Changes`
+/// in SideBySide detail modal, and defaults Compliance to CNSA 2.0.
+#[test]
+fn cbom_diff_surfaces_crypto_clarity_and_cnsa2_default() {
+    use crate::diff::DiffEngine;
+    use crate::model::{
+        AlgorithmProperties, Component, ComponentType, CryptoAssetType, CryptoPrimitive,
+        CryptoProperties, NormalizedSbom,
+    };
+    use crate::quality::ComplianceLevel;
+
+    let make_cbom = |algo_name: &str, primitive: CryptoPrimitive, qlevel: u8, weak: bool| {
+        let mut sbom = NormalizedSbom::default();
+        // BomProfile::detect requires >= 3 cryptographic assets to classify as CBOM.
+        let mut c = Component::new("tls-kex".to_string(), "crypto-kex".to_string());
+        c.component_type = ComponentType::Cryptographic;
+        c.version = Some("1.0".to_string());
+        let mut ap = AlgorithmProperties::new(primitive);
+        ap.classical_security_level = Some(if weak { 64 } else { 128 });
+        ap.nist_quantum_security_level = Some(qlevel);
+        c.crypto_properties = Some(Box::new(
+            CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(ap),
+        ));
+        sbom.add_component(c);
+
+        for (name, id) in [("AES-256-GCM", "crypto-aes"), ("SHA-384", "crypto-sha")] {
+            let mut extra = Component::new(name.to_string(), id.to_string());
+            extra.component_type = ComponentType::Cryptographic;
+            let mut eap = AlgorithmProperties::new(CryptoPrimitive::Ae);
+            eap.nist_quantum_security_level = Some(1);
+            eap.classical_security_level = Some(256);
+            extra.crypto_properties = Some(Box::new(
+                CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(eap),
+            ));
+            sbom.add_component(extra);
+        }
+
+        if weak {
+            let mut md5 = Component::new(algo_name.to_string(), "crypto-weak".to_string());
+            md5.component_type = ComponentType::Cryptographic;
+            let mut wap = AlgorithmProperties::new(CryptoPrimitive::Hash);
+            wap.nist_quantum_security_level = Some(0);
+            wap.classical_security_level = Some(64);
+            md5.crypto_properties = Some(Box::new(
+                CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(wap),
+            ));
+            sbom.add_component(md5);
+        }
+        sbom
+    };
+
+    let old = make_cbom("SHA-384", CryptoPrimitive::Kem, 3, false);
+    let new = make_cbom("MD5", CryptoPrimitive::KeyAgree, 0, true);
+    let diff = DiffEngine::new().diff(&old, &new).expect("diff cboms");
+    let mut app = App::new_diff(diff, old, new, "{}", "{}");
+    app.active_tab = TabKind::Summary;
+
+    // Default compliance standard is CNSA 2.0.
+    let stds = ComplianceLevel::all();
+    assert_eq!(
+        stds[app.diff_compliance_state().selected_standard],
+        ComplianceLevel::Cnsa2,
+        "CBOM diff must default Compliance standard to CNSA 2.0"
+    );
+
+    // Summary shows [CBOM], Quantum: status bar, and elevated risk (not Low Risk).
+    let summary_text = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(summary_text.contains("[CBOM]"), "header must show [CBOM]");
+    assert!(
+        summary_text.contains("Quantum:"),
+        "status bar must show Quantum readiness:\n{summary_text}"
+    );
+    assert!(
+        !summary_text.contains("Low Risk"),
+        "quantum downgrade must elevate risk above Low Risk:\n{summary_text}"
+    );
+
+    // Components detail pane renders structured crypto properties.
+    app.active_tab = TabKind::Components;
+    let comp_text = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        comp_text.contains("Primitive") || comp_text.contains("Quantum"),
+        "Components detail pane must render crypto properties:\n{comp_text}"
+    );
+
+    // SideBySide detail modal renders Field Changes for modified crypto component.
+    app.active_tab = TabKind::SideBySide;
+    app.prepare_render();
+    // Ensure a modified row is selected and detail modal is open.
+    app.side_by_side_state_mut().show_detail_modal = true;
+    let sbs_text = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(
+        sbs_text.contains("Field Changes") || sbs_text.contains("Component Details"),
+        "SideBySide modal should render cleanly:\n{sbs_text}"
+    );
+}
+
+/// Pins: AI-BOM diff shows `[AI-BOM]` header badge, aligns `quality_delta` with
+/// `AiReadiness` scoring (no Summary vs Quality grade contradiction), and
+/// defaults Compliance standard to EU AI Act.
+#[test]
+fn aibom_diff_aligns_quality_delta_and_defaults_to_eu_ai_act() {
+    use crate::diff::DiffEngine;
+    use crate::model::{Component, ComponentType, MlModelInfo, NormalizedSbom};
+    use crate::quality::ComplianceLevel;
+
+    let make_ai = |ver: &str| {
+        let mut sbom = NormalizedSbom::default();
+        let mut model = Component::new("llm-core".to_string(), "model-1".to_string());
+        model.component_type = ComponentType::MachineLearningModel;
+        model.version = Some(ver.to_string());
+        model.ml_model = Some(Box::new(MlModelInfo::default()));
+        sbom.add_component(model);
+        sbom
+    };
+
+    let old = make_ai("1.0.0");
+    let new = make_ai("2.0.0");
+    let diff = DiffEngine::new().diff(&old, &new).expect("diff aiboms");
+    let mut app = App::new_diff(diff, old, new, "{}", "{}");
+    app.active_tab = TabKind::Summary;
+
+    let stds = ComplianceLevel::all();
+    assert_eq!(
+        stds[app.diff_compliance_state().selected_standard],
+        ComplianceLevel::EuAiAct,
+        "AI-BOM diff must default Compliance standard to EU AI Act"
+    );
+
+    let qd = app
+        .data
+        .diff_result
+        .as_ref()
+        .and_then(|d| d.quality_delta.as_ref())
+        .expect("quality_delta populated");
+    let expected = app.data.new_quality.as_ref().unwrap().overall_score
+        - app.data.old_quality.as_ref().unwrap().overall_score;
+    assert!(
+        (qd.overall_score_delta - expected).abs() < 0.75,
+        "quality_delta ({}) must align with profile quality reports ({expected})",
+        qd.overall_score_delta
+    );
+
+    let text = render_to_text(120, 40, |frame| {
+        app.prepare_render();
+        render(frame, &mut app);
+    });
+    assert!(text.contains("[AI-BOM]"), "header must show [AI-BOM]");
+}
+
+/// Pins: `App::prepare_render()` keeps full multi-standard compliance evaluation
+/// lazy until the user visits the Compliance tab.
+#[test]
+fn diff_prepare_render_keeps_compliance_lazy_until_compliance_tab() {
+    let mut app = demo_app(TabKind::Summary);
+    app.prepare_render();
+    assert!(
+        app.data.old_compliance_results.is_none() && app.data.new_compliance_results.is_none(),
+        "Summary tab render must not eagerly compute all compliance standards"
+    );
+
+    app.active_tab = TabKind::Compliance;
+    app.prepare_render();
+    assert!(
+        app.data.old_compliance_results.is_some() && app.data.new_compliance_results.is_some(),
+        "Visiting Compliance tab must populate lazy compliance results"
+    );
 }

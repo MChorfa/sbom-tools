@@ -173,7 +173,9 @@ impl Default for MultiFieldWeights {
 }
 
 impl FuzzyMatchConfig {
-    /// Strict matching for security-critical scenarios
+    /// Strict matching: the default. Pairs components whose names differ
+    /// only in spelling details (separators, case, a one-character typo in a
+    /// long name) and keeps similar names of different packages apart.
     #[must_use]
     pub const fn strict() -> Self {
         Self {
@@ -186,7 +188,10 @@ impl FuzzyMatchConfig {
         }
     }
 
-    /// Balanced matching for general diff operations
+    /// Balanced matching: pairs more renames than [`strict`](Self::strict)
+    /// and also pairs some different packages with similar names
+    /// (`request`/`requests`, `babel-core`/`babel-cli`). The default until
+    /// v0.5.0.
     #[must_use]
     pub const fn balanced() -> Self {
         Self {
@@ -226,7 +231,10 @@ impl FuzzyMatchConfig {
         self
     }
 
-    /// Strict matching with multi-field scoring for security scenarios.
+    /// Strict matching with multi-field scoring for security scenarios:
+    /// the other fields can keep two similar names apart (another ecosystem,
+    /// a distant version) and cannot pair two names the strict threshold
+    /// keeps apart. A rename that also changed its version may go unpaired.
     #[must_use]
     pub const fn strict_multi_field() -> Self {
         Self::strict().with_multi_field(MultiFieldWeights::security_focused())
@@ -243,7 +251,7 @@ impl FuzzyMatchConfig {
     /// Supported presets:
     /// - "strict", "balanced", "permissive" - single-field (name only)
     /// - "strict-multi", "balanced-multi" - multi-field scoring enabled
-    /// - "security-focused" - strict matching with security-weighted multi-field scoring
+    /// - "security-focused" - another name for "strict-multi"
     #[must_use]
     pub fn from_preset(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
@@ -257,21 +265,28 @@ impl FuzzyMatchConfig {
         }
     }
 
-    /// Security-focused preset: strict thresholds with multi-field scoring
-    /// weighted toward security-relevant fields.
+    /// Security-focused preset: the strict threshold on a multi-field score
+    /// weighted toward ecosystem and version. The same configuration as
+    /// [`strict_multi_field`](Self::strict_multi_field).
+    ///
+    /// Half of a multi-field score is the name and the rest the other
+    /// fields, so a threshold below the strict one lets fields that agree
+    /// make up for a name that does not. Until v0.5.0 the threshold was 0.85,
+    /// and a look-alike in the same ecosystem at the same version paired on
+    /// a name score of 0.80 (`lodash`/`lodahs`).
     #[must_use]
-    pub fn security_focused() -> Self {
-        Self {
-            threshold: 0.85,
-            field_weights: Some(MultiFieldWeights::security_focused()),
-            ..Self::strict()
-        }
+    pub const fn security_focused() -> Self {
+        Self::strict_multi_field()
     }
 }
 
 impl Default for FuzzyMatchConfig {
+    /// [`strict`](Self::strict). A false pairing hides a new package, and its
+    /// vulnerabilities, behind a "modified" entry, so the default favours a
+    /// missed pairing (one extra added and one extra removed line) over a
+    /// false one.
     fn default() -> Self {
-        Self::balanced()
+        Self::strict()
     }
 }
 

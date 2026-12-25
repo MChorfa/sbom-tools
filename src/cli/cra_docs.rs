@@ -13,7 +13,7 @@
 //! left as `_TBD_` so the operator can complete the document by hand.
 
 use crate::model::{ConformityRoute, CraProductClass, CraSidecarMetadata, NormalizedSbom};
-use crate::pipeline::parse_sbom_with_context;
+use crate::pipeline::{parse_sbom_with_context, write_file};
 use crate::quality::{ComplianceLevel, ComplianceResult};
 use crate::reports::escape::{
     escape_markdown_inline, markdown_link_destination, markdown_url_or_text,
@@ -126,29 +126,25 @@ pub fn run_cra_docs_with_force(
     std::fs::create_dir_all(&output_dir)
         .with_context(|| format!("creating output directory {}", output_dir.display()))?;
 
-    write_doc(
+    write_file(
         &output_dir.join(DOSSIER_FILES[0]),
-        &render_doc(sbom, sidecar, effective_class, route),
+        render_doc(sbom, sidecar, effective_class, route),
     )?;
-    write_doc(
+    write_file(
         &output_dir.join(DOSSIER_FILES[1]),
-        &render_tech_doc(sbom, sidecar, effective_class, route, &compliance),
+        render_tech_doc(sbom, sidecar, effective_class, route, &compliance),
     )?;
-    write_doc(
+    write_file(
         &output_dir.join(DOSSIER_FILES[2]),
-        &render_vuln_policy(sbom, sidecar),
+        render_vuln_policy(sbom, sidecar),
     )?;
 
-    println!(
+    tracing::info!(
         "CRA dossier written to {} ({} files)",
-        output_dir.display(),
-        3
+        crate::reports::escape::sanitize_path(&output_dir),
+        DOSSIER_FILES.len()
     );
     Ok(())
-}
-
-fn write_doc(path: &std::path::Path, content: &str) -> Result<()> {
-    std::fs::write(path, content).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Render the EU Declaration of Conformity (Annex V) template.
@@ -289,7 +285,7 @@ fn render_tech_doc(
     );
     let support_end = sidecar
         .and_then(|s| s.support_end_date)
-        .map(|d| d.format("%Y-%m-%d").to_string())
+        .map(|d| d.strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "_TBD: support end date (CRA Art. 13(8))_".to_string());
 
     let adjacent_regulation_md = render_adjacent_regulation_section(sidecar);
@@ -518,7 +514,7 @@ fn render_adjacent_regulation_section(sidecar: Option<&CraSidecarMetadata>) -> S
              - Once superseded by the CRA, RED references in the SBOM / \
              technical documentation should be retired and replaced with \
              the matching CRA Annex I requirement.\n\n",
-            until.format("%Y-%m-%d"),
+            until.strftime("%Y-%m-%d"),
         ));
     }
 
@@ -813,9 +809,8 @@ mod tests {
         let mut sbom = NormalizedSbom::default();
         sbom.add_component(Component::new("c".to_string(), "c".to_string()));
         // The shared test clock (tests/common/clock.rs).
-        let as_of = chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-            .expect("valid instant")
-            .with_timezone(&chrono::Utc);
+        let as_of =
+            crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid instant");
         let result = ComplianceChecker::new(ComplianceLevel::CraPhase2)
             .with_as_of(as_of)
             .check(&sbom);

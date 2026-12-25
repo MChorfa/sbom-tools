@@ -53,9 +53,7 @@ pub use custom_rules::{
     RulesSummary,
 };
 pub use ecosystem_config::{
-    ConfigError, CustomEquivalence, CustomRules, EcosystemConfig, EcosystemRulesConfig,
-    GlobalSettings, GroupMigration, ImportMapping, NormalizationConfig, PackageGroup,
-    ScopeHandling, SecurityConfig, TyposquatEntry, VersionSpec, VersioningConfig,
+    ConfigError, EcosystemConfig, EcosystemRulesConfig, NormalizationConfig, ScopeHandling,
 };
 pub use index::{
     BatchCandidateConfig, BatchCandidateGenerator, BatchCandidateResult, BatchCandidateStats,
@@ -128,6 +126,13 @@ impl FuzzyMatcher {
         &self.config
     }
 
+    /// Use the given ecosystem rules to decide when two names are equal
+    /// under their ecosystem's normalisation, instead of the built-in ones.
+    pub fn with_ecosystem_rules(mut self, rules: EcosystemRules) -> Self {
+        self.ecosystem_rules = rules;
+        self
+    }
+
     /// Create a matcher with a custom alias table
     pub fn with_alias_table(mut self, table: AliasTable) -> Self {
         self.alias_table = table;
@@ -169,7 +174,9 @@ impl FuzzyMatcher {
                     0.0
                 }
             }
-            TierOutcome::CrossEcosystemRejected { .. } => 0.0,
+            TierOutcome::CrossEcosystemRejected { .. } | TierOutcome::IncompatibleComponentType => {
+                0.0
+            }
         }
     }
 
@@ -205,6 +212,17 @@ impl FuzzyMatcher {
                     outcome: TierOutcome::ExactPurl,
                 };
             }
+        }
+
+        // Cross-domain type guard: an ML model and a dataset (or either and a
+        // cryptographic asset) sharing a name (e.g. model "mnist" vs training
+        // dataset "mnist") are distinct artifacts and must not match on name
+        // similarity alone when they do not share an exact PURL.
+        if component_domain_incompatible(a, b) {
+            return ScoredPair {
+                score: 0.0,
+                outcome: TierOutcome::IncompatibleComponentType,
+            };
         }
 
         let identical_names = a.name.to_lowercase() == b.name.to_lowercase();
@@ -261,7 +279,12 @@ impl FuzzyMatcher {
         // neighbors (~0.95) outbid a component's own exact-name counterpart
         // in the assignment. The anchor is tier-level rather than inside the
         // fuzzy scorer so it holds in multi-field mode too.
-        if self.config.use_ecosystem_rules && self.ecosystem_normalized_names_equal(a, b) {
+        if self.config.use_ecosystem_rules
+            && (self.ecosystem_normalized_names_equal(a, b)
+                // The namespace of a package in the name, in the group, or
+                // in the PURL alone: one package, spelled three ways.
+                || (!identical_names && self.ecosystem_rules.same_qualified_name(a, b)))
+        {
             return ScoredPair {
                 score: 1.0,
                 outcome: TierOutcome::EcosystemRule,
@@ -418,7 +441,12 @@ impl FuzzyMatcher {
         // Token-based similarity (catches reordered names like "react-dom" vs "dom-react")
         let token_score = Self::compute_token_similarity(&name_a, &name_b);
 
-        // Phonetic similarity (catches typos like "color" vs "colour")
+        // Phonetic (Soundex) agreement. Reported in the explanation as
+        // supporting evidence only: it never raises the score. Two package
+        // names that share a Soundex code are as likely to be different
+        // packages as the same one (`glob`/`gulp`, `request`/`requests`), and
+        // look-alike names share a code by construction, so letting it lift
+        // a pair to a threshold merged unrelated and typosquatted packages.
         let phonetic_score = Self::compute_phonetic_similarity(&name_a, &name_b);
 
         // Weighted combination of character-based scores
@@ -427,13 +455,24 @@ impl FuzzyMatcher {
             lev_score * self.config.levenshtein_weight,
         );
 
-        // Use the MAXIMUM of character, token, and phonetic scores
-        // This allows each method to catch different types of variations
-        let combined = char_score.max(token_score).max(phonetic_score * 0.85);
+        // Use the MAXIMUM of the character and token scores: each catches a
+        // different kind of variation (typos and separators; reordered
+        // tokens).
+        let combined = char_score.max(token_score);
 
-        // Version-aware boost (semantic version similarity)
-        let version_boost =
-            Self::compute_version_similarity(a.version.as_ref(), b.version.as_ref());
+        // Version-aware boost (semantic version similarity), for a pair
+        // whose names alone reach the threshold. Agreeing versions choose
+        // between names that already match (two versions of a renamed
+        // package); they are no evidence that two different names are one
+        // package. A look-alike copies the version of the package it
+        // imitates, so a boost that could carry a pair over the threshold
+        // paired `request` with `requests` and `cross-env` with `crossenv`
+        // at one version, and the look-alike was not reported as added.
+        let version_boost = if combined >= self.config.threshold {
+            Self::compute_version_similarity(a.version.as_ref(), b.version.as_ref())
+        } else {
+            0.0
+        };
 
         let uncapped = (combined + version_boost).min(1.0);
         let capped = !identical_names && uncapped > NON_IDENTICAL_NAME_CAP;
@@ -575,7 +614,7 @@ impl FuzzyMatcher {
 
 impl Default for FuzzyMatcher {
     fn default() -> Self {
-        Self::new(FuzzyMatchConfig::balanced())
+        Self::new(FuzzyMatchConfig::default())
     }
 }
 
@@ -612,6 +651,8 @@ enum TierOutcome {
     CrossEcosystemRejected {
         reason: CrossEcoRejection,
     },
+    /// Disjoint specialized domains (ML model vs dataset vs cryptographic asset)
+    IncompatibleComponentType,
     Fuzzy {
         breakdown: FuzzyBreakdown,
     },
@@ -727,7 +768,8 @@ impl ComponentMatcher for FuzzyMatcher {
             }
             TierOutcome::Fuzzy { .. }
             | TierOutcome::MultiField { .. }
-            | TierOutcome::CrossEcosystemRejected { .. } => MatchResult::no_match(),
+            | TierOutcome::CrossEcosystemRejected { .. }
+            | TierOutcome::IncompatibleComponentType => MatchResult::no_match(),
         }
     }
 
@@ -830,6 +872,10 @@ impl ComponentMatcher for FuzzyMatcher {
                     ),
                 })
             }
+            TierOutcome::IncompatibleComponentType => MatchExplanation::no_match(format!(
+                "'{}' ({}) and '{}' ({}) belong to incompatible component domains",
+                a.name, a.component_type, b.name, b.component_type,
+            )),
             TierOutcome::Fuzzy { breakdown } => {
                 let is_match = scored.score >= self.config.threshold;
                 let mut explanation = if is_match {
@@ -879,16 +925,19 @@ impl ComponentMatcher for FuzzyMatcher {
                         raw_score: breakdown.token_score,
                         weighted_score: breakdown.token_score,
                         description: format!(
-                            "Jaccard on name tokens = {:.2}; final = max(char blend {:.2}, token, phonetic × 0.85)",
+                            "Jaccard on name tokens = {:.2}; final = max(char blend {:.2}, token)",
                             breakdown.token_score, breakdown.char_score
                         ),
                     })
                     .with_score_component(ScoreComponent {
                         name: "Phonetic".to_string(),
-                        weight: 0.85,
+                        weight: 0.0,
                         raw_score: breakdown.phonetic_score,
-                        weighted_score: breakdown.phonetic_score * 0.85,
-                        description: format!("Soundex similarity = {:.2}", breakdown.phonetic_score),
+                        weighted_score: 0.0,
+                        description: format!(
+                            "Soundex similarity = {:.2} (supporting evidence only; not part of the score)",
+                            breakdown.phonetic_score
+                        ),
                     });
 
                 if breakdown.version_boost > 0.0 {
@@ -981,6 +1030,36 @@ const fn is_known_ecosystem(eco: &crate::model::Ecosystem) -> bool {
     )
 }
 
+/// Whether two components belong to disjoint specialized BOM domains
+/// (ML model vs dataset vs cryptographic asset) and must not match on name
+/// similarity alone when they do not share an exact PURL.
+///
+/// Software components (`Library` ↔ `MachineLearningModel` or `Library` ↔ `Data`)
+/// are intentionally allowed to match so fixing a mistyped component's declared
+/// `type` across versions stays a modification rather than a remove + add pair.
+fn component_domain_incompatible(a: &Component, b: &Component) -> bool {
+    use crate::model::ComponentType;
+    let is_model = |c: &Component| {
+        c.component_type == ComponentType::MachineLearningModel || c.ml_model.is_some()
+    };
+    let is_dataset = |c: &Component| c.component_type == ComponentType::Data || c.dataset.is_some();
+    let is_crypto = |c: &Component| {
+        c.component_type == ComponentType::Cryptographic || c.crypto_properties.is_some()
+    };
+
+    let (a_model, b_model) = (is_model(a), is_model(b));
+    let (a_dataset, b_dataset) = (is_dataset(a), is_dataset(b));
+    let (a_crypto, b_crypto) = (is_crypto(a), is_crypto(b));
+
+    // Disjoint specialized domains:
+    // - pure Model vs pure Dataset
+    // - Model/Dataset vs Crypto (unless both share the same domain)
+    ((a_model && !a_dataset) && (b_dataset && !b_model))
+        || ((a_dataset && !a_model) && (b_model && !b_dataset))
+        || ((a_model || a_dataset) && !a_crypto && b_crypto && !b_model && !b_dataset)
+        || ((b_model || b_dataset) && !b_crypto && a_crypto && !a_model && !a_dataset)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,8 +1089,7 @@ mod tests {
         // With permissive threshold (0.70), similar names should match
         assert!(
             score >= 0.70,
-            "lodash-es vs lodash should have score >= 0.70, got {}",
-            score
+            "lodash-es vs lodash should have score >= 0.70, got {score}"
         );
     }
 
@@ -1025,8 +1103,7 @@ mod tests {
         let score = matcher.match_components(&a, &b);
         assert!(
             score < 0.5,
-            "react vs angular should have low score, got {}",
-            score
+            "react vs angular should have low score, got {score}"
         );
     }
 
@@ -1218,8 +1295,7 @@ mod tests {
         // Jaccard: 2 common / 3 total = 0.667
         assert!(
             (score - 0.667).abs() < 0.01,
-            "Partial overlap should be ~0.67, got {}",
-            score
+            "Partial overlap should be ~0.67, got {score}"
         );
     }
 
@@ -1299,9 +1375,41 @@ mod tests {
         // Token similarity is 1.0, blended with character similarity
         assert!(
             score > 0.5,
-            "Reordered names should still match, got {}",
-            score
+            "Reordered names should still match, got {score}"
         );
+    }
+
+    /// Agreeing versions choose between names that already match. They do
+    /// not carry a pair over the threshold: a look-alike copies the version
+    /// of the package it imitates.
+    #[test]
+    fn a_shared_version_does_not_lift_a_pair_over_the_threshold() {
+        let config = FuzzyMatchConfig::strict();
+        let threshold = config.threshold;
+        let matcher = FuzzyMatcher::new(config);
+        for (name_a, name_b) in [("request", "requests"), ("cross-env", "crossenv")] {
+            let mut a = Component::new(name_a.to_string(), format!("{name_a}-id"));
+            a.version = Some("2.88.2".to_string());
+            let mut b = Component::new(name_b.to_string(), format!("{name_b}-id"));
+            b.version = Some("2.88.2".to_string());
+
+            let breakdown = matcher.fuzzy_breakdown(&a, &b, false);
+            assert_eq!(breakdown.version_boost, 0.0, "{name_a} vs {name_b}");
+            assert!(
+                breakdown.total < threshold,
+                "{name_a} vs {name_b} scored {} at one version",
+                breakdown.total
+            );
+        }
+
+        // Names that reach the threshold by themselves still get it.
+        let mut a = Component::new("python-dateutils".to_string(), "a".to_string());
+        a.version = Some("2.8.2".to_string());
+        let mut b = Component::new("python-dateutil".to_string(), "b".to_string());
+        b.version = Some("2.8.2".to_string());
+        let breakdown = matcher.fuzzy_breakdown(&a, &b, false);
+        assert!(breakdown.char_score.max(breakdown.token_score) >= threshold);
+        assert!(breakdown.version_boost > 0.0);
     }
 
     #[test]
@@ -1326,9 +1434,7 @@ mod tests {
         assert!(score_diff_major > 0.0, "Different major should still match");
         assert!(
             score_same_minor > score_diff_major,
-            "Same minor version should score higher: {} vs {}",
-            score_same_minor,
-            score_diff_major
+            "Same minor version should score higher: {score_same_minor} vs {score_diff_major}"
         );
     }
 
@@ -1368,8 +1474,7 @@ mod tests {
         let score = string_similarity::compute_phonetic_similarity("json-parser", "jayson-parser");
         assert!(
             score > 0.5,
-            "Similar sounding compound names should match: {}",
-            score
+            "Similar sounding compound names should match: {score}"
         );
     }
 
@@ -1383,9 +1488,65 @@ mod tests {
         let score = matcher.match_components(&a, &b);
         assert!(
             score > 0.7,
-            "Phonetically similar names should match: {}",
-            score
+            "Phonetically similar names should match: {score}"
         );
+    }
+
+    /// Names that share a Soundex code and little else: the character and
+    /// token evidence of each pair is below every preset threshold. Each pair
+    /// is two different packages.
+    const SOUNDEX_TWINS: [(&str, &str); 4] = [
+        ("glob", "gulp"),    // G410
+        ("tape", "tabby"),   // T100
+        ("lodash", "ledge"), // L320
+        ("chalk", "cloak"),  // C420
+    ];
+
+    /// Soundex agreement alone must not make a match under any preset.
+    /// `glob` and `gulp` used to score exactly the balanced threshold (0.85)
+    /// on their shared code and were reported as one modified component.
+    #[test]
+    fn phonetic_agreement_alone_reaches_no_preset_threshold() {
+        for (name_a, name_b) in SOUNDEX_TWINS {
+            assert_eq!(
+                string_similarity::compute_phonetic_similarity(name_a, name_b),
+                1.0,
+                "{name_a} and {name_b} are meant to share a Soundex code"
+            );
+            let a = Component::new(name_a.to_string(), format!("{name_a}-id"));
+            let b = Component::new(name_b.to_string(), format!("{name_b}-id"));
+            for config in [
+                FuzzyMatchConfig::strict(),
+                FuzzyMatchConfig::balanced(),
+                FuzzyMatchConfig::permissive(),
+            ] {
+                let threshold = config.threshold;
+                let score = FuzzyMatcher::new(config).match_components(&a, &b);
+                assert!(
+                    score < threshold,
+                    "{name_a} vs {name_b} scored {score} at threshold {threshold}"
+                );
+            }
+        }
+    }
+
+    /// The fuzzy score comes from the character and token evidence only: a
+    /// shared Soundex code adds nothing to it.
+    #[test]
+    fn phonetic_agreement_does_not_raise_the_fuzzy_score() {
+        let matcher = FuzzyMatcher::new(FuzzyMatchConfig::balanced());
+        for (name_a, name_b) in SOUNDEX_TWINS {
+            let a = Component::new(name_a.to_string(), format!("{name_a}-id"));
+            let b = Component::new(name_b.to_string(), format!("{name_b}-id"));
+            let breakdown = matcher.fuzzy_breakdown(&a, &b, false);
+            assert_eq!(breakdown.phonetic_score, 1.0);
+            let evidence = breakdown.char_score.max(breakdown.token_score);
+            assert!(
+                (breakdown.total - (evidence + breakdown.version_boost).min(1.0)).abs() < 1e-9,
+                "{name_a} vs {name_b}: total {} but character/token evidence {evidence}",
+                breakdown.total
+            );
+        }
     }
 
     fn comp(name: &str, eco: Option<crate::model::Ecosystem>, version: &str) -> Component {
@@ -1746,6 +1907,79 @@ mod tests {
         assert!(
             score > 0.0 && score < 1.0,
             "knob off: normalization variants fall to capped fuzzy, got {score}"
+        );
+    }
+
+    #[test]
+    fn huggingface_purl_and_org_name_match_via_ecosystem_rules() {
+        let matcher = FuzzyMatcher::new(FuzzyMatchConfig::balanced());
+        let cdx_model = Component::new("Llama-3.2-1B".to_string(), "m-cdx".to_string())
+            .with_purl("pkg:huggingface/meta-llama/Llama-3.2-1B@main".to_string());
+        let spdx_model =
+            Component::new("meta-llama/Llama-3.2-1B".to_string(), "m-spdx".to_string());
+
+        let score = matcher.match_components(&cdx_model, &spdx_model);
+        assert!(
+            (score - 1.0).abs() < 1e-9,
+            "HuggingFace org/model name must match PURL namespace spelling at 1.0, got {score}"
+        );
+        assert_eq!(
+            matcher.match_detailed(&cdx_model, &spdx_model).tier,
+            MatchTier::EcosystemRule
+        );
+    }
+
+    #[test]
+    fn cross_domain_type_guard_blocks_model_vs_dataset_and_crypto_but_allows_mistyped_library() {
+        use crate::model::{ComponentType, MlModelInfo};
+
+        let matcher = FuzzyMatcher::new(FuzzyMatchConfig::balanced());
+
+        let mut model = Component::new("mnist".to_string(), "model-mnist".to_string())
+            .with_version("1.0.0".to_string());
+        model.component_type = ComponentType::MachineLearningModel;
+        model.ml_model = Some(Box::new(MlModelInfo::default()));
+
+        let mut dataset = Component::new("mnist".to_string(), "data-mnist".to_string())
+            .with_version("1.0.0".to_string());
+        dataset.component_type = ComponentType::Data;
+
+        let mut crypto = Component::new("mnist".to_string(), "crypto-mnist".to_string())
+            .with_version("1.0.0".to_string());
+        crypto.component_type = ComponentType::Cryptographic;
+
+        let mistyped_lib = Component::new("mnist".to_string(), "lib-mnist".to_string())
+            .with_version("1.0.0".to_string());
+
+        assert_eq!(
+            matcher.match_components(&model, &dataset),
+            0.0,
+            "ML model and same-named dataset must not match without exact PURL"
+        );
+        assert!(
+            !matcher.match_detailed(&model, &dataset).is_match(),
+            "model vs dataset must return no_match"
+        );
+        assert!(
+            matcher
+                .explain_match(&model, &dataset)
+                .summary()
+                .contains("incompatible component domains"),
+            "explanation should mention domain incompatibility"
+        );
+        assert_eq!(
+            matcher.match_components(&model, &crypto),
+            0.0,
+            "ML model and cryptographic asset must not match"
+        );
+        assert_eq!(
+            matcher.match_components(&dataset, &crypto),
+            0.0,
+            "dataset and cryptographic asset must not match"
+        );
+        assert!(
+            (matcher.match_components(&model, &mistyped_lib) - 1.0).abs() < 1e-9,
+            "fixing a mistyped library to machine-learning-model must still match as a modification"
         );
     }
 }

@@ -323,7 +323,6 @@ fn render_diff_licenses(frame: &mut Frame, area: Rect, ctx: &RenderContext) {
         } else {
             None
         },
-        ctx.licenses.scroll_offset_new,
         group,
     );
 
@@ -340,7 +339,6 @@ fn render_diff_licenses(frame: &mut Frame, area: Rect, ctx: &RenderContext) {
         } else {
             Some(ctx.licenses.selected)
         },
-        ctx.licenses.scroll_offset_removed,
         group,
     );
 
@@ -728,6 +726,52 @@ fn render_compatibility_panel(frame: &mut Frame, area: Rect, ctx: &RenderContext
     frame.render_widget(paragraph, area);
 }
 
+/// The licence of the row the cursor is on: in the pane that has the
+/// focus, in the order and with the filter the table shows it in.
+///
+/// The cursor counts rows within its pane, and the panes are sorted, so it
+/// is not an index into the diff's own lists. Copy and enter both ask here.
+pub(crate) fn selected_license(app: &crate::tui::App) -> Option<String> {
+    let result = app.data.diff_result.as_ref()?;
+    let state = app.licenses_state();
+    let pane = if state.focus_left {
+        &result.licenses.new_licenses
+    } else {
+        &result.licenses.removed_licenses
+    };
+    build_license_list(pane, state.sort_by, state.group_by, state.risk_filter)
+        .into_iter()
+        .nth(state.selected)
+        .map(|entry| entry.license)
+}
+
+/// Find `(focus_left, row_index)` for `license` in the sorted license panes
+/// (ignoring any active risk filter, which callers clear before jumping).
+pub(crate) fn find_license_position(app: &crate::tui::App, license: &str) -> Option<(bool, usize)> {
+    let result = app.data.diff_result.as_ref()?;
+    let state = app.licenses_state();
+    if let Some(idx) = build_license_list(
+        &result.licenses.new_licenses,
+        state.sort_by,
+        state.group_by,
+        None,
+    )
+    .iter()
+    .position(|entry| entry.license == license)
+    {
+        return Some((true, idx));
+    }
+    build_license_list(
+        &result.licenses.removed_licenses,
+        state.sort_by,
+        state.group_by,
+        None,
+    )
+    .iter()
+    .position(|entry| entry.license == license)
+    .map(|idx| (false, idx))
+}
+
 /// Enhanced license entry with additional metadata
 struct LicenseEntry {
     license: String,
@@ -818,7 +862,6 @@ fn render_license_table(
     is_new: bool,
     is_focused: bool,
     selected: Option<usize>,
-    scroll_offset: usize,
     group: LicenseGroupBy,
 ) {
     let scheme = colors();
@@ -942,13 +985,12 @@ fn render_license_table(
         )
         .highlight_symbol(if is_focused { "▶ " } else { "  " });
 
-    let mut state = TableState::default()
-        .with_offset(scroll_offset)
-        .with_selected(selected);
+    let mut state = TableState::default().with_selected(selected);
 
     frame.render_stateful_widget(table, area, &mut state);
 
-    // Render scrollbar
+    // Render scrollbar using the actual viewport offset resolved by TableState.
+    let scroll_offset = state.offset();
     if licenses.len() > area.height.saturating_sub(3) as usize {
         crate::tui::widgets::render_scrollbar(
             frame,

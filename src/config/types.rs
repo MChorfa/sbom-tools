@@ -4,6 +4,7 @@
 
 use crate::matching::FuzzyMatchConfig;
 use crate::reports::{ReportFormat, ReportType};
+#[cfg(feature = "schema")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,7 +27,8 @@ use std::path::PathBuf;
 /// (matches the CRA-sidecar precedent). Because the JSON Schema is generated
 /// from these types via `schemars`, `additionalProperties: false` follows
 /// automatically.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     /// Matching configuration (thresholds, presets)
@@ -43,8 +45,10 @@ pub struct AppConfig {
     pub rules: MatchingRulesPathConfig,
     /// Ecosystem-specific rules configuration
     pub ecosystem_rules: EcosystemRulesConfig,
-    /// TUI-specific configuration
-    pub tui: TuiConfig,
+    /// Deprecated and without effect: no command read the block. See
+    /// [`TuiConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tui: Option<TuiConfig>,
     /// Compliance defaults for the `validate`/`quality` commands
     pub compliance: ComplianceConfig,
     /// Enrichment configuration (OSV, etc.)
@@ -171,7 +175,8 @@ impl AppConfigBuilder {
 // ============================================================================
 
 /// TUI theme name
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeName {
     /// Dark theme (default)
@@ -219,26 +224,27 @@ impl std::str::FromStr for ThemeName {
 }
 
 /// Fuzzy matching preset
-#[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum,
-)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum FuzzyPreset {
-    /// Strict matching (fewer false positives)
-    Strict,
-    /// Balanced matching (default)
+    /// Strict matching (default; fewer false pairings)
     #[default]
+    Strict,
+    /// Balanced matching (more renames paired, some false pairings)
     Balanced,
     /// Permissive matching (fewer false negatives)
     Permissive,
-    /// Strict matching optimized for multi-SBOM comparison
-    #[value(alias = "strict_multi")]
+    /// Strict matching on a multi-field score (name, version, ecosystem,
+    /// licenses, supplier, group)
+    #[cfg_attr(feature = "cli", value(alias = "strict_multi"))]
     StrictMulti,
-    /// Balanced matching optimized for multi-SBOM comparison
-    #[value(alias = "balanced_multi")]
+    /// Balanced matching on a multi-field score
+    #[cfg_attr(feature = "cli", value(alias = "balanced_multi"))]
     BalancedMulti,
-    /// Security-focused matching
-    #[value(alias = "security_focused")]
+    /// Another name for strict-multi
+    #[cfg_attr(feature = "cli", value(alias = "security_focused"))]
     SecurityFocused,
 }
 
@@ -284,7 +290,8 @@ impl std::fmt::Display for FuzzyPreset {
 // ============================================================================
 
 /// TUI preferences that persist across sessions.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct TuiPreferences {
     /// Theme name
     pub theme: ThemeName,
@@ -308,8 +315,20 @@ impl Default for TuiPreferences {
 
 impl TuiPreferences {
     /// Get the path to the preferences file.
+    ///
+    /// In the library's own tests it is a file of this test process, in
+    /// the temporary folder. The tests press the keys that save the theme
+    /// and the last tab and build apps that read them back, and must
+    /// neither read nor rewrite the file of the person who runs them.
     #[must_use]
     pub fn config_path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return Some(
+                std::env::temp_dir()
+                    .join(format!("sbom-tools-test-{}", std::process::id()))
+                    .join("preferences.json"),
+            );
+        }
         dirs::config_dir().map(|p| p.join("sbom-tools").join("preferences.json"))
     }
 
@@ -322,15 +341,41 @@ impl TuiPreferences {
             .unwrap_or_default()
     }
 
-    /// Save preferences to disk.
+    /// Save preferences atomically to disk (write to a same-directory temp file
+    /// and rename into place so crashes or concurrent TUI exits never truncate
+    /// or corrupt `preferences.json`).
     pub fn save(&self) -> std::io::Result<()> {
         if let Some(path) = Self::config_path() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let json = serde_json::to_string_pretty(self)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            std::fs::write(path, json)?;
+            self.save_to_path(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically serialize and write preferences to `path`.
+    fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preferences.json");
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+        if let Err(err) = std::fs::write(&tmp_path, json) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
         Ok(())
     }
@@ -340,8 +385,16 @@ impl TuiPreferences {
 // TUI Configuration
 // ============================================================================
 
-/// TUI-specific configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// The removed `tui:` block of a config file.
+///
+/// Deprecated and without effect. No command read any of its keys: the TUI
+/// takes its theme from the preference it saves itself (the `T` key), the
+/// Source tab's line numbers from its own toggle, and has no setting for
+/// mouse capture or for a starting threshold. The block is still read, so
+/// that the config files that have it (every file `config init` wrote) keep
+/// loading, and will be removed in the next release.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
     /// Theme name
@@ -351,7 +404,7 @@ pub struct TuiConfig {
     /// Enable mouse support
     pub mouse_enabled: bool,
     /// Initial matching threshold for TUI threshold tuning
-    #[schemars(range(min = 0.0, max = 1.0))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 1.0)))]
     pub initial_threshold: f64,
 }
 
@@ -576,7 +629,8 @@ pub struct VexConfig {
 // ============================================================================
 
 /// Output-related configuration
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputConfig {
     /// Output format
@@ -588,8 +642,10 @@ pub struct OutputConfig {
     pub report_types: ReportType,
     /// Disable colored output
     pub no_color: bool,
-    /// Streaming configuration for large SBOMs
-    pub streaming: StreamingConfig,
+    /// Deprecated and without effect: `diff -o json` has one layout for
+    /// every input. See [`StreamingConfig`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<StreamingConfig>,
     /// Optional export filename template for TUI exports.
     ///
     /// Placeholders: `{date}` (YYYY-MM-DD), `{time}` (HHMMSS),
@@ -611,6 +667,18 @@ pub struct OutputConfig {
     /// scanning accepts in a run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sarif_max_results: Option<usize>,
+    /// Write every CRA finding of both SBOMs into `diff -o json`
+    /// (`--cra-violations`). Without it the report carries the CRA summary:
+    /// the verdict, the counts, and how many findings each rule and each
+    /// article has.
+    #[serde(default)]
+    pub cra_violations: bool,
+    /// The days a remediation deadline (SLA) allows after a vulnerability
+    /// was published, by severity. Every report dates a deadline with them;
+    /// a KEV due date always comes first. Defaults: critical 1, high 7,
+    /// medium 30, low 90.
+    #[serde(default)]
+    pub sla_days: crate::diff::SlaPolicy,
 }
 
 impl Default for OutputConfig {
@@ -620,11 +688,13 @@ impl Default for OutputConfig {
             file: None,
             report_types: ReportType::All,
             no_color: false,
-            streaming: StreamingConfig::default(),
+            streaming: None,
             export_template: None,
             sarif_base: None,
             sarif_category: None,
             sarif_max_results: None,
+            cra_violations: false,
+            sla_days: crate::diff::SlaPolicy::default(),
         }
     }
 }
@@ -647,103 +717,44 @@ impl OutputConfig {
     }
 }
 
-/// Streaming configuration for memory-efficient processing of large SBOMs.
+/// The removed `output.streaming` block of a config file.
 ///
-/// When streaming is enabled, the tool uses streaming parsers and reporters
-/// to avoid loading entire SBOMs into memory. This is essential for SBOMs
-/// with thousands of components.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// It was documented as choosing when `diff -o json` switched to a second,
+/// flat layout, and no command read it: the switch came from the size of
+/// the inputs and from `--streaming`. The report now has one layout, so the
+/// block has nothing to choose. A file that still has it keeps loading for
+/// one more release, with a notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamingConfig {
-    /// Enable streaming mode automatically for files larger than this threshold (in bytes).
-    /// Default: 10 MB (`10_485_760` bytes)
-    #[schemars(range(min = 0))]
-    pub threshold_bytes: u64,
-    /// Force streaming mode regardless of file size.
-    /// Useful for testing or when processing stdin.
-    pub force: bool,
-    /// Disable streaming mode entirely (always load full SBOMs into memory).
-    pub disabled: bool,
-    /// Enable streaming for stdin input (since size is unknown).
-    /// Default: true
-    pub stream_stdin: bool,
-}
-
-impl Default for StreamingConfig {
-    fn default() -> Self {
-        Self {
-            threshold_bytes: 10 * 1024 * 1024, // 10 MB
-            force: false,
-            disabled: false,
-            stream_stdin: true,
-        }
-    }
-}
-
-impl StreamingConfig {
-    /// Check if streaming should be used for a file of the given size.
-    #[must_use]
-    pub fn should_stream(&self, file_size: Option<u64>, is_stdin: bool) -> bool {
-        if self.disabled {
-            return false;
-        }
-        if self.force {
-            return true;
-        }
-        if is_stdin && self.stream_stdin {
-            return true;
-        }
-        file_size.map_or(self.stream_stdin, |size| size >= self.threshold_bytes)
-    }
-
-    /// Create a streaming config that always streams.
-    #[must_use]
-    pub fn always() -> Self {
-        Self {
-            force: true,
-            ..Default::default()
-        }
-    }
-
-    /// Create a streaming config that never streams.
-    #[must_use]
-    pub fn never() -> Self {
-        Self {
-            disabled: true,
-            ..Default::default()
-        }
-    }
-
-    /// Set the threshold in megabytes.
-    #[must_use]
-    pub const fn with_threshold_mb(mut self, mb: u64) -> Self {
-        self.threshold_bytes = mb * 1024 * 1024;
-        self
-    }
+    /// No effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold_bytes: Option<u64>,
+    /// No effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    /// No effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// No effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_stdin: Option<bool>,
 }
 
 /// Matching and comparison configuration
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct MatchingConfig {
-    /// Fuzzy matching preset
+    /// Fuzzy matching preset. Defaults to [`FuzzyPreset::Strict`].
     pub fuzzy_preset: FuzzyPreset,
     /// Custom matching threshold (overrides preset)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0.0, max = 1.0))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 1.0)))]
     pub threshold: Option<f64>,
     /// Include unchanged components in output
     pub include_unchanged: bool,
-}
-
-impl Default for MatchingConfig {
-    fn default() -> Self {
-        Self {
-            fuzzy_preset: FuzzyPreset::Balanced,
-            threshold: None,
-            include_unchanged: false,
-        }
-    }
 }
 
 impl MatchingConfig {
@@ -753,7 +764,7 @@ impl MatchingConfig {
         let mut config =
             FuzzyMatchConfig::from_preset(self.fuzzy_preset.as_str()).unwrap_or_else(|| {
                 // Enum guarantees valid preset, but from_preset may not know all variants
-                FuzzyMatchConfig::balanced()
+                FuzzyMatchConfig::default()
             });
 
         // Apply custom threshold if specified
@@ -765,13 +776,33 @@ impl MatchingConfig {
     }
 }
 
+/// The matcher configuration a command runs with: the preset, the custom
+/// threshold and the ecosystem-rules switch.
+///
+/// Every command that diffs builds its matcher here, so that a setting
+/// cannot apply to one command and be ignored by another. `diff` used to be
+/// the only command that applied `matching.threshold`, and no command
+/// applied `ecosystem_rules.disabled`.
+#[must_use]
+pub fn matcher_config(
+    matching: &MatchingConfig,
+    ecosystem_rules: &EcosystemRulesConfig,
+) -> FuzzyMatchConfig {
+    let mut config = matching.to_fuzzy_config();
+    if ecosystem_rules.disabled {
+        config.use_ecosystem_rules = false;
+    }
+    config
+}
+
 /// Filtering options for diff results
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct FilterConfig {
     /// Only show items with changes
     pub only_changes: bool,
-    /// Minimum severity filter
+    /// Minimum severity filter: critical, high, medium or low
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_severity: Option<String>,
     /// Exclude vulnerabilities with VEX status `not_affected` or fixed
@@ -781,10 +812,14 @@ pub struct FilterConfig {
     pub fail_on_vex_gap: bool,
     /// Exit with code 7 when a supported ML performance metric regresses.
     pub fail_on_ml_regression: bool,
+    /// Exit with code 8 when the new CBOM's cryptography is worse than the
+    /// old one's: the diff lists a cryptographic downgrade.
+    pub fail_on_crypto_regression: bool,
 }
 
 /// Behavior flags for diff operations
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct BehaviorConfig {
     /// Exit with code 2 if new vulnerabilities are introduced
@@ -800,10 +835,16 @@ pub struct BehaviorConfig {
     pub explain_matches: bool,
     /// Recommend optimal matching threshold based on the SBOMs
     pub recommend_threshold: bool,
+    /// Warn about added packages whose name is one edit away from a package
+    /// the old SBOM had (`diff --warn-lookalikes`). Set from the command
+    /// line only: it is not a config-file key.
+    #[serde(skip)]
+    pub warn_lookalikes: bool,
 }
 
 /// Graph-aware diffing configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct GraphAwareDiffConfig {
     /// Enable graph-aware diffing
@@ -816,7 +857,8 @@ pub struct GraphAwareDiffConfig {
     pub max_depth: u32,
     /// Minimum impact level to include in output ("low", "medium", "high", "critical")
     pub impact_threshold: Option<String>,
-    /// Relationship type filter — only include edges matching these types (empty = all)
+    /// Relationship type filter — only include edges matching these types
+    /// (empty = all), in any spelling: `depends-on`, `DependsOn`, `DEPENDS_ON`
     pub relation_filter: Vec<String>,
 }
 
@@ -836,7 +878,8 @@ impl GraphAwareDiffConfig {
 }
 
 /// Custom matching rules configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct MatchingRulesPathConfig {
     /// Path to matching rules YAML file
@@ -847,7 +890,8 @@ pub struct MatchingRulesPathConfig {
 }
 
 /// Ecosystem-specific rules configuration
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct EcosystemRulesConfig {
     /// Path to ecosystem rules configuration file
@@ -855,8 +899,12 @@ pub struct EcosystemRulesConfig {
     pub config_file: Option<PathBuf>,
     /// Disable ecosystem-specific normalization
     pub disabled: bool,
-    /// Enable typosquat detection warnings
-    pub detect_typosquats: bool,
+    /// Deprecated, and without effect: typosquat detection was never
+    /// implemented. The key is still read, so that the config files that
+    /// have it keep loading, and will be removed in the next release. Use
+    /// `diff --warn-lookalikes` for look-alike package names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detect_typosquats: Option<bool>,
 }
 
 /// Compliance defaults for the commands that check compliance.
@@ -873,20 +921,22 @@ pub struct EcosystemRulesConfig {
 /// the `--pqc-*` value names), so every CLI spelling works in the file too;
 /// invalid values are rejected at config-validation time with the list of
 /// valid options.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct ComplianceConfig {
     /// Default standard(s) for `validate --standard`
     /// (e.g. `[ntia, cra, cra-phase1]`; aliases accepted)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub standards: Vec<String>,
-    /// Default scoring profile for `quality --profile`
+    /// Default scoring profile for `quality --profile`; unset, a CBOM is
+    /// scored with `cbom` and anything else with `standard`
     /// (e.g. `cra`; aliases accepted)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     /// Default `quality --min-score` gate (0-100)
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0.0, max = 100.0))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 0.0, max = 100.0)))]
     pub min_score: Option<f32>,
     /// Default for `validate --fail-on-warning`
     pub fail_on_warning: bool,
@@ -928,26 +978,35 @@ pub struct ComplianceConfig {
 ///
 /// This configuration is always defined regardless of the `enrichment` feature flag.
 /// When the feature is disabled, the configuration is silently ignored at runtime.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct EnrichmentConfig {
     /// Enable enrichment (if false, no enrichment is performed)
     pub enabled: bool,
-    /// Enrichment provider ("osv", "nvd", etc.)
-    pub provider: String,
+    /// Deprecated and without effect: vulnerability data comes from OSV,
+    /// whatever this says. The key is still read, so that the config files
+    /// that have it keep loading, and will be removed in the next release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// Cache time-to-live in hours
-    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub cache_ttl_hours: u64,
-    /// Maximum concurrent requests
-    #[schemars(range(min = 1))]
-    pub max_concurrent: usize,
-    /// Cache directory for vulnerability data
+    /// Deprecated and without effect: no source reads it. The key is still
+    /// read, so that the config files that have it keep loading, and will be
+    /// removed in the next release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<usize>,
+    /// Cache directory for vulnerability data.
+    /// The command line reads it only from a file the user chose (`--config`,
+    /// or one in a folder of their own), not from one found in the working
+    /// directory or the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<std::path::PathBuf>,
     /// Bypass cache and fetch fresh vulnerability data
     pub bypass_cache: bool,
     /// API timeout in seconds
-    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub timeout_secs: u64,
     /// Enable end-of-life detection via endoflife.date API
     pub enable_eol: bool,
@@ -967,19 +1026,31 @@ pub struct EnrichmentConfig {
     /// Paths to external VEX documents (OpenVEX format)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vex_paths: Vec<std::path::PathBuf>,
-    /// OSV API base URL override (defaults to the public OSV API)
+    /// OSV API base URL override (defaults to the public OSV API).
+    /// The command line reads it only from a file the user chose (`--config`,
+    /// or one in a folder of their own), not from one found in the working
+    /// directory or the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_base: Option<String>,
     /// CISA KEV catalog URL override (defaults to the public CISA feed).
     /// Primarily a test seam for pointing the KEV enricher at a mock server.
+    /// The command line reads it only from a file the user chose (`--config`,
+    /// or one in a folder of their own), not from one found in the working
+    /// directory or the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kev_url: Option<String>,
     /// FIRST EPSS scores URL override (defaults to the public FIRST feed).
     /// Primarily a test seam for pointing the EPSS enricher at a mock server.
+    /// The command line reads it only from a file the user chose (`--config`,
+    /// or one in a folder of their own), not from one found in the working
+    /// directory or the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epss_url: Option<String>,
     /// HuggingFace Hub API base URL override (defaults to the public Hub).
     /// Primarily a test seam for pointing the HF enricher at a mock server.
+    /// The command line reads it only from a file the user chose (`--config`,
+    /// or one in a folder of their own), not from one found in the working
+    /// directory or the repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub huggingface_url: Option<String>,
     /// Offline mode: never make network calls. Enrichment is served purely
@@ -992,9 +1063,9 @@ impl Default for EnrichmentConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            provider: "osv".to_string(),
+            provider: None,
             cache_ttl_hours: 24,
-            max_concurrent: 10,
+            max_concurrent: None,
             cache_dir: None,
             bypass_cache: false,
             timeout_secs: 30,
@@ -1014,12 +1085,24 @@ impl Default for EnrichmentConfig {
 }
 
 impl EnrichmentConfig {
-    /// Create an enabled enrichment config with OSV provider.
+    /// Whether any source is switched on: OSV, KEV, EPSS, end-of-life,
+    /// staleness, the HuggingFace Hub, or a VEX document.
+    #[must_use]
+    pub fn any_source(&self) -> bool {
+        self.enabled
+            || self.enable_kev
+            || self.enable_epss
+            || self.enable_eol
+            || self.enable_staleness
+            || self.enable_huggingface
+            || !self.vex_paths.is_empty()
+    }
+
+    /// Create an enabled enrichment config (vulnerabilities from OSV).
     #[must_use]
     pub fn osv() -> Self {
         Self {
             enabled: true,
-            provider: "osv".to_string(),
             ..Default::default()
         }
     }
@@ -1216,6 +1299,12 @@ impl DiffConfigBuilder {
     }
 
     #[must_use]
+    pub const fn fail_on_crypto_regression(mut self, fail: bool) -> Self {
+        self.filtering.fail_on_crypto_regression = fail;
+        self
+    }
+
+    #[must_use]
     pub fn min_severity(mut self, severity: Option<String>) -> Self {
         self.filtering.min_severity = severity;
         self
@@ -1291,9 +1380,11 @@ impl DiffConfigBuilder {
         self
     }
 
+    /// Warn about added packages whose name is one edit away from a package
+    /// the old SBOM had.
     #[must_use]
-    pub const fn detect_typosquats(mut self, detect: bool) -> Self {
-        self.ecosystem_rules.detect_typosquats = detect;
+    pub const fn warn_lookalikes(mut self, warn: bool) -> Self {
+        self.behavior.warn_lookalikes = warn;
         self
     }
 
@@ -1341,7 +1432,97 @@ impl DiffConfigBuilder {
 
 #[cfg(test)]
 mod tests {
+
+    /// The library's own tests press the keys that save the theme and the
+    /// last tab, and build apps that read them back. They used the
+    /// preferences file of the person who runs them: a run of the tests
+    /// rewrote that file, and what it held decided the tab an app started on.
+    #[test]
+    fn the_tests_keep_their_preferences_out_of_the_home_folder() {
+        let path = TuiPreferences::config_path().expect("a path");
+        if let Some(home_config) = dirs::config_dir() {
+            assert!(
+                !path.starts_with(&home_config),
+                "{} is under {}",
+                path.display(),
+                home_config.display()
+            );
+        }
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+
+        // Saved and read back there, like the real file.
+        let saved = TuiPreferences {
+            last_view_tab: Some("quality".to_string()),
+            ..TuiPreferences::load()
+        };
+        saved.save().expect("the test file is written");
+        assert_eq!(
+            TuiPreferences::load().last_view_tab.as_deref(),
+            Some("quality")
+        );
+        TuiPreferences {
+            last_view_tab: None,
+            ..saved
+        }
+        .save()
+        .expect("the test file is written");
+    }
+
+    #[test]
+    fn tui_preferences_save_is_atomic_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("preferences.json");
+
+        let first = TuiPreferences {
+            theme: ThemeName::Light,
+            last_tab: Some("components".to_string()),
+            last_view_tab: Some("tree".to_string()),
+        };
+        first.save_to_path(&path).expect("first atomic save");
+
+        let second = TuiPreferences {
+            theme: ThemeName::HighContrast,
+            last_tab: Some("compliance".to_string()),
+            last_view_tab: Some("quality".to_string()),
+        };
+        second.save_to_path(&path).expect("second atomic overwrite");
+
+        let loaded: TuiPreferences =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read saved"))
+                .expect("valid json");
+        assert_eq!(loaded.theme, ThemeName::HighContrast);
+        assert_eq!(loaded.last_tab.as_deref(), Some("compliance"));
+        assert_eq!(loaded.last_view_tab.as_deref(), Some("quality"));
+
+        // Confirm no stray .tmp files remain in the parent directory.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "only preferences.json should remain");
+    }
     use super::*;
+
+    #[test]
+    fn matcher_config_applies_the_threshold_and_the_ecosystem_switch() {
+        let rules_on = EcosystemRulesConfig::default();
+        let rules_off = EcosystemRulesConfig {
+            disabled: true,
+            ..EcosystemRulesConfig::default()
+        };
+        let preset_only = MatchingConfig::default();
+        let custom = MatchingConfig {
+            threshold: Some(0.5),
+            ..MatchingConfig::default()
+        };
+
+        let plain = matcher_config(&preset_only, &rules_on);
+        assert!(plain.use_ecosystem_rules);
+        assert!((plain.threshold - FuzzyMatchConfig::default().threshold).abs() < f64::EPSILON);
+
+        assert!((matcher_config(&custom, &rules_on).threshold - 0.5).abs() < f64::EPSILON);
+        assert!(!matcher_config(&preset_only, &rules_off).use_ecosystem_rules);
+    }
 
     #[test]
     fn theme_name_serde_roundtrip() {

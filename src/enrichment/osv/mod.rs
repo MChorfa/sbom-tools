@@ -127,6 +127,17 @@ impl OsvEnricher {
         None
     }
 
+    /// Whether any of `components` has something to look it up by. When none
+    /// has, a run needs no answer from the API and is complete without one.
+    pub(crate) fn has_queries<'a>(
+        &self,
+        components: impl IntoIterator<Item = &'a Component>,
+    ) -> bool {
+        components
+            .into_iter()
+            .any(|component| self.build_query(component).is_some())
+    }
+
     /// Cache key for an individual vulnerability record.
     fn vuln_cache_key(vuln_id: &str) -> CacheKey {
         CacheKey::new(None, format!("osv-vuln:{vuln_id}"), None, None)
@@ -154,9 +165,10 @@ impl OsvEnricher {
 
             if !self.bypass_cache
                 && let Some(cached) = self.cache.get(&key)
-                && let Some(vuln) = cached.into_iter().next()
+                && let Some(mut vuln) = cached.into_iter().next()
             {
                 stats.cache_hits += 1;
+                mapper::rate_malicious_package(&mut vuln);
                 vulns.push(vuln);
                 continue;
             }
@@ -223,8 +235,11 @@ impl VulnerabilityEnricher for OsvEnricher {
 
         for (idx, key, query) in queries {
             if !self.bypass_cache
-                && let Some(cached_vulns) = self.cache.get(&key)
+                && let Some(mut cached_vulns) = self.cache.get(&key)
             {
+                cached_vulns
+                    .iter_mut()
+                    .for_each(mapper::rate_malicious_package);
                 cached_results.push((idx, cached_vulns));
                 stats.cache_hits += 1;
                 continue;
@@ -323,17 +338,26 @@ impl VulnerabilityEnricher for OsvEnricher {
     }
 }
 
-/// Append vulnerabilities to a component, skipping ids it already carries so
+/// Append vulnerabilities to a component, skipping any it already carries so
 /// repeated enrichment runs are idempotent.
+///
+/// "Already carries" counts aliases: an SBOM that lists `CVE-2019-10744`
+/// must not gain a second entry when OSV reports the same vulnerability as
+/// `GHSA-jf85-cpcp-j695`. The existing entry keeps its id and data, and
+/// learns the identifiers it did not have.
 fn merge_vulnerabilities(component: &mut Component, vulns: Vec<VulnerabilityRef>) {
-    let mut seen: std::collections::HashSet<String> = component
-        .vulnerabilities
-        .iter()
-        .map(|v| v.id.clone())
-        .collect();
     for vuln in vulns {
-        if seen.insert(vuln.id.clone()) {
-            component.vulnerabilities.push(vuln);
+        match component
+            .vulnerabilities
+            .iter_mut()
+            .find(|known| known.same_vulnerability(&vuln))
+        {
+            Some(known) => {
+                for identifier in vuln.identifiers() {
+                    known.add_alias(identifier);
+                }
+            }
+            None => component.vulnerabilities.push(vuln),
         }
     }
 }
@@ -470,6 +494,46 @@ mod tests {
         assert!(
             enricher.build_query(&comp).is_none(),
             "HuggingFace without a PURL must not emit a name+ecosystem OSV query"
+        );
+    }
+
+    /// A component that already lists a CVE (from the SBOM itself) must not
+    /// gain a second entry when OSV reports the same vulnerability under its
+    /// GHSA id. The existing entry learns the other identifiers instead.
+    #[test]
+    fn merge_does_not_add_a_vulnerability_already_listed_under_an_alias() {
+        use crate::model::VulnerabilitySource;
+
+        let mut component = Component::new("lodash".to_string(), "lodash@4.17.11".to_string());
+        component.vulnerabilities.push(VulnerabilityRef::new(
+            "CVE-2019-10744".to_string(),
+            VulnerabilitySource::Cve,
+        ));
+
+        let mut same =
+            VulnerabilityRef::new("GHSA-jf85-cpcp-j695".to_string(), VulnerabilitySource::Osv);
+        same.add_alias("cve-2019-10744");
+        let other =
+            VulnerabilityRef::new("GHSA-p6mc-m468-83gw".to_string(), VulnerabilitySource::Osv);
+
+        merge_vulnerabilities(&mut component, vec![same.clone(), other]);
+        let ids: Vec<&str> = component
+            .vulnerabilities
+            .iter()
+            .map(|v| v.id.as_str())
+            .collect();
+        assert_eq!(ids, ["CVE-2019-10744", "GHSA-p6mc-m468-83gw"]);
+        assert_eq!(
+            component.vulnerabilities[0].aliases,
+            ["GHSA-jf85-cpcp-j695"]
+        );
+
+        // Running the same enrichment again changes nothing.
+        merge_vulnerabilities(&mut component, vec![same]);
+        assert_eq!(component.vulnerabilities.len(), 2);
+        assert_eq!(
+            component.vulnerabilities[0].aliases,
+            ["GHSA-jf85-cpcp-j695"]
         );
     }
 }

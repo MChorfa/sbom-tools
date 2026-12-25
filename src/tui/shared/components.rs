@@ -502,12 +502,21 @@ pub fn render_ml_dataset_lines(
             ]));
         }
         if !dataset.sensitivity_classifications.is_empty() {
+            let all_benign = dataset
+                .sensitivity_classifications
+                .iter()
+                .all(|s| crate::model::DatasetInfo::is_benign_sensitivity(s));
+            let sensitivity_color = if all_benign {
+                scheme.text
+            } else {
+                // Sensitive/PII data is high-attention — flag it with the critical color.
+                scheme.critical
+            };
             lines.push(Line::from(vec![
                 Span::styled("  Sensitivity: ", Style::default().fg(scheme.text_muted)),
-                // Sensitive/PII data is high-attention — flag it with the critical color.
                 Span::styled(
                     dataset.sensitivity_classifications.join(", "),
-                    Style::default().fg(scheme.critical),
+                    Style::default().fg(sensitivity_color),
                 ),
             ]));
         }
@@ -533,15 +542,41 @@ pub fn render_ml_dataset_lines(
             ]));
         }
         if let Some(confidentiality) = &dataset.confidentiality_level {
+            let conf_color = if crate::model::DatasetInfo::is_benign_sensitivity(confidentiality) {
+                scheme.text
+            } else {
+                // Restricted confidentiality classification is high-attention.
+                scheme.critical
+            };
             lines.push(Line::from(vec![
                 Span::styled(
                     "  Confidentiality: ",
                     Style::default().fg(scheme.text_muted),
                 ),
-                // Confidentiality classification is high-attention, like sensitivity.
+                Span::styled(confidentiality.clone(), Style::default().fg(conf_color)),
+            ]));
+        }
+        if !dataset.preprocessing.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("  Preprocessing: ", Style::default().fg(scheme.text_muted)),
                 Span::styled(
-                    confidentiality.clone(),
-                    Style::default().fg(scheme.critical),
+                    crate::tui::widgets::truncate_str(
+                        &dataset.preprocessing.join(", "),
+                        width.saturating_sub(17),
+                    ),
+                    Style::default().fg(scheme.text),
+                ),
+            ]));
+        }
+        if !dataset.anonymization.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("  Anonymization: ", Style::default().fg(scheme.text_muted)),
+                Span::styled(
+                    crate::tui::widgets::truncate_str(
+                        &dataset.anonymization.join(", "),
+                        width.saturating_sub(17),
+                    ),
+                    Style::default().fg(scheme.text),
                 ),
             ]));
         }
@@ -651,11 +686,7 @@ pub fn render_component_info_lines(
     // --- Hashes ---
     if !component.hashes.is_empty() {
         for hash in component.hashes.iter().take(2) {
-            let truncated_value = if hash.value.len() > 16 {
-                format!("{}...", &hash.value[..16])
-            } else {
-                hash.value.clone()
-            };
+            let truncated_value = super::shorten_hash(&hash.value, 16, 0);
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{}: ", hash.algorithm),
@@ -771,13 +802,15 @@ pub fn render_component_info_lines(
     lines
 }
 
-/// Render a detail panel: wraps `lines` in a bordered Paragraph with focus-aware styling.
+/// Render a scrollable detail panel: wraps `lines` in a bordered Paragraph with
+/// focus-aware styling and clamps `scroll` against the wrapped line count.
 pub fn render_detail_block(
     frame: &mut Frame,
     area: Rect,
     lines: Vec<Line<'_>>,
     title: &str,
     focused: bool,
+    scroll: u16,
 ) {
     let scheme = colors();
     let border_color = if focused {
@@ -791,15 +824,28 @@ pub fn render_detail_block(
         Style::default().fg(scheme.text_muted)
     };
 
+    let inner_width = area.width.saturating_sub(2);
+    let visible_rows = area.height.saturating_sub(2) as usize;
+    let total_rows = crate::tui::shared::text::wrapped_line_count(&lines, inner_width);
+    let max_scroll = total_rows.saturating_sub(visible_rows) as u16;
+    let clamped_scroll = scroll.min(max_scroll);
+
+    let mut block = Block::default()
+        .title(title)
+        .title_style(title_style)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    if max_scroll > 0 {
+        block = block.title_bottom(Line::styled(
+            " [J/K] scroll ",
+            Style::default().fg(scheme.text_muted),
+        ));
+    }
+
     let detail = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(title)
-                .title_style(title_style)
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(border_color)),
-        )
-        .wrap(Wrap { trim: true });
+        .block(block)
+        .wrap(Wrap { trim: true })
+        .scroll((clamped_scroll, 0));
 
     frame.render_widget(detail, area);
 }
@@ -1030,6 +1076,33 @@ mod tests {
         assert!(text.contains("KEV"), "got:\n{text}");
         assert!(text.contains("EPSS 87%"), "got:\n{text}");
         assert!(text.contains("CVE-2024-0001"), "got:\n{text}");
+    }
+
+    /// A hash value is whatever text the document holds. One that is not
+    /// hex was cut in the middle of a character, and the TUI went down.
+    #[test]
+    fn component_info_shows_a_hash_value_that_is_not_ascii() {
+        use crate::model::{Component, Hash, HashAlgorithm};
+        let mut component = Component::new("lib".to_string(), "lib@1.0".to_string());
+        component.hashes.push(Hash::new(
+            HashAlgorithm::Sha256,
+            format!("a{}", "é".repeat(20)),
+        ));
+        let text = plain_text(&render_component_info_lines(&component, None, 0, 0));
+        assert!(
+            text.contains(&format!("a{}...", "é".repeat(15))),
+            "the first sixteen characters, got:\n{text}"
+        );
+
+        // A hex digest reads as it did.
+        let mut component = Component::new("lib".to_string(), "lib@1.0".to_string());
+        component.hashes.push(Hash::new(
+            HashAlgorithm::Sha256,
+            "0123456789abcdef0123456789abcdef".to_string(),
+        ));
+        let text = plain_text(&render_component_info_lines(&component, None, 0, 0));
+        assert!(text.contains("0123456789abcdef..."), "got:\n{text}");
+        assert!(!text.contains("0123456789abcdef0"), "got:\n{text}");
     }
 
     #[test]

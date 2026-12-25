@@ -19,9 +19,11 @@ pub use components::render_components;
 pub(crate) use components::render_quick_filter_picker;
 pub use dependencies::render_dependencies;
 pub(crate) use dependencies::update_graph_cache;
-pub(crate) use diff_compliance::nth_diff_violation;
 pub use diff_compliance::{
     diff_compliance_violation_count, render_diff_compliance, resolve_selected_group_element,
+};
+pub(crate) use diff_compliance::{
+    selected_diff_compliance_component, selected_diff_compliance_yank_text,
 };
 pub use graph_changes::render_graph_changes;
 pub use licenses::render_licenses;
@@ -38,7 +40,7 @@ pub use overlays::{
 pub use quality::render_quality;
 pub use sidebyside::render_sidebyside;
 pub(crate) use sidebyside::{build_aligned_rows, build_unified_entries};
-pub use source::render_source;
+pub use source::{prepare_source, render_source};
 pub(crate) use summary::all_changes_line_count;
 pub use summary::render_summary;
 pub(crate) use timeline::filtered_evolution_entries;

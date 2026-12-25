@@ -3,7 +3,7 @@
 use super::app::{ViewApp, ViewTab};
 use super::views;
 use crate::config::TuiPreferences;
-use crate::tui::theme::{FooterHints, colors, render_footer_hints, set_theme};
+use crate::tui::theme::{FooterHints, colors, set_theme};
 use crate::tui::widgets::{
     self, MIN_HEIGHT, MIN_WIDTH, check_terminal_size, render_mode_indicator, render_size_warning,
 };
@@ -48,8 +48,11 @@ pub fn run_view_tui(app: &mut ViewApp, no_color: bool) -> io::Result<()> {
         // Render
         terminal.draw(|frame| render(frame, app))?;
 
-        // Handle events
-        match events.next()? {
+        // Handle events — only poll on a timer while an inline search cursor is
+        // visibly blinking on screen; otherwise block with zero idle wakeups.
+        let blink_active = (app.active_tab == ViewTab::Tree && app.tree_search_active)
+            || (app.active_tab == ViewTab::Dependencies && app.dependency_state.search_active);
+        match events.next(blink_active)? {
             Event::Key(key) => handle_key_event(app, key),
             Event::Mouse(mouse) => {
                 handle_mouse_event(app, mouse);
@@ -72,6 +75,7 @@ pub fn run_view_tui(app: &mut ViewApp, no_color: bool) -> io::Result<()> {
 /// Main render function.
 fn render(frame: &mut Frame, app: &mut ViewApp) {
     let area = frame.area();
+    app.last_frame_width = area.width;
 
     // Check minimum terminal size
     if check_terminal_size(area.width, area.height).is_err() {
@@ -79,12 +83,13 @@ fn render(frame: &mut Frame, app: &mut ViewApp) {
         return;
     }
 
-    // Main layout: header, tabs, content, status bar, footer
+    // Main layout: compact 1-line header + 2-line tab bar (text + bottom rule),
+    // reclaiming 2 rows of vertical breathing room on every terminal size.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(2), // Header
-            Constraint::Length(3), // Tabs
+            Constraint::Length(1), // Header
+            Constraint::Length(2), // Tabs + bottom rule
             Constraint::Min(10),   // Content
             Constraint::Length(1), // Status bar
             Constraint::Length(1), // Footer
@@ -126,13 +131,13 @@ fn render(frame: &mut Frame, app: &mut ViewApp) {
 
     // Render overlays
     if app.show_help {
+        let tab_items = view_tab_shortcuts(app.active_tab);
         let mut shortcuts_state = crate::tui::app::ShortcutsOverlayState {
             visible: true,
             context: crate::tui::app::ShortcutsContext::View,
             profile: Some(app.bom_profile),
-            // ViewApp has no ViewState impls yet (documented partial scope).
-            tab_title: None,
-            tab_items: Vec::new(),
+            tab_title: (!tab_items.is_empty()).then(|| app.active_tab.title().to_string()),
+            tab_items,
             scroll: app.help_scroll,
             max_scroll: 0,
         };
@@ -173,10 +178,10 @@ fn render_header(frame: &mut Frame, area: Rect, app: &ViewApp) {
         app.sbom.document.format, app.sbom.document.format_version
     );
 
-    let profile_color = if app.bom_profile == crate::model::BomProfile::Cbom {
-        colors().primary
-    } else {
-        colors().text_muted
+    let profile_color = match app.bom_profile {
+        crate::model::BomProfile::Cbom => colors().primary,
+        crate::model::BomProfile::AiBom => colors().accent,
+        crate::model::BomProfile::Sbom => colors().text_muted,
     };
 
     let header_line = Line::from(vec![
@@ -199,8 +204,6 @@ fn render_header(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 fn render_tabs(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
-    use unicode_width::UnicodeWidthStr;
-
     let available_tabs = ViewTab::tabs_for_profile(app.bom_profile);
 
     let selected_idx = available_tabs
@@ -208,74 +211,20 @@ fn render_tabs(frame: &mut Frame, area: Rect, app: &mut ViewApp) {
         .position(|t| *t == app.active_tab)
         .unwrap_or(0);
 
-    // Window the entries against the real width (mirrors diff mode; the
-    // ratatui Tabs widget truncated silently with no indicator).
-    let widths: Vec<u16> = available_tabs
+    let pairs: Vec<(String, &str)> = available_tabs
         .iter()
         .enumerate()
-        .map(|(i, tab)| {
-            UnicodeWidthStr::width(format!("[{}] {} ", i + 1, tab.title()).as_str()) as u16
-        })
+        .map(|(i, tab)| ((i + 1).to_string(), tab.title()))
         .collect();
-    let window = crate::tui::shared::tab_window(&widths, 3, selected_idx, area.width);
-    app.tab_window = window;
-
-    let mut spans: Vec<Span> = Vec::new();
-    if window.clipped_left {
-        spans.push(Span::styled(
-            "\u{ab} ",
-            Style::default().fg(colors().accent).bold(),
-        ));
-    }
-    for (rel, (i, tab)) in available_tabs
-        .iter()
-        .enumerate()
-        .skip(window.start)
-        .take(window.end - window.start)
-        .enumerate()
-    {
-        if rel > 0 {
-            spans.push(Span::styled(
-                " \u{2502} ",
-                Style::default().fg(colors().muted),
-            ));
-        }
-        let is_active = *tab == app.active_tab;
-        let key_style = if is_active {
-            Style::default().fg(colors().accent).bold()
-        } else {
-            Style::default().fg(colors().muted)
-        };
-        let title_style = if is_active {
-            Style::default().fg(colors().accent).bold()
-        } else {
-            Style::default().fg(colors().text_muted)
-        };
-        spans.push(Span::styled(format!("[{}]", i + 1), key_style));
-        spans.push(Span::styled(format!(" {} ", tab.title()), title_style));
-    }
-    if window.clipped_right {
-        spans.push(Span::styled(
-            " \u{bb}",
-            Style::default().fg(colors().accent).bold(),
-        ));
-    }
-
-    let tabs = Paragraph::new(Line::from(spans)).block(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(colors().border)),
-    );
-
-    frame.render_widget(tabs, area);
+    app.tab_window = crate::tui::shared::render_windowed_tab_bar(frame, area, &pairs, selected_idx);
 }
 
 fn render_status_bar(frame: &mut Frame, area: Rect, app: &ViewApp) {
     let stats = &app.stats;
 
     let mut spans = if app.bom_profile == crate::model::BomProfile::Cbom {
-        // CBOM status bar: crypto-focused stats
-        let metrics = crate::quality::CryptographyMetrics::from_sbom(&app.sbom);
+        // CBOM status bar: crypto-focused stats (cached on ViewApp)
+        let metrics = &app.crypto_metrics;
         let mut s = vec![
             Span::styled(" Algo: ", Style::default().fg(colors().text_muted)),
             Span::styled(
@@ -390,30 +339,16 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &ViewApp) {
         s
     };
 
-    // Add grouping/filter info for tree tab
-    if app.active_tab == ViewTab::Tree {
+    // Tree tab renders its Group/Filter bar right above the split panels;
+    // omit duplicating it in the status bar.
+
+    // Surface active CLI display filters (--severity, --ecosystem, --vulnerable-only)
+    // in the status bar so the user never mistakes a filtered view for the full SBOM.
+    if let Some((removed, total)) = app.filtered_out() {
         spans.push(Span::styled(" │ ", Style::default().fg(colors().muted)));
         spans.push(Span::styled(
-            "Group: ",
-            Style::default().fg(colors().text_muted),
-        ));
-        spans.push(Span::styled(
-            format!(" {} ", app.tree_group_by.label()),
-            Style::default()
-                .fg(colors().badge_fg_dark)
-                .bg(colors().accent)
-                .bold(),
-        ));
-        spans.push(Span::styled(
-            " Filter: ",
-            Style::default().fg(colors().text_muted),
-        ));
-        spans.push(Span::styled(
-            format!(" {} ", app.tree_filter.label()),
-            Style::default()
-                .fg(colors().badge_fg_dark)
-                .bg(colors().accent)
-                .bold(),
+            format!("Filtered: -{removed}/{total}"),
+            Style::default().fg(colors().warning).bold(),
         ));
     }
 
@@ -441,22 +376,7 @@ fn render_status_bar(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &ViewApp) {
-    // Show status message if set, otherwise show tab-specific hints
-    if let Some(ref msg) = app.status_message {
-        let status_line = Line::from(vec![
-            Span::styled("ℹ ", Style::default().fg(colors().accent)),
-            Span::styled(msg.as_str(), Style::default().fg(colors().accent).bold()),
-        ]);
-        let footer = Paragraph::new(status_line)
-            .alignment(Alignment::Center)
-            .style(Style::default());
-        frame.render_widget(footer, area);
-        return;
-    }
-
-    // Get tab-specific hints
     let tab_name = app.active_tab.as_str();
-
     let mut hints = FooterHints::for_view_tab(tab_name);
     // "1-4 detail tabs" is only true while the detail panel has focus with a
     // component selected — otherwise digits jump between app tabs.
@@ -465,53 +385,19 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &ViewApp) {
     {
         hints.retain(|(k, _)| *k != "1-4");
     }
-    let hints = hints;
 
-    // Budget the row (mirrors diff mode; the logic lives in theme.rs).
-    let yank_text = super::events::get_yank_text(app);
-    let yank_suffix = yank_text.map(|t| {
-        if t.len() > 30 {
-            let end = crate::tui::shared::floor_char_boundary(&t, 27);
-            format!("{}...", &t[..end])
-        } else {
-            t
-        }
-    });
-    let yank_width = yank_suffix.as_ref().map_or(0, |t| {
-        use unicode_width::UnicodeWidthStr;
-        10 + UnicodeWidthStr::width(t.as_str()) as u16
-    });
-
-    let (mut kept, mut elided) =
-        crate::tui::theme::fit_footer_hints(&hints, area.width.saturating_sub(yank_width));
-    // If even the surviving hints plus the yank preview overflow, drop the
-    // yank FIRST and re-offer its width to the tab-specific hints.
-    let elision_w = if elided { 2 } else { 0 };
-    let yank_suffix =
-        if crate::tui::theme::footer_hints_width(&kept) + elision_w + yank_width > area.width {
-            let refit = crate::tui::theme::fit_footer_hints(&hints, area.width);
-            kept = refit.0;
-            elided = refit.1;
-            None
-        } else {
-            yank_suffix
-        };
-    let mut footer_spans = render_footer_hints(&kept, elided);
-
-    if let Some(truncated) = yank_suffix {
-        footer_spans.push(Span::styled(" ", Style::default()));
-        footer_spans.push(Span::styled("[y]", Style::default().fg(colors().accent)));
-        footer_spans.push(Span::styled(
-            format!(" copy {truncated}"),
-            Style::default().fg(colors().text_muted),
-        ));
-    }
-
-    let footer = Paragraph::new(Line::from(footer_spans))
-        .alignment(Alignment::Center)
-        .style(Style::default().fg(colors().text_muted));
-
-    frame.render_widget(footer, area);
+    let yank_text = app
+        .status_message
+        .is_none()
+        .then(|| super::events::get_yank_text(app))
+        .flatten();
+    crate::tui::shared::render_budgeted_footer(
+        frame,
+        area,
+        app.status_message.as_deref(),
+        &hints,
+        yank_text,
+    );
 }
 
 fn render_search_overlay(frame: &mut Frame, area: Rect, app: &ViewApp) {
@@ -572,8 +458,19 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &ViewApp) {
 
         frame.render_widget(Clear, results_area);
 
+        let max_visible = 12usize;
+        let scroll = search
+            .selected
+            .saturating_sub(max_visible.saturating_sub(1));
         let mut lines = Vec::new();
-        for (i, result) in search.results.iter().take(12).enumerate() {
+        for (offset, result) in search
+            .results
+            .iter()
+            .skip(scroll)
+            .take(max_visible)
+            .enumerate()
+        {
+            let i = scroll + offset;
             let is_selected = i == search.selected;
             let style = if is_selected {
                 Style::default().bg(colors().selection).bold()
@@ -640,18 +537,17 @@ fn render_search_overlay(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 fn render_legend_overlay(frame: &mut Frame, area: Rect) {
-    // 90% height: the legend now documents tree symbols and the Unknown
-    // license bucket too, and the old 60% box clipped its own content.
-    let popup_area = widgets::centered_rect(50, 90, area);
-    frame.render_widget(Clear, popup_area);
+    let compact = area.height <= 26;
 
     // Legend with accessibility patterns (symbols + colors)
-    let legend_text = vec![
-        Line::styled(
-            "━━━ Color & Symbol Legend ━━━",
-            Style::default().fg(colors().accent).bold(),
-        ),
-        Line::from(""),
+    let mut legend_text = vec![Line::styled(
+        "━━━ Color & Symbol Legend ━━━",
+        Style::default().fg(colors().accent).bold(),
+    )];
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "Vulnerability Severity",
             Style::default().fg(colors().primary).bold(),
@@ -676,7 +572,11 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
             Span::styled("Low      ", Style::default().fg(colors().text)),
             Span::styled("(CVSS 0.1-3.9)", Style::default().fg(colors().text_muted)),
         ]),
-        Line::from(""),
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "License Categories",
             Style::default().fg(colors().primary).bold(),
@@ -736,7 +636,11 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
                 Style::default().fg(colors().text_muted),
             ),
         ]),
-        Line::from(""),
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.extend([
         Line::from(vec![Span::styled(
             "Tree Symbols",
             Style::default().fg(colors().primary).bold(),
@@ -763,12 +667,24 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
                 Style::default().fg(colors().text),
             ),
         ]),
-        Line::from(""),
-        Line::styled(
-            "Press any key to close",
-            Style::default().fg(colors().text_muted),
-        ),
-    ];
+    ]);
+    if !compact {
+        legend_text.push(Line::from(""));
+    }
+    legend_text.push(Line::styled(
+        "Press any key to close",
+        Style::default().fg(colors().text_muted),
+    ));
+
+    let popup_h = (legend_text.len() as u16 + 2).min(area.height.saturating_sub(2));
+    let popup_w = 52u16.min(area.width.saturating_sub(4));
+    let popup_area = Rect {
+        x: area.x + area.width.saturating_sub(popup_w) / 2,
+        y: area.y + area.height.saturating_sub(popup_h) / 2,
+        width: popup_w,
+        height: popup_h,
+    };
+    frame.render_widget(Clear, popup_area);
 
     let legend = Paragraph::new(legend_text).block(
         Block::default()
@@ -779,4 +695,78 @@ fn render_legend_overlay(frame: &mut Frame, area: Rect) {
     );
 
     frame.render_widget(legend, popup_area);
+}
+
+/// Per-tab shortcuts shown in the `"This Tab"` section of the `ViewApp` `?` overlay.
+fn view_tab_shortcuts(tab: ViewTab) -> Vec<(String, String)> {
+    let pair = |k: &str, d: &str| (k.to_string(), d.to_string());
+    match tab {
+        ViewTab::Overview => vec![pair("P", "Cycle BOM profile (SBOM/CBOM/AI-BOM)")],
+        ViewTab::Tree => vec![
+            pair("/", "Filter components inline"),
+            pair("f", "Cycle filter (All/Vuln/Bookmarked/EOL)"),
+            pair("g", "Cycle grouping (Ecosystem/Type/License)"),
+            pair("m", "Toggle bookmark"),
+            pair("1-4", "Detail sub-tab (when right panel focused)"),
+            pair("J/K", "Scroll detail panel"),
+            pair("p", "Toggle left/right focus"),
+            pair("Enter", "Expand/collapse group or inspect"),
+        ],
+        ViewTab::Dependencies => vec![
+            pair("/", "Filter dependency tree"),
+            pair("x/X", "Expand / collapse all"),
+            pair("c", "Go to selected component"),
+            pair("J/K", "Scroll detail panel"),
+            pair("g/G", "First / last"),
+        ],
+        ViewTab::Licenses => vec![
+            pair("g", "Toggle License / Category grouping"),
+            pair("J/K", "Scroll affected components"),
+            pair("Enter", "Go to component"),
+        ],
+        ViewTab::Vulnerabilities => vec![
+            pair("f", "Cycle severity filter"),
+            pair("K", "Toggle KEV only"),
+            pair("g", "Toggle grouped view"),
+            pair("s", "Cycle sort"),
+            pair("d", "Toggle deduplication"),
+            pair("E/C", "Expand / collapse all groups"),
+            pair("}/{", "Next / previous group"),
+        ],
+        ViewTab::Quality => vec![pair("g/G", "First / last recommendation")],
+        ViewTab::Compliance => vec![
+            pair("←/→", "Switch compliance standard"),
+            pair("f", "Cycle severity filter"),
+            pair("g", "Toggle Grouped / Flat"),
+            pair("J/K", "Scroll affected components"),
+            pair("Enter", "Violation detail"),
+            pair("E", "Export compliance JSON"),
+        ],
+        ViewTab::Algorithms => vec![
+            pair("s", "Cycle sort (Family/Name/Quantum/Strength)"),
+            pair("g/G", "First / last"),
+        ],
+        ViewTab::Certificates | ViewTab::Keys | ViewTab::Protocols => {
+            vec![pair("g/G", "First / last")]
+        }
+        ViewTab::PqcCompliance => vec![
+            pair("e", "Export PQC compliance report"),
+            pair("g/G", "First / last"),
+        ],
+        ViewTab::Models | ViewTab::Datasets => vec![
+            pair("J/K", "Scroll detail panel"),
+            pair("g/G", "First / last"),
+        ],
+        ViewTab::AiReadiness => vec![pair("g/G", "Top / bottom")],
+        ViewTab::Source => vec![
+            pair("/", "Search source tree"),
+            pair("n/N", "Next / previous match"),
+            pair("r", "Toggle Tree / Raw view"),
+            pair("p/w", "Toggle SBOM Map panel"),
+            pair("L/H", "Expand / collapse all"),
+            pair("c", "Copy JSON/XML path"),
+            pair("E", "Export source file"),
+        ],
+        ViewTab::Crypto => vec![],
+    }
 }

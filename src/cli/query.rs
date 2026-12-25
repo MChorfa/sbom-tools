@@ -3,17 +3,21 @@
 //! Searches for components across multiple SBOMs by name, PURL, version,
 //! license, ecosystem, supplier, or vulnerability ID.
 
+use super::gates::plural;
+use super::version_range::VersionRange;
 use crate::config::QueryConfig;
 use crate::model::{
-    Component, ComponentType, CryptoAssetType, NormalizedSbom, NormalizedSbomIndex,
+    Component, ComponentType, CryptoAssetType, Ecosystem, NormalizedSbom, NormalizedSbomIndex,
 };
 use crate::pipeline::{OutputTarget, auto_detect_format, exit_codes, write_output};
-use crate::reports::ReportFormat;
+use crate::quality::QuantumPosture;
 use crate::reports::escape::{sanitize_csv_field, sanitize_line};
+use crate::reports::{ReportFormat, to_json_with_tool};
+use crate::utils::name_key;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Output formats `query` has a real renderer for.
 ///
@@ -45,11 +49,14 @@ pub struct QueryFilter {
     pub name: Option<String>,
     /// PURL substring filter
     pub purl: Option<String>,
-    /// Version filter: exact match or semver range (e.g., "<2.17.0")
+    /// Version filter: exact match or a range (e.g., "<2.17.0"), which
+    /// compares versions of every form by their numbers and counts a
+    /// pre-release as lower than its release
     pub version: Option<String>,
     /// License substring filter
     pub license: Option<String>,
-    /// Ecosystem filter (case-insensitive exact match)
+    /// Ecosystem filter: a purl type or the name OSV has for it, in any case
+    /// ([`Ecosystem::from_name`])
     pub ecosystem: Option<String>,
     /// Supplier name substring filter
     pub supplier: Option<String>,
@@ -61,11 +68,32 @@ pub struct QueryFilter {
     pub algorithm_family: Option<String>,
     /// Quantum safety filter: true = quantum-safe only, false = quantum-vulnerable only
     pub quantum_safe: Option<bool>,
+    /// Component type filter (e.g., "machine-learning-model", "ml-model", "data", "library")
+    pub component_type: Option<String>,
+    /// ML model architecture family or name filter (substring)
+    pub architecture: Option<String>,
+    /// ML model task filter (substring)
+    pub ml_task: Option<String>,
+    /// Dataset sensitivity classification or confidentiality level filter (substring)
+    pub dataset_sensitivity: Option<String>,
 }
 
 impl QueryFilter {
     /// Check if a component matches all active filters.
+    ///
+    /// A component whose version cannot be compared with a version range
+    /// does not match; `run_query` names those that pass the other filters.
     pub fn matches(
+        &self,
+        component: &Component,
+        sort_key: &crate::model::ComponentSortKey,
+    ) -> bool {
+        self.matches_besides_version(component, sort_key)
+            && self.matches_version(component) == Some(true)
+    }
+
+    /// Check if a component matches all active filters but the version.
+    fn matches_besides_version(
         &self,
         component: &Component,
         sort_key: &crate::model::ComponentSortKey,
@@ -89,12 +117,6 @@ impl QueryFilter {
             if !sort_key.purl_lower.contains(&purl_lower) {
                 return false;
             }
-        }
-
-        if let Some(ref version) = self.version
-            && !self.matches_version(component, version)
-        {
-            return false;
         }
 
         if let Some(ref license) = self.license
@@ -139,36 +161,50 @@ impl QueryFilter {
             return false;
         }
 
+        if let Some(ref ct) = self.component_type
+            && !self.matches_component_type(component, ct)
+        {
+            return false;
+        }
+
+        if let Some(ref arch) = self.architecture
+            && !self.matches_architecture(component, arch)
+        {
+            return false;
+        }
+
+        if let Some(ref task) = self.ml_task
+            && !self.matches_ml_task(component, task)
+        {
+            return false;
+        }
+
+        if let Some(ref sens) = self.dataset_sensitivity
+            && !self.matches_dataset_sensitivity(component, sens)
+        {
+            return false;
+        }
+
         true
     }
 
-    fn matches_version(&self, component: &Component, version_filter: &str) -> bool {
-        let comp_version = match &component.version {
-            Some(v) => v,
-            None => return false,
+    /// Whether the component's version passes the version filter. `None` when
+    /// the filter is a range and the component has no version, or one without
+    /// a number, to compare with it.
+    fn matches_version(&self, component: &Component) -> Option<bool> {
+        let Some(filter) = &self.version else {
+            return Some(true);
         };
-
-        // If the filter starts with an operator, treat it as a semver range —
-        // never fall back to comparing the component version against the range
-        // expression itself (that silently exact-matched non-semver versions).
-        let trimmed = version_filter.trim();
-        if version_filter_is_range(trimmed) {
-            let Ok(req) = semver::VersionReq::parse(trimmed) else {
-                // Invalid range expressions are rejected up front in
-                // `run_query`; defensively exclude here.
-                return false;
-            };
-            return match semver::Version::parse(comp_version) {
-                Ok(ver) => req.matches(&ver),
-                Err(_) => {
-                    warn_non_semver_once(comp_version);
-                    false
-                }
-            };
+        let version = component.version.as_deref().unwrap_or_default();
+        match VersionRange::parse(filter) {
+            Ok(Some(range)) => range.contains(version, component.ecosystem.as_ref()),
+            // Exact string match (case-insensitive)
+            Ok(None) => {
+                Some(component.version.is_some() && version.to_lowercase() == filter.to_lowercase())
+            }
+            // `run_query` refuses an invalid range before it reads an SBOM.
+            Err(_) => Some(false),
         }
-
-        // Exact string match (case-insensitive)
-        comp_version.to_lowercase() == version_filter.to_lowercase()
     }
 
     fn matches_license(&self, component: &Component, license_filter: &str) -> bool {
@@ -181,10 +217,7 @@ impl QueryFilter {
     }
 
     fn matches_ecosystem(&self, component: &Component, ecosystem_filter: &str) -> bool {
-        match &component.ecosystem {
-            Some(eco) => eco.to_string().to_lowercase() == ecosystem_filter.to_lowercase(),
-            None => false,
-        }
+        component.ecosystem.as_ref() == Some(&Ecosystem::from_name(ecosystem_filter))
     }
 
     fn matches_supplier(&self, component: &Component, supplier_filter: &str) -> bool {
@@ -195,12 +228,14 @@ impl QueryFilter {
         }
     }
 
+    /// Whether the component carries `vuln_id`, under that id or as an
+    /// alias: OSV files most advisories under a GHSA id, so a search for the
+    /// CVE has to look at the aliases.
     fn matches_vuln(&self, component: &Component, vuln_id: &str) -> bool {
-        let id_upper = vuln_id.to_uppercase();
         component
             .vulnerabilities
             .iter()
-            .any(|v| v.id.to_uppercase() == id_upper)
+            .any(|v| v.is_known_as(vuln_id))
     }
 
     fn matches_crypto_type(&self, component: &Component, crypto_type: &str) -> bool {
@@ -210,13 +245,14 @@ impl QueryFilter {
         let Some(cp) = &component.crypto_properties else {
             return false;
         };
-        let ct_lower = crypto_type.to_lowercase();
-        match ct_lower.as_str() {
+        let wanted = name_key(crypto_type);
+        match wanted.as_str() {
             "algorithm" | "algo" => cp.asset_type == CryptoAssetType::Algorithm,
             "certificate" | "cert" => cp.asset_type == CryptoAssetType::Certificate,
             "key" | "material" => cp.asset_type == CryptoAssetType::RelatedCryptoMaterial,
             "protocol" | "proto" => cp.asset_type == CryptoAssetType::Protocol,
-            _ => cp.asset_type.to_string().to_lowercase().contains(&ct_lower),
+            "" => false,
+            _ => name_key(&cp.asset_type.to_string()).contains(&wanted),
         }
     }
 
@@ -246,15 +282,106 @@ impl QueryFilter {
         let Some(cp) = &component.crypto_properties else {
             return false;
         };
-        let Some(algo) = &cp.algorithm_properties else {
+        if cp.algorithm_properties.is_none() {
             // Non-algorithm crypto assets: include them if filtering for safe
             return want_safe;
-        };
-        if want_safe {
-            algo.is_quantum_safe()
-        } else {
-            !algo.is_quantum_safe()
         }
+        // An algorithm is quantum-safe when the NIST PQC check finds it
+        // so, whatever quantum security level it declares; everything
+        // else (quantum-vulnerable, broken, or not verifiable) is listed
+        // as not safe.
+        let safe = QuantumPosture::of_asset(component) == QuantumPosture::Safe;
+        safe == want_safe
+    }
+
+    fn matches_component_type(&self, component: &Component, filter: &str) -> bool {
+        let wanted = ComponentType::key(filter);
+        match wanted.as_str() {
+            // `model` has the key of `machine-learning-model`.
+            "ml" | "mlmodel" | "machinelearningmodel" => {
+                component.component_type == ComponentType::MachineLearningModel
+                    || component.ml_model.is_some()
+            }
+            "dataset" | "data" => {
+                component.component_type == ComponentType::Data || component.dataset.is_some()
+            }
+            // As has `cryptographic-asset` that of `cryptographic`.
+            "crypto" | "cryptographic" => component.component_type == ComponentType::Cryptographic,
+            "" => false,
+            _ => ComponentType::key(&component.component_type.to_string()).contains(&wanted),
+        }
+    }
+
+    /// The type filters whose text is no type that an SBOM format has, nor a
+    /// part of one. They can only match a component whose own type it is.
+    fn unknown_types(&self) -> Vec<UnknownType<'_>> {
+        let mut unknown = Vec::new();
+        if let Some(name) = &self.component_type {
+            let wanted = ComponentType::key(name);
+            let known = matches!(wanted.as_str(), "ml" | "mlmodel" | "dataset")
+                || ComponentType::known_keys().any(|key| key.contains(&wanted));
+            if wanted.is_empty() || !known {
+                unknown.push(UnknownType {
+                    option: "--component-type",
+                    name,
+                    matches: Self::matches_component_type,
+                    valid: ComponentType::valid_names(),
+                });
+            }
+        }
+        if let Some(name) = &self.crypto_type {
+            let wanted = name_key(name);
+            let known = wanted == "key"
+                || CryptoAssetType::NAMES
+                    .iter()
+                    .any(|known| name_key(known).contains(&wanted));
+            if wanted.is_empty() || !known {
+                unknown.push(UnknownType {
+                    option: "--crypto-type",
+                    name,
+                    matches: Self::matches_crypto_type,
+                    valid: CryptoAssetType::NAMES.join(", "),
+                });
+            }
+        }
+        unknown
+    }
+
+    fn matches_architecture(&self, component: &Component, filter: &str) -> bool {
+        let f = filter.trim().to_ascii_lowercase();
+        let Some(ml) = component.ml_model.as_ref() else {
+            return false;
+        };
+        ml.architecture_family
+            .as_deref()
+            .is_some_and(|v| v.to_ascii_lowercase().contains(&f))
+            || ml
+                .architecture_name
+                .as_deref()
+                .is_some_and(|v| v.to_ascii_lowercase().contains(&f))
+    }
+
+    fn matches_ml_task(&self, component: &Component, filter: &str) -> bool {
+        let f = filter.trim().to_ascii_lowercase();
+        component
+            .ml_model
+            .as_ref()
+            .and_then(|ml| ml.task.as_deref())
+            .is_some_and(|t| t.to_ascii_lowercase().contains(&f))
+    }
+
+    fn matches_dataset_sensitivity(&self, component: &Component, filter: &str) -> bool {
+        let f = filter.trim().to_ascii_lowercase();
+        let Some(ds) = component.dataset.as_ref() else {
+            return false;
+        };
+        ds.sensitivity_classifications
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains(&f))
+            || ds
+                .confidentiality_level
+                .as_deref()
+                .is_some_and(|c| c.to_ascii_lowercase().contains(&f))
     }
 
     /// Returns true if no filters are set (would match everything).
@@ -270,6 +397,10 @@ impl QueryFilter {
             && self.crypto_type.is_none()
             && self.algorithm_family.is_none()
             && self.quantum_safe.is_none()
+            && self.component_type.is_none()
+            && self.architecture.is_none()
+            && self.ml_task.is_none()
+            && self.dataset_sensitivity.is_none()
     }
 
     /// Build a human-readable description of the active filters.
@@ -312,6 +443,18 @@ impl QueryFilter {
                 "quantum-vulnerable".to_string()
             });
         }
+        if let Some(ref ct) = self.component_type {
+            parts.push(format!("component-type={ct}"));
+        }
+        if let Some(ref arch) = self.architecture {
+            parts.push(format!("architecture=\"{arch}\""));
+        }
+        if let Some(ref task) = self.ml_task {
+            parts.push(format!("ml-task=\"{task}\""));
+        }
+        if let Some(ref sens) = self.dataset_sensitivity {
+            parts.push(format!("dataset-sensitivity=\"{sens}\""));
+        }
         if parts.is_empty() {
             "*".to_string()
         } else {
@@ -320,28 +463,48 @@ impl QueryFilter {
     }
 }
 
-/// Does a `--version` filter look like a semver range expression (as opposed
-/// to an exact version string)?
-fn version_filter_is_range(trimmed: &str) -> bool {
-    trimmed.starts_with('<')
-        || trimmed.starts_with('>')
-        || trimmed.starts_with('=')
-        || trimmed.starts_with('~')
-        || trimmed.starts_with('^')
-        || trimmed.contains(',')
+/// How many components a notice names before it only counts them.
+const NAMED_IN_A_NOTICE: usize = 10;
+
+/// The notice about the components a version range says nothing about: they
+/// pass every other filter, and leaving them out in silence would read as
+/// "not affected".
+fn uncompared_notice(range: &str, uncompared: &BTreeSet<String>) -> Option<String> {
+    let count = uncompared.len();
+    if count == 0 {
+        return None;
+    }
+    let mut names: Vec<&str> = uncompared
+        .iter()
+        .take(NAMED_IN_A_NOTICE)
+        .map(String::as_str)
+        .collect();
+    let rest = format!("and {} more", count - names.len());
+    if count > names.len() {
+        names.push(&rest);
+    }
+    Some(format!(
+        "Warning: --version \"{range}\" cannot be compared with the version of {count} \
+         component(s), which are not in the result: {}",
+        names.join(", ")
+    ))
 }
 
-/// Emit a one-time stderr warning when a component version cannot be parsed
-/// as semver during a range query (such components are excluded from the
-/// match rather than silently string-compared against the range expression).
-fn warn_non_semver_once(version: &str) {
-    static NON_SEMVER_WARNED: std::sync::Once = std::sync::Once::new();
-    NON_SEMVER_WARNED.call_once(|| {
-        eprintln!(
-            "warning: version '{version}' is not semver; excluded from range match \
-             (further non-semver versions suppressed)"
-        );
-    });
+/// A component as [`uncompared_notice`] names it.
+fn uncompared_label(component: &Component) -> String {
+    let name = sanitize_line(&component.name);
+    match component.version.as_deref().map(str::trim) {
+        None | Some("") => format!("{name} (no version)"),
+        Some(version) => format!("{name} ({})", sanitize_line(version)),
+    }
+}
+
+/// A type filter with a text that names no type we know.
+struct UnknownType<'a> {
+    option: &'static str,
+    name: &'a str,
+    matches: fn(&QueryFilter, &Component, &str) -> bool,
+    valid: String,
 }
 
 // ============================================================================
@@ -372,6 +535,13 @@ pub(crate) struct QueryMatch {
     pub crypto_asset_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crypto_quantum_level: Option<u8>,
+    pub component_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ml_architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ml_task: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_sensitivity: Option<Vec<String>>,
 }
 
 /// Summary of an SBOM that was searched.
@@ -383,14 +553,81 @@ pub(crate) struct SbomSummary {
     pub matches: usize,
 }
 
-/// Full query result.
+/// An SBOM that could not be read, and so was not searched.
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct UnreadableSbom {
+    pub path: String,
+    pub error: String,
+}
+
+/// Full query result.
+#[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct QueryResult {
     pub filter: String,
     pub sboms_searched: usize,
     pub total_components: usize,
+    /// How many components match. `matches` has fewer when `--limit` cut it.
+    pub total_matches: usize,
     pub matches: Vec<QueryMatch>,
     pub sbom_summaries: Vec<SbomSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableSbom>,
+}
+
+impl QueryResult {
+    /// The last line of a table: `8 components found across 2 SBOMs, showing
+    /// the first 3 (--limit)`. A limited run said "3 components found".
+    fn footer(&self) -> String {
+        let found = plural(self.total_matches, "component", "components");
+        let sboms = plural(self.sboms_searched, "SBOM", "SBOMs");
+        let shown = match self.matches.len() {
+            all if all == self.total_matches => String::new(),
+            0 => ", showing none (--limit)".to_string(),
+            some => format!(", showing the first {some} (--limit)"),
+        };
+        format!("{found} found across {sboms}{shown}\n")
+    }
+
+    /// The first line of a table.
+    fn heading(&self) -> String {
+        format!(
+            "Query: {} across {} ({} in total)\n\n",
+            self.filter,
+            plural(self.sboms_searched, "SBOM", "SBOMs"),
+            plural(self.total_components, "component", "components"),
+        )
+    }
+}
+
+/// The error of a run that could not read all of its SBOMs.
+///
+/// One broken file in a fleet ended the run before it had searched any
+/// other. The others are searched now and their result is printed, and the
+/// run is still an error: "not found" would be a guess for the missing files.
+fn unreadable_error(unreadable: &[UnreadableSbom], sboms: usize) -> anyhow::Error {
+    let mut message = if unreadable.len() == sboms {
+        format!("none of the {sboms} SBOMs could be read:")
+    } else {
+        format!(
+            "{} of {sboms} SBOMs could not be read, and the result is without {}:",
+            unreadable.len(),
+            if unreadable.len() == 1 { "it" } else { "them" }
+        )
+    };
+    for sbom in unreadable.iter().take(NAMED_IN_A_NOTICE) {
+        message.push_str(&format!(
+            "\n  {}: {}",
+            sanitize_line(&sbom.path),
+            sanitize_line(&sbom.error)
+        ));
+    }
+    if unreadable.len() > NAMED_IN_A_NOTICE {
+        message.push_str(&format!(
+            "\n  and {} more",
+            unreadable.len() - NAMED_IN_A_NOTICE
+        ));
+    }
+    anyhow::anyhow!(message)
 }
 
 // ============================================================================
@@ -399,9 +636,17 @@ pub(crate) struct QueryResult {
 
 /// Run the query command, returning the desired exit code.
 ///
+/// The SBOMs are read one after the other, and only one is in memory at a
+/// time: a fleet of them needed all of its memory at once.
+///
 /// # Exit codes
 /// - [`exit_codes::SUCCESS`] (0): at least one component matched the filter
 /// - [`exit_codes::NO_MATCHES`] (1): no components matched the filter
+///
+/// # Errors
+///
+/// Among others, an SBOM that cannot be read. The rest is searched and the
+/// result written before the error comes back.
 ///
 /// The caller is responsible for calling `std::process::exit()` with the
 /// returned code when it is non-zero.
@@ -413,7 +658,7 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
 
     if filter.is_empty() {
         bail!(
-            "No query filters specified. Provide a search pattern or use --name, --purl, --version, --license, --ecosystem, --supplier, --affected-by, --crypto-type, --algorithm-family, --quantum-safe, or --quantum-vulnerable"
+            "No query filters specified. Provide a search pattern or use --name, --purl, --version, --license, --ecosystem, --supplier, --affected-by, --crypto-type, --algorithm-family, --quantum-safe, --quantum-vulnerable, --component-type, --architecture, --ml-task, or --dataset-sensitivity"
         );
     }
 
@@ -432,13 +677,10 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
         );
     }
 
-    if let Some(ref version_filter) = filter.version {
-        let trimmed = version_filter.trim();
-        if version_filter_is_range(trimmed)
-            && let Err(e) = semver::VersionReq::parse(trimmed)
-        {
-            bail!("invalid semver range '{version_filter}' for --version: {e}");
-        }
+    if let Some(ref version_filter) = filter.version
+        && let Err(e) = VersionRange::parse(version_filter)
+    {
+        bail!("invalid semver range '{version_filter}' for --version: {e}");
     }
 
     // Stdin can only be consumed once, so at most one input may be "-".
@@ -452,14 +694,15 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
         bail!("Cannot read more than one SBOM from stdin ('-')");
     }
 
-    let sboms = super::multi::parse_multiple_sboms(&config.sbom_paths)?;
-
-    // Optionally enrich with vulnerability data
-    #[cfg(feature = "enrichment")]
-    let sboms = enrich_if_needed(sboms, &config.enrichment)?;
-
+    let mut ecosystems = filter
+        .ecosystem
+        .as_deref()
+        .map(super::SeenEcosystems::looking_for);
+    let mut unknown_types = filter.unknown_types();
     let mut total_components = 0;
-    let mut sbom_summaries = Vec::with_capacity(sboms.len());
+    let mut uncompared = BTreeSet::new();
+    let mut sbom_summaries: Vec<SbomSummary> = Vec::with_capacity(config.sbom_paths.len());
+    let mut unreadable = Vec::new();
 
     // Deduplicate matches by (name_lower, version, identity), where identity
     // is the PURL (or the ecosystem when no PURL is present). Two components
@@ -468,9 +711,37 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
     // into one row carrying the first one's purl/license.
     let mut dedup_map: HashMap<(String, String, String), QueryMatch> = HashMap::new();
 
-    for (sbom, path) in sboms.iter().zip(config.sbom_paths.iter()) {
-        let sbom_name = super::multi::get_sbom_name(path);
-        let index = NormalizedSbomIndex::build(sbom);
+    // `a/sbom.json` and `b/sbom.json` are "a/sbom" and "b/sbom", as in the
+    // multi-SBOM commands. Both were "sbom", in a column that is there to
+    // tell them apart, and `--group-by-sbom` listed each one's components
+    // under the other too.
+    let names = super::multi::unique_sbom_names(&config.sbom_paths);
+    for (path, sbom_name) in config.sbom_paths.iter().zip(names) {
+        let mut sbom = match crate::pipeline::parse_sbom_with_context(path, false) {
+            Ok(parsed) => parsed.into_sbom(),
+            // The only SBOM: nothing to go on with.
+            Err(err) if config.sbom_paths.len() == 1 => return Err(err),
+            Err(err) => {
+                unreadable.push(UnreadableSbom {
+                    path: path.to_string_lossy().to_string(),
+                    error: err.root_cause().to_string(),
+                });
+                continue;
+            }
+        };
+        let is_first = sbom_summaries.is_empty();
+        enrich_for_query(&mut sbom, &config.enrichment, &filter, is_first)?;
+        if let Some(ecosystems) = &mut ecosystems {
+            ecosystems.add(&sbom);
+        }
+        unknown_types.retain(|unknown| {
+            !sbom
+                .components
+                .values()
+                .any(|c| (unknown.matches)(&filter, c, unknown.name))
+        });
+
+        let index = NormalizedSbomIndex::build(&sbom);
         let component_count = sbom.component_count();
         total_components += component_count;
 
@@ -482,8 +753,16 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
                 .cloned()
                 .unwrap_or_default();
 
-            if !filter.matches(component, &sort_key) {
+            if !filter.matches_besides_version(component, &sort_key) {
                 continue;
+            }
+            match filter.matches_version(component) {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    uncompared.insert(uncompared_label(component));
+                    continue;
+                }
             }
 
             match_count += 1;
@@ -501,8 +780,11 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
             dedup_map
                 .entry(dedup_key)
                 .and_modify(|existing| {
-                    // Merge: add source, union vuln IDs
-                    existing.found_in.push(source.clone());
+                    // Merge: add source, union vuln IDs. An SBOM that lists
+                    // the component twice is one source.
+                    if existing.found_in.last().map(|last| &last.name) != Some(&source.name) {
+                        existing.found_in.push(source.clone());
+                    }
                     for vid in &component.vulnerabilities {
                         let id_upper = vid.id.to_uppercase();
                         if !existing
@@ -526,15 +808,50 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
         });
     }
 
+    if sbom_summaries.is_empty() {
+        return Err(unreadable_error(&unreadable, config.sbom_paths.len()));
+    }
+
+    // "Not found" is the answer for a type that exists, not for a typo.
+    if let Some(unknown) = unknown_types.first() {
+        bail!(
+            "invalid {} value '{}'; valid types: {}",
+            unknown.option,
+            sanitize_line(unknown.name),
+            unknown.valid
+        );
+    }
+
+    if let (Some(ecosystems), Some(name)) = (&ecosystems, &filter.ecosystem)
+        && let Some(notice) = ecosystems.notice("--ecosystem", name)
+    {
+        eprintln!("{notice}");
+    }
+
+    if let Some(ref range) = filter.version
+        && let Some(notice) = uncompared_notice(range, &uncompared)
+    {
+        eprintln!("{notice}");
+    }
+
     let mut matches: Vec<QueryMatch> = dedup_map.into_values().collect();
     matches.sort_by(|a, b| {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.version.cmp(&b.version))
+            // Two packages can share both: without the rest, their order was
+            // that of a hash map, and `--limit` kept a different one each run.
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.ecosystem.cmp(&b.ecosystem))
+            .then_with(|| a.purl.cmp(&b.purl))
+            .then_with(|| a.supplier.cmp(&b.supplier))
+            .then_with(|| a.license.cmp(&b.license))
     });
 
-    // Apply limit
+    // The limit is on what is shown, not on what was found: the count, and
+    // the exit code, are those of the whole result.
+    let total_matches = matches.len();
     if let Some(limit) = config.limit {
         matches.truncate(limit);
     }
@@ -543,12 +860,14 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
         filter: filter.description(),
         sboms_searched: sbom_summaries.len(),
         total_components,
+        total_matches,
         matches,
         sbom_summaries,
+        unreadable,
     };
 
     let output = match format {
-        ReportFormat::Json => serde_json::to_string_pretty(&result)?,
+        ReportFormat::Json => to_json_with_tool(&result)?,
         ReportFormat::Csv => format_csv_output(&result),
         _ => {
             if config.group_by_sbom {
@@ -561,7 +880,13 @@ pub fn run_query(config: QueryConfig, filter: QueryFilter) -> Result<i32> {
 
     write_output(&output, &target, false)?;
 
-    if result.matches.is_empty() {
+    if !result.unreadable.is_empty() {
+        return Err(unreadable_error(
+            &result.unreadable,
+            config.sbom_paths.len(),
+        ));
+    }
+    if result.total_matches == 0 {
         return Ok(exit_codes::NO_MATCHES);
     }
 
@@ -630,24 +955,58 @@ fn build_query_match(component: &Component, source: SbomSource) -> QueryMatch {
             .as_ref()
             .and_then(|cp| cp.algorithm_properties.as_ref())
             .and_then(|a| a.nist_quantum_security_level),
+        component_type: component.component_type.to_string(),
+        ml_architecture: component.ml_model.as_ref().and_then(|ml| {
+            match (
+                ml.architecture_family.as_deref(),
+                ml.architecture_name.as_deref(),
+            ) {
+                (Some(f), Some(n)) => Some(format!("{f}/{n}")),
+                (Some(v), None) | (None, Some(v)) => Some(v.to_string()),
+                (None, None) => None,
+            }
+        }),
+        ml_task: component.ml_model.as_ref().and_then(|ml| ml.task.clone()),
+        dataset_sensitivity: component.dataset.as_ref().and_then(|ds| {
+            (!ds.sensitivity_classifications.is_empty())
+                .then(|| ds.sensitivity_classifications.clone())
+        }),
     }
 }
 
 // ============================================================================
-// Enrichment (feature-gated)
+// Enrichment
 // ============================================================================
 
-#[cfg(feature = "enrichment")]
-fn enrich_if_needed(
-    mut sboms: Vec<NormalizedSbom>,
+/// Look up what `config` asks for. `is_first` is the first SBOM of the run.
+fn enrich_for_query(
+    sbom: &mut NormalizedSbom,
     config: &crate::config::EnrichmentConfig,
-) -> Result<Vec<NormalizedSbom>> {
+    filter: &QueryFilter,
+    is_first: bool,
+) -> Result<()> {
     // Delegate to the central pipeline so OSV / KEV / EOL / staleness / VEX are
-    // all sequenced consistently with the other commands.
-    for sbom in &mut sboms {
-        crate::pipeline::enrich_sbom_full(sbom, config, false);
+    // all sequenced consistently with the other commands. A build without
+    // the `enrichment` feature runs no source: it says so once, and the
+    // check below then holds for it as for a lookup that failed.
+    let stats = crate::pipeline::enrich_sbom_full(sbom, config, false);
+    if is_first {
+        super::warn_enrichment_unavailable(&stats);
     }
-    Ok(sboms)
+    super::require_vex_documents(config, &[&stats])?;
+    // `--affected-by` answers from the vulnerabilities OSV adds. When
+    // OSV could not be queried, or a lookup failed, "no component is
+    // affected" would be reported for an SBOM nobody looked up: an
+    // operational error (exit 3), not a result. The pipeline has already
+    // printed the cause.
+    if filter.affected_by.is_some() && stats.osv_missing(config) {
+        bail!(
+            "--affected-by requires vulnerability data: --enrich-vulns was requested but \
+             OSV data is missing or incomplete (see the warning above for the cause; if \
+             running offline, pre-populate the cache first)"
+        );
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -656,15 +1015,10 @@ fn enrich_if_needed(
 
 /// Format results as a table for terminal output.
 fn format_table_output(result: &QueryResult) -> String {
-    let mut out = String::new();
-
-    out.push_str(&format!(
-        "Query: {} across {} SBOMs ({} total components)\n\n",
-        result.filter, result.sboms_searched, result.total_components
-    ));
+    let mut out = result.heading();
 
     if result.matches.is_empty() {
-        out.push_str("0 components found\n");
+        out.push_str(&result.footer());
         return out;
     }
 
@@ -720,26 +1074,18 @@ fn format_table_output(result: &QueryResult) -> String {
         ));
     }
 
-    out.push_str(&format!(
-        "\n{} components found across {} SBOMs\n",
-        result.matches.len(),
-        result.sboms_searched
-    ));
+    out.push('\n');
+    out.push_str(&result.footer());
 
     out
 }
 
 /// Format results grouped by SBOM source.
 fn format_table_grouped(result: &QueryResult) -> String {
-    let mut out = String::new();
-
-    out.push_str(&format!(
-        "Query: {} across {} SBOMs ({} total components)\n\n",
-        result.filter, result.sboms_searched, result.total_components
-    ));
+    let mut out = result.heading();
 
     if result.matches.is_empty() {
-        out.push_str("0 components found\n");
+        out.push_str(&result.footer());
         return out;
     }
 
@@ -750,10 +1096,10 @@ fn format_table_grouped(result: &QueryResult) -> String {
         }
 
         out.push_str(&format!(
-            "── {} ({} matches / {} components) ──\n",
+            "── {} ({} / {}) ──\n",
             sanitize_line(&summary.name),
-            summary.matches,
-            summary.component_count
+            plural(summary.matches, "match", "matches"),
+            plural(summary.component_count, "component", "components"),
         ));
 
         for m in &result.matches {
@@ -775,11 +1121,7 @@ fn format_table_grouped(result: &QueryResult) -> String {
         out.push('\n');
     }
 
-    out.push_str(&format!(
-        "{} components found across {} SBOMs\n",
-        result.matches.len(),
-        result.sboms_searched
-    ));
+    out.push_str(&result.footer());
 
     out
 }
@@ -825,7 +1167,7 @@ fn csv_escape(s: &str) -> String {
 ///
 /// Operates on `char` boundaries, never byte offsets: slicing at a byte
 /// offset panics when it lands inside a multi-byte UTF-8 character.
-fn truncate(s: &str, max: usize) -> String {
+pub(super) fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else if max > 3 {
@@ -985,6 +1327,26 @@ mod tests {
         assert!(!filter.matches(&comp2, &key2));
     }
 
+    /// OSV files Log4Shell under its GHSA id with the CVE as an alias. A
+    /// search for the CVE must find the component; it compared ids only.
+    #[test]
+    fn affected_by_matches_a_vulnerability_through_its_alias() {
+        let filter = QueryFilter {
+            affected_by: Some("cve-2021-44228".to_string()),
+            ..Default::default()
+        };
+
+        let mut comp = make_component("log4j-core", "2.14.1", None);
+        let mut advisory = crate::model::VulnerabilityRef::new(
+            "GHSA-jfh8-c2jp-5v3q".to_string(),
+            crate::model::VulnerabilitySource::Osv,
+        );
+        advisory.add_alias("CVE-2021-44228");
+        comp.vulnerabilities.push(advisory);
+        let key = ComponentSortKey::from_component(&comp);
+        assert!(filter.matches(&comp, &key));
+    }
+
     #[test]
     fn test_filter_combined() {
         let filter = QueryFilter {
@@ -1098,39 +1460,82 @@ mod tests {
     }
 
     #[test]
-    fn test_version_range_excludes_non_semver() {
+    fn a_version_range_compares_versions_that_are_not_semver() {
         let filter = QueryFilter {
             version: Some("<2.0.0".to_string()),
             ..Default::default()
         };
+        let verdict = |version: &str| {
+            let component = make_component("foo", version, None);
+            let key = ComponentSortKey::from_component(&component);
+            let verdict = filter.matches_version(&component);
+            assert_eq!(
+                filter.matches(&component, &key),
+                verdict == Some(true),
+                "{version}"
+            );
+            verdict
+        };
 
-        // Non-semver version is excluded from a range match (with a one-time
-        // stderr warning), not string-compared.
-        let comp = make_component("foo", "1.5", None);
-        let key = ComponentSortKey::from_component(&comp);
-        assert!(!filter.matches(&comp, &key));
-
-        // Proper semver still matches the range.
-        let comp2 = make_component("foo", "1.5.0", None);
-        let key2 = ComponentSortKey::from_component(&comp2);
-        assert!(filter.matches(&comp2, &key2));
-
+        assert_eq!(verdict("1.5"), Some(true));
+        assert_eq!(verdict("1.5.0"), Some(true));
+        assert_eq!(verdict("2.0.0-rc1"), Some(true));
+        assert_eq!(verdict("2.0"), Some(false));
+        // Nothing to compare: not a match, and not a silent one either.
+        assert_eq!(verdict("latest"), None);
         // A version string literally equal to the range expression must NOT
         // exact-match (the old fallback compared version vs. range text).
-        let comp3 = make_component("foo", "<2.0.0", None);
-        let key3 = ComponentSortKey::from_component(&comp3);
-        assert!(!filter.matches(&comp3, &key3));
+        assert_eq!(verdict("<2.0.0"), None);
+
+        let mut unversioned = make_component("foo", "", None);
+        unversioned.version = None;
+        assert_eq!(filter.matches_version(&unversioned), None);
+        let exact = QueryFilter {
+            version: Some("1.5".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(exact.matches_version(&unversioned), Some(false));
     }
 
     #[test]
-    fn test_version_filter_is_range() {
-        assert!(version_filter_is_range("<2.0.0"));
-        assert!(version_filter_is_range(">=1.0, <2.0"));
-        assert!(version_filter_is_range("^1.2"));
-        assert!(version_filter_is_range("~1.2"));
-        assert!(version_filter_is_range("=1.2.3"));
-        assert!(!version_filter_is_range("1.2.3"));
-        assert!(!version_filter_is_range("2.0.0-beta.1"));
+    fn the_notice_names_ten_components_and_counts_the_rest() {
+        assert_eq!(uncompared_notice("<2", &BTreeSet::new()), None);
+
+        let hostile = make_component("a\n::error::FORGED", "latest", None);
+        let one = BTreeSet::from([uncompared_label(&hostile)]);
+        let notice = uncompared_notice("<2", &one).unwrap();
+        assert!(
+            notice.ends_with("not in the result: a\\n::error::FORGED (latest)"),
+            "{notice}"
+        );
+
+        let many: BTreeSet<String> = (10..25).map(|i| format!("c{i} (latest)")).collect();
+        let notice = uncompared_notice("<2", &many).unwrap();
+        assert!(notice.contains("of 15 component(s)"), "{notice}");
+        assert!(notice.contains("c19 (latest), and 5 more"), "{notice}");
+        assert!(!notice.contains("c20"), "{notice}");
+    }
+
+    /// `golang` is the purl type and `go` the name everyone uses; `query`
+    /// took only the first, and `view` found Cargo packages for the second.
+    #[test]
+    fn an_ecosystem_goes_by_its_purl_type_and_its_common_name() {
+        let mut component = make_component("cobra", "1.8.0", None);
+        component.ecosystem = Some(Ecosystem::Golang);
+        let key = ComponentSortKey::from_component(&component);
+        for (name, expected) in [
+            ("go", true),
+            ("Go", true),
+            ("golang", true),
+            ("cargo", false),
+            ("g", false),
+        ] {
+            let filter = QueryFilter {
+                ecosystem: Some(name.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(filter.matches(&component, &key), expected, "{name}");
+        }
     }
 
     #[test]
@@ -1158,8 +1563,7 @@ mod tests {
             filter: "\"nonexistent\"".to_string(),
             sboms_searched: 1,
             total_components: 100,
-            matches: vec![],
-            sbom_summaries: vec![],
+            ..Default::default()
         };
         let output = format_table_output(&result);
         assert!(output.contains("0 components found"));
@@ -1171,6 +1575,8 @@ mod tests {
             filter: "test".to_string(),
             sboms_searched: 1,
             total_components: 10,
+            total_matches: 1,
+            unreadable: vec![],
             matches: vec![QueryMatch {
                 name: "lodash".to_string(),
                 version: "4.17.21".to_string(),
@@ -1187,6 +1593,10 @@ mod tests {
                 eol_status: String::new(),
                 crypto_asset_type: None,
                 crypto_quantum_level: None,
+                component_type: "library".to_string(),
+                ml_architecture: None,
+                ml_task: None,
+                dataset_sensitivity: None,
             }],
             sbom_summaries: vec![],
         };
@@ -1209,7 +1619,7 @@ mod tests {
                     .with_nist_quantum_security_level(level),
             );
         }
-        c.crypto_properties = Some(props);
+        c.crypto_properties = Some(Box::new(props));
         c
     }
 
@@ -1257,13 +1667,49 @@ mod tests {
         assert!(filter.matches(&vuln, &key));
     }
 
+    /// The filter follows the algorithm, not the level it declares: AES-256
+    /// that declares level 0 is quantum-safe, and RSA-2048 that declares
+    /// level 3 is not. An algorithm that cannot be identified is not shown
+    /// to be safe, whatever it declares.
+    #[test]
+    fn the_quantum_filter_follows_the_algorithm_not_its_declared_level() {
+        let safe_filter = QueryFilter {
+            quantum_safe: Some(true),
+            ..Default::default()
+        };
+        let vulnerable_filter = QueryFilter {
+            quantum_safe: Some(false),
+            ..Default::default()
+        };
+        for (name, level, safe) in [
+            ("AES-256-GCM", 0, true),
+            ("ML-KEM-1024", 0, true),
+            ("RSA-2048", 3, false),
+            ("acme-cipher", 5, false),
+            ("MD5", 1, false),
+        ] {
+            let comp = make_crypto_component(name, CryptoAssetType::Algorithm, Some(level));
+            let key = ComponentSortKey::from_component(&comp);
+            assert_eq!(
+                safe_filter.matches(&comp, &key),
+                safe,
+                "{name} at level {level}: --quantum-safe"
+            );
+            assert_eq!(
+                vulnerable_filter.matches(&comp, &key),
+                !safe,
+                "{name} at level {level}: --quantum-vulnerable"
+            );
+        }
+    }
+
     #[test]
     fn test_filter_algorithm_family() {
         let mut comp = make_crypto_component("AES-256-GCM", CryptoAssetType::Algorithm, Some(1));
-        if let Some(ref mut cp) = comp.crypto_properties {
-            if let Some(ref mut algo) = cp.algorithm_properties {
-                algo.algorithm_family = Some("AES".to_string());
-            }
+        if let Some(ref mut cp) = comp.crypto_properties
+            && let Some(ref mut algo) = cp.algorithm_properties
+        {
+            algo.algorithm_family = Some("AES".to_string());
         }
         let key = ComponentSortKey::from_component(&comp);
 
@@ -1278,5 +1724,67 @@ mod tests {
             ..Default::default()
         };
         assert!(!filter2.matches(&comp, &key));
+    }
+
+    #[test]
+    fn test_filter_aibom_component_type_architecture_task_and_sensitivity() {
+        use crate::model::{DatasetInfo, MlModelInfo};
+
+        let mut model = Component::new("llama-3".to_string(), "llama-3@1.0".to_string());
+        model.component_type = ComponentType::MachineLearningModel;
+        model.ml_model = Some(Box::new(MlModelInfo {
+            architecture_family: Some("transformer".to_string()),
+            architecture_name: Some("LlamaForCausalLM".to_string()),
+            task: Some("text-generation".to_string()),
+            ..Default::default()
+        }));
+        let model_key = ComponentSortKey::from_component(&model);
+
+        let mut dataset = Component::new("reviews".to_string(), "reviews@1.0".to_string());
+        dataset.component_type = ComponentType::Data;
+        dataset.dataset = Some(DatasetInfo {
+            sensitivity_classifications: vec!["pii".to_string()],
+            confidentiality_level: Some("restricted".to_string()),
+            ..Default::default()
+        });
+        let ds_key = ComponentSortKey::from_component(&dataset);
+
+        // --component-type ml-model matches model, not dataset
+        let f_type = QueryFilter {
+            component_type: Some("ml-model".to_string()),
+            ..Default::default()
+        };
+        assert!(f_type.matches(&model, &model_key));
+        assert!(!f_type.matches(&dataset, &ds_key));
+
+        // --architecture matches family or name
+        let f_arch = QueryFilter {
+            architecture: Some("llama".to_string()),
+            ..Default::default()
+        };
+        assert!(f_arch.matches(&model, &model_key));
+        assert!(!f_arch.matches(&dataset, &ds_key));
+
+        // --ml-task matches declared task
+        let f_task = QueryFilter {
+            ml_task: Some("text-generation".to_string()),
+            ..Default::default()
+        };
+        assert!(f_task.matches(&model, &model_key));
+        assert!(!f_task.matches(&dataset, &ds_key));
+
+        // --dataset-sensitivity matches sensitivity tags or confidentiality level
+        let f_sens = QueryFilter {
+            dataset_sensitivity: Some("pii".to_string()),
+            ..Default::default()
+        };
+        assert!(f_sens.matches(&dataset, &ds_key));
+        assert!(!f_sens.matches(&model, &model_key));
+
+        let f_conf = QueryFilter {
+            dataset_sensitivity: Some("restricted".to_string()),
+            ..Default::default()
+        };
+        assert!(f_conf.matches(&dataset, &ds_key));
     }
 }

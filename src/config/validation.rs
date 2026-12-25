@@ -55,7 +55,6 @@ impl Validatable for AppConfig {
         errors.extend(self.filtering.validate());
         errors.extend(self.output.validate());
         errors.extend(self.behavior.validate());
-        errors.extend(self.tui.validate());
         errors.extend(self.compliance.validate());
 
         if let Some(ref enrichment) = self.enrichment {
@@ -87,18 +86,20 @@ impl Validatable for MatchingConfig {
 impl Validatable for FilterConfig {
     fn validate(&self) -> Vec<ConfigError> {
         let mut errors = Vec::new();
-        if let Some(ref severity) = self.min_severity {
-            let valid_severities = ["critical", "high", "medium", "low", "info"];
-            if !valid_severities.contains(&severity.to_lowercase().as_str()) {
-                errors.push(ConfigError {
-                    field: "filtering.min_severity".to_string(),
-                    message: format!(
-                        "Invalid severity '{}'. Valid options: {}",
-                        severity,
-                        valid_severities.join(", ")
-                    ),
-                });
-            }
+        // The thresholds the commands take: a value this check lets through
+        // and a command refuses stops the run later, with a message about a
+        // flag (`--severity`) that nobody passed.
+        if let Some(ref severity) = self.min_severity
+            && crate::model::Severity::threshold(severity).is_none()
+        {
+            errors.push(ConfigError {
+                field: "filtering.min_severity".to_string(),
+                message: format!(
+                    "Invalid severity '{}'. Valid options: {}",
+                    severity,
+                    crate::model::Severity::THRESHOLDS.join(", ")
+                ),
+            });
         }
         errors
     }
@@ -117,16 +118,6 @@ impl Validatable for OutputConfig {
             errors.push(ConfigError {
                 field: "output.file".to_string(),
                 message: format!("Parent directory does not exist: {}", parent.display()),
-            });
-        }
-
-        // Warn about contradictory streaming configuration
-        if self.streaming.disabled && self.streaming.force {
-            errors.push(ConfigError {
-                field: "output.streaming".to_string(),
-                message: "Contradictory streaming config: both 'disabled' and 'force' are true. \
-                          'disabled' takes precedence."
-                    .to_string(),
             });
         }
 
@@ -254,32 +245,26 @@ impl Validatable for ComplianceConfig {
     }
 }
 
-/// Parse `value` as a `ValueEnum` flag value (any case), recording an error
-/// for `field` when it names none. Returns the parsed value.
-fn check_value_enum<T: clap::ValueEnum>(
+/// Parse `value` as the flag of the same name reads it (any case),
+/// recording an error for `field` when it names none. Returns the parsed
+/// value.
+fn check_value_enum<T: crate::utils::NamedValue>(
     errors: &mut Vec<ConfigError>,
     field: &str,
     value: Option<&str>,
 ) -> Option<T> {
     let value = value?;
-    match T::from_str(value, true) {
-        Ok(parsed) => Some(parsed),
-        Err(_) => {
-            let valid: Vec<String> = T::value_variants()
-                .iter()
-                .filter_map(|v| v.to_possible_value())
-                .map(|v| v.get_name().to_string())
-                .collect();
-            errors.push(ConfigError {
-                field: field.to_string(),
-                message: format!(
-                    "invalid value '{value}'; valid values: {}",
-                    valid.join(", ")
-                ),
-            });
-            None
-        }
+    let parsed = T::from_name(value);
+    if parsed.is_none() {
+        errors.push(ConfigError {
+            field: field.to_string(),
+            message: format!(
+                "invalid value '{value}'; valid values: {}",
+                T::valid_names()
+            ),
+        });
     }
+    parsed
 }
 
 impl Validatable for TuiConfig {
@@ -306,24 +291,9 @@ impl Validatable for EnrichmentConfig {
     fn validate(&self) -> Vec<ConfigError> {
         let mut errors = Vec::new();
 
-        let valid_providers = ["osv", "nvd"];
-        if !valid_providers.contains(&self.provider.as_str()) {
-            errors.push(ConfigError {
-                field: "enrichment.provider".to_string(),
-                message: format!(
-                    "Invalid provider '{}'. Valid options: {}",
-                    self.provider,
-                    valid_providers.join(", ")
-                ),
-            });
-        }
-
-        if self.max_concurrent == 0 {
-            errors.push(ConfigError {
-                field: "enrichment.max_concurrent".to_string(),
-                message: "Max concurrent requests must be at least 1".to_string(),
-            });
-        }
+        // `provider` and `max_concurrent` are read by nothing, so no value
+        // of theirs is an error: the binary prints a notice for a file that
+        // has them.
 
         // Keep the validator in lockstep with the published JSON Schema
         // (`schemars(range(min = 1))`): a TTL or timeout of 0 must fail
@@ -360,8 +330,9 @@ impl Validatable for EnrichmentConfig {
                 errors.push(ConfigError {
                     field: field.to_string(),
                     message: format!(
-                        "'{url}' is not a valid http(s) URL with a host; \
-                         enrichment endpoints must use http:// or https://"
+                        "'{}' is not a valid http(s) URL with a host; \
+                         enrichment endpoints must use http:// or https://",
+                        crate::utils::address_to_show(url)
                     ),
                 });
             }
@@ -588,6 +559,16 @@ mod tests {
         config.api_base = Some("https://osv.example.internal/v1".to_string());
         let errors = config.validate();
         assert!(!errors.iter().any(|e| e.field == "enrichment.api_base"));
+
+        // The message names it without what may be secret in it.
+        config.api_base = Some("ftp://us3r:s3cret@mirror.example/v1?token=t0ken".to_string());
+        let errors = config.validate();
+        assert!(
+            errors[0]
+                .message
+                .starts_with("'ftp://mirror.example/v1' is not a valid http(s) URL"),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -627,17 +608,28 @@ mod tests {
             exclude_vex_resolved: false,
             fail_on_vex_gap: false,
             fail_on_ml_regression: false,
+            fail_on_crypto_regression: false,
         };
         assert!(config.is_valid());
 
-        let invalid = FilterConfig {
-            only_changes: true,
-            min_severity: Some("invalid".to_string()),
-            exclude_vex_resolved: false,
-            fail_on_vex_gap: false,
-            fail_on_ml_regression: false,
-        };
-        assert!(!invalid.is_valid());
+        // `info` is a severity and no threshold: no command takes it.
+        for refused in ["invalid", "info", "none", "unknown"] {
+            let invalid = FilterConfig {
+                only_changes: true,
+                min_severity: Some(refused.to_string()),
+                exclude_vex_resolved: false,
+                fail_on_vex_gap: false,
+                fail_on_ml_regression: false,
+                fail_on_crypto_regression: false,
+            };
+            let errors = invalid.validate();
+            assert_eq!(errors.len(), 1, "{refused}");
+            assert!(
+                errors[0].message.ends_with("critical, high, medium, low"),
+                "{}",
+                errors[0].message
+            );
+        }
     }
 
     #[test]
@@ -659,11 +651,14 @@ mod tests {
         let valid = EnrichmentConfig::default();
         assert!(valid.is_valid());
 
-        let invalid = EnrichmentConfig {
-            max_concurrent: 0,
+        // Keys that nothing reads are not validated: any value loads, and
+        // the binary prints a notice.
+        let unread = EnrichmentConfig {
+            max_concurrent: Some(0),
+            provider: Some("nvd".to_string()),
             ..EnrichmentConfig::default()
         };
-        assert!(!invalid.is_valid());
+        assert!(unread.is_valid());
     }
 
     #[test]

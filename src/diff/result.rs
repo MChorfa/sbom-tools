@@ -1,21 +1,18 @@
 //! Diff result structures.
 
-use crate::model::{CanonicalId, Component, ComponentRef, DependencyEdge, VulnerabilityRef};
+use crate::model::{
+    CanonicalId, Component, ComponentRef, DependencyEdge, Severity, VulnerabilityRef,
+};
+use crate::utils::time::TimestampExt as _;
+use crate::utils::time::WholeDays as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Map a severity string to a numeric rank for comparison.
-///
-/// Higher values indicate more severe vulnerabilities.
-/// Returns 0 for unrecognized severity strings.
-fn severity_rank(s: &str) -> u8 {
-    match s.to_lowercase().as_str() {
-        "critical" => 4,
-        "high" => 3,
-        "medium" => 2,
-        "low" => 1,
-        _ => 0,
-    }
+/// Whether a minimum-severity filter at `minimum` keeps a vulnerability
+/// whose severity reads `severity`: see [`Severity::meets_minimum`].
+fn meets_minimum(severity: &str, minimum: &Severity) -> bool {
+    let Ok(severity) = severity.parse::<Severity>();
+    severity.meets_minimum(minimum)
 }
 
 /// Complete result of an SBOM diff operation.
@@ -60,8 +57,69 @@ pub struct DiffResult {
     /// Supported numeric ML performance metrics that moved in the adverse direction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_regressions: Vec<MlRegression>,
+    /// The cryptographic downgrades between the two SBOMs' crypto assets
+    /// (see [`crypto_regressions`](crate::diff::crypto_regressions)), which
+    /// the engine fills in on every diff. Empty when neither is a CBOM.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crypto_regressions: Vec<CryptoRegression>,
 }
 
+/// A cryptographic downgrade: something the new SBOM's cryptography does
+/// worse than the old one's, by the verdicts of the NIST PQC check
+/// (`validate --standard pqc`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CryptoRegression {
+    /// What kind of downgrade it is.
+    pub kind: CryptoRegressionKind,
+    /// What the new SBOM uses: an algorithm as findings name it ("AES-128",
+    /// "X25519"), or a protocol version ("TLS 1.2").
+    pub algorithm: String,
+    /// What the old SBOM had in its place: the weakest algorithm of the
+    /// same family, the lowest version of the protocol, or the post-quantum
+    /// algorithms that are gone. `None` for
+    /// [`CryptoRegressionKind::Introduced`], where it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// The downgrade in one sentence.
+    pub detail: String,
+    /// The names of the new SBOM's crypto assets that carry `algorithm`.
+    pub components: Vec<String>,
+}
+
+/// The kinds of [`CryptoRegression`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CryptoRegressionKind {
+    /// The new SBOM has no post-quantum algorithm left for key
+    /// establishment, or none for signatures, where the old one had one,
+    /// and still uses a quantum-vulnerable one.
+    PostQuantumRemoved,
+    /// The new SBOM uses an algorithm weaker than every one of its family
+    /// in the old SBOM (AES-128 where the weakest was AES-256), or a TLS
+    /// version below the lowest the old one had.
+    Weakened,
+    /// The new SBOM uses a broken or quantum-vulnerable algorithm of a
+    /// family the old SBOM did not have.
+    Introduced,
+}
+
+impl CryptoRegressionKind {
+    /// The kind as reports name it: `post_quantum_removed`, `weakened`,
+    /// `introduced`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PostQuantumRemoved => "post_quantum_removed",
+            Self::Weakened => "weakened",
+            Self::Introduced => "introduced",
+        }
+    }
+}
+
+/// An ML performance metric that got worse. Both values are in one unit: the
+/// one the SBOMs use, or percent or milliseconds where they use different ones.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MlRegression {
     pub component: String,
@@ -70,19 +128,212 @@ pub struct MlRegression {
     pub new_value: f64,
 }
 
+/// The name of an ML metric without its slice, in lower case: `accuracy` for
+/// `Accuracy@validation`. `pass@1` is cut at its `@` too, so it is `pass`.
+fn ml_metric_base(metric: &str) -> String {
+    let base = metric.split('@').next().unwrap_or(metric);
+    base.trim().to_ascii_lowercase()
+}
+
 /// Whether a higher value of the named ML metric is better (`Some(true)`),
 /// worse (`Some(false)`), or unknown (`None`). Slice-qualified names
-/// ("accuracy@validation") key on the base metric. Shared by the CLI
-/// regression gate and the TUI so their notions of "regressed" cannot drift.
+/// (`"accuracy@validation"`) key on the base metric, matched case-insensitively.
+/// Shared by `DiffEngine`, the CLI regression gate, and the TUI so their
+/// notions of "regressed" cannot drift.
 #[must_use]
 pub fn ml_metric_higher_is_better(metric: &str) -> Option<bool> {
-    let metric = metric.split('@').next().unwrap_or(metric);
-    match metric {
-        "accuracy" | "f1" | "f1_score" | "precision" | "recall" | "auc" | "roc_auc" | "bleu"
-        | "rouge" => Some(true),
-        "loss" | "error" | "error_rate" | "perplexity" | "latency" | "latency_ms" => Some(false),
+    match ml_metric_base(metric).as_str() {
+        "accuracy" | "acc" | "f1" | "f1_score" | "f1-score" | "precision" | "recall" | "auc"
+        | "roc_auc" | "roc-auc" | "pr_auc" | "pr-auc" | "bleu" | "rouge" | "rouge1" | "rouge2"
+        | "rougel" | "rouge-1" | "rouge-2" | "rouge-l" | "rouge_1" | "rouge_2" | "rouge_l"
+        | "map" | "ndcg" | "r2" | "r2_score" | "r2-score" | "pass" | "mmlu" | "exact_match"
+        | "exact-match" | "em" | "throughput" | "tokens_per_sec" => Some(true),
+        "loss"
+        | "error"
+        | "error_rate"
+        | "error-rate"
+        | "perplexity"
+        | "ppl"
+        | "latency"
+        | "latency_ms"
+        | "latency-ms"
+        | "mae"
+        | "rmse"
+        | "mse"
+        | "wer"
+        | "cer"
+        | "ece"
+        | "brier"
+        | "brier_score"
+        | "false_positive_rate"
+        | "fpr" => Some(false),
         _ => None,
     }
+}
+
+/// The unit an ML metric value is written in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MlMetricUnit {
+    /// None is written, and the name of the metric tells none.
+    Unstated,
+    Percent,
+    Milliseconds,
+    Seconds,
+    TokensPerSecond,
+}
+
+impl MlMetricUnit {
+    const SUFFIXES: [(&'static str, Self); 5] = [
+        ("tokens/s", Self::TokensPerSecond),
+        ("tok/s", Self::TokensPerSecond),
+        ("ms", Self::Milliseconds),
+        ("s", Self::Seconds),
+        ("%", Self::Percent),
+    ];
+
+    /// The unit in the name of a metric, for a value written without one.
+    fn of_metric(metric: &str) -> Self {
+        match ml_metric_base(metric).as_str() {
+            "latency_ms" | "latency-ms" => Self::Milliseconds,
+            "tokens_per_sec" => Self::TokensPerSecond,
+            _ => Self::Unstated,
+        }
+    }
+
+    /// The unit to compare a value in `self` with one in `other` in.
+    fn common(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Unstated, Self::Percent) | (Self::Percent, Self::Unstated) => {
+                Some(Self::Percent)
+            }
+            (Self::Milliseconds, Self::Seconds) | (Self::Seconds, Self::Milliseconds) => {
+                Some(Self::Milliseconds)
+            }
+            _ => (self == other).then_some(self),
+        }
+    }
+}
+
+/// An ML metric value that is a number, as the SBOM writes it.
+struct MlMetricValue {
+    number: String,
+    unit: MlMetricUnit,
+}
+
+impl MlMetricValue {
+    fn parse(metric: &str, raw: &str) -> Option<Self> {
+        let text = raw.trim().to_ascii_lowercase();
+        let (number, unit) = MlMetricUnit::SUFFIXES
+            .into_iter()
+            .find_map(|(suffix, unit)| Some((text.strip_suffix(suffix)?, unit)))
+            .unwrap_or_else(|| (text.as_str(), MlMetricUnit::of_metric(metric)));
+        let value = Self {
+            number: number.trim_end().to_string(),
+            unit,
+        };
+        value.times_ten_to(0).is_some().then_some(value)
+    }
+
+    /// The number times ten to the power of `shift`, if it is a finite one.
+    ///
+    /// The exponent is changed before the text is read, so that 0.57 is as
+    /// much as 57%. Multiplied by 100 it would be 56.99999999999999.
+    fn times_ten_to(&self, shift: i32) -> Option<f64> {
+        let (digits, exponent) = self.number.split_once('e').unwrap_or((&self.number, "0"));
+        let exponent = exponent.parse::<i32>().ok()?.checked_add(shift)?;
+        let number = format!("{digits}e{exponent}").parse::<f64>().ok()?;
+        number.is_finite().then_some(number)
+    }
+
+    /// The number in `unit`, which [`MlMetricUnit::common`] gave for it.
+    fn number_in(&self, unit: MlMetricUnit) -> Option<f64> {
+        let number = self.times_ten_to(0)?;
+        match (self.unit, unit) {
+            (MlMetricUnit::Seconds, MlMetricUnit::Milliseconds) => self.times_ten_to(3),
+            // Beside a percentage, a number up to 1 is a fraction. One above
+            // it is a percentage without its sign.
+            (MlMetricUnit::Unstated, MlMetricUnit::Percent) if number <= 1.0 => {
+                self.times_ten_to(2)
+            }
+            _ => Some(number),
+        }
+    }
+}
+
+/// Two values of an ML metric as numbers in one unit, to be compared: `0.935`
+/// and `80%` are 93.5 and 80, `120ms` and `1.2s` are 120 and 1200.
+///
+/// `None` when one is no finite number, or when they have no unit in common:
+/// `120` can be milliseconds or seconds, so it is not compared with `1.2s`.
+#[must_use]
+pub(crate) fn ml_metric_pair(metric: &str, old: &str, new: &str) -> Option<(f64, f64)> {
+    let old = MlMetricValue::parse(metric, old)?;
+    let new = MlMetricValue::parse(metric, new)?;
+    let unit = old.unit.common(new.unit)?;
+    Some((old.number_in(unit)?, new.number_in(unit)?))
+}
+
+/// The worst of the values one SBOM gives for an ML metric. `None` when the
+/// direction of the metric is not known, no value is a number, or the numbers
+/// have no unit in common.
+#[must_use]
+pub(crate) fn worst_ml_metric_value<'a>(
+    metric: &str,
+    values: impl IntoIterator<Item = &'a String>,
+) -> Option<&'a String> {
+    let higher_is_better = ml_metric_higher_is_better(metric)?;
+    let values: Vec<(&String, MlMetricValue)> = values
+        .into_iter()
+        .filter_map(|text| Some((text, MlMetricValue::parse(metric, text)?)))
+        .collect();
+    let (first, rest) = values.split_first()?;
+    let unit = rest
+        .iter()
+        .try_fold(first.1.unit, |unit, (_, value)| unit.common(value.unit))?;
+    values
+        .iter()
+        .filter_map(|(text, value)| Some((value.number_in(unit)?, *text)))
+        .min_by(|(a, _), (b, _)| {
+            if higher_is_better {
+                a.total_cmp(b)
+            } else {
+                b.total_cmp(a)
+            }
+        })
+        .map(|(_, text)| text)
+}
+
+/// Detect numeric ML performance metric regressions from a `DiffResult`'s
+/// modified components. Populated automatically by `DiffEngine::diff`.
+#[must_use]
+pub fn find_ml_regressions(result: &DiffResult) -> Vec<MlRegression> {
+    result
+        .components
+        .modified
+        .iter()
+        .flat_map(|component| {
+            component.field_changes.iter().filter_map(move |change| {
+                let metric = change.field.strip_prefix("ml_metric:")?;
+                let higher_is_better = ml_metric_higher_is_better(metric)?;
+                let (previous_value, new_value) = ml_metric_pair(
+                    metric,
+                    change.old_value.as_deref()?,
+                    change.new_value.as_deref()?,
+                )?;
+                let regressed = if higher_is_better {
+                    new_value < previous_value
+                } else {
+                    new_value > previous_value
+                };
+                regressed.then(|| MlRegression {
+                    component: component.name.clone(),
+                    metric: metric.to_string(),
+                    previous_value,
+                    new_value,
+                })
+            })
+        })
+        .collect()
 }
 
 impl DiffResult {
@@ -102,6 +353,7 @@ impl DiffResult {
             quality_delta: None,
             match_metrics: None,
             ml_regressions: Vec::new(),
+            crypto_regressions: Vec::new(),
         }
     }
 
@@ -116,6 +368,12 @@ impl DiffResult {
             .modified
             .iter()
             .filter(|c| c.change_type != ChangeType::Unchanged)
+            .count();
+        self.summary.components_renamed = self
+            .components
+            .modified
+            .iter()
+            .filter(|c| c.change_type != ChangeType::Unchanged && c.renamed_from.is_some())
             .count();
 
         self.summary.dependencies_added = self.dependencies.added.len();
@@ -170,7 +428,7 @@ impl DiffResult {
     /// derived from them) do not go stale across midnight. Returns true if
     /// anything changed.
     pub fn refresh_derived_day_counts(&mut self) -> bool {
-        let today = chrono::Utc::now().date_naive();
+        let today = jiff::Timestamp::now().date_utc();
         let mut changed = false;
         for detail in self
             .vulnerabilities
@@ -187,7 +445,7 @@ impl DiffResult {
     /// Whether any vulnerability day-count field is stale for today.
     #[must_use]
     pub fn day_counts_stale(&self) -> bool {
-        let today = chrono::Utc::now().date_naive();
+        let today = jiff::Timestamp::now().date_utc();
         self.vulnerabilities
             .introduced
             .iter()
@@ -261,19 +519,26 @@ impl DiffResult {
             .collect()
     }
 
-    /// Filter vulnerabilities by minimum severity level
+    /// Keep the vulnerabilities rated `min_severity` or above, and those
+    /// nobody rated.
+    ///
+    /// A vulnerability whose severity is unknown is not known to be below
+    /// the threshold: it stays, so that a gate reading the filtered list
+    /// (`--fail-on-vuln`) does not pass on it. `Info` and `None` are ratings
+    /// and are below `low`. A `min_severity` that names no severity filters
+    /// nothing.
     pub fn filter_by_severity(&mut self, min_severity: &str) {
-        let min_sev = severity_rank(min_severity);
+        let Ok(minimum) = min_severity.parse::<Severity>();
 
         self.vulnerabilities
             .introduced
-            .retain(|v| severity_rank(&v.severity) >= min_sev);
+            .retain(|v| meets_minimum(&v.severity, &minimum));
         self.vulnerabilities
             .resolved
-            .retain(|v| severity_rank(&v.severity) >= min_sev);
+            .retain(|v| meets_minimum(&v.severity, &minimum));
         self.vulnerabilities
             .persistent
-            .retain(|v| severity_rank(&v.severity) >= min_sev);
+            .retain(|v| meets_minimum(&v.severity, &minimum));
 
         // Recalculate summary
         self.calculate_summary();
@@ -383,29 +648,59 @@ impl QualityDelta {
         old: &crate::quality::QualityReport,
         new: &crate::quality::QualityReport,
     ) -> Self {
-        let category_deltas: Vec<CategoryDelta> =
-            match (cbom_slot_scores(old), cbom_slot_scores(new)) {
-                (Some(old_slots), Some(new_slots)) => {
-                    crate::quality::CryptographyMetrics::cbom_category_names()
-                        .iter()
-                        .zip(old_slots.iter().zip(new_slots.iter()))
-                        // A slot that is N/A on either side (PQC without
-                        // algorithms) is omitted, like VulnDocs/Lifecycle.
-                        .filter_map(|(name, (old_s, new_s))| match (old_s, new_s) {
-                            (Some(o), Some(n)) => Some(CategoryDelta {
-                                category: (*name).to_string(),
-                                old_score: *o,
-                                new_score: *n,
-                                delta: n - o,
-                            }),
-                            _ => None,
-                        })
-                        .collect()
-                }
-                // Mixed pairs (CBOM vs plain SBOM) keep the generic categories:
-                // per-category deltas need the same scale on both sides.
-                _ => Self::standard_category_deltas(old, new),
-            };
+        let category_deltas: Vec<CategoryDelta> = if let (Some(old_slots), Some(new_slots)) =
+            (cbom_slot_scores(old), cbom_slot_scores(new))
+        {
+            crate::quality::CryptographyMetrics::cbom_category_names()
+                .iter()
+                .zip(old_slots.iter().zip(new_slots.iter()))
+                // A slot that is N/A on either side (PQC without
+                // algorithms) is omitted, like VulnDocs/Lifecycle.
+                .filter_map(|(name, (old_s, new_s))| match (old_s, new_s) {
+                    (Some(o), Some(n)) => Some(CategoryDelta {
+                        category: (*name).to_string(),
+                        old_score: *o,
+                        new_score: *n,
+                        delta: n - o,
+                    }),
+                    _ => None,
+                })
+                .collect()
+        } else if let (Some(old_ai), Some(new_ai)) = (
+            old.ai_readiness_metrics
+                .as_ref()
+                .filter(|m| !m.is_not_applicable()),
+            new.ai_readiness_metrics
+                .as_ref()
+                .filter(|m| !m.is_not_applicable()),
+        ) {
+            // Both sides were scored with the AI-Readiness profile: emit one
+            // CategoryDelta per AI check using per-model pass rates (0..=100),
+            // so `regressions` and `improvements` name the exact checks that moved.
+            let old_by_id: std::collections::HashMap<&str, f32> = old_ai
+                .checks
+                .iter()
+                .map(|c| (c.id.as_str(), c.pass_rate_pct()))
+                .collect();
+            new_ai
+                .checks
+                .iter()
+                .map(|new_c| {
+                    let old_score = old_by_id.get(new_c.id.as_str()).copied().unwrap_or(0.0);
+                    let new_score = new_c.pass_rate_pct();
+                    CategoryDelta {
+                        category: format!("{}: {}", new_c.id, new_c.name),
+                        old_score,
+                        new_score,
+                        delta: new_score - old_score,
+                    }
+                })
+                .collect()
+        } else {
+            // Standard SBOM pairs (or mixed-profile pairs, which stay on
+            // standard categories when scales differ).
+            Self::standard_category_deltas(old, new)
+        };
 
         let regressions: Vec<String> = category_deltas
             .iter()
@@ -513,6 +808,11 @@ pub struct DiffSummary {
     pub components_added: usize,
     pub components_removed: usize,
     pub components_modified: usize,
+    /// How many of `components_modified` are renames: pairings of two
+    /// components whose names differ. Part of the modified count, not an
+    /// addition to it.
+    #[serde(default)]
+    pub components_renamed: usize,
     pub dependencies_added: usize,
     pub dependencies_removed: usize,
     pub graph_changes_count: usize,
@@ -673,6 +973,13 @@ pub struct ComponentChange {
     pub old_canonical_id: Option<CanonicalId>,
     /// Component name
     pub name: String,
+    /// The component's name in the old SBOM, when the diff paired two
+    /// components whose names differ. `name` is then the new name. Such a
+    /// pairing is a judgement of the matcher (see `match_info`), not an
+    /// identity, so reports show it as a rename. Omitted from JSON when the
+    /// name did not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
     /// Old version (if existed)
     pub old_version: Option<String>,
     /// New version (if exists)
@@ -730,6 +1037,7 @@ impl ComponentChange {
             component_ref: Some(ComponentRef::from_component(component)),
             old_canonical_id: None,
             name: component.name.clone(),
+            renamed_from: None,
             old_version: None,
             new_version: component.version.clone(),
             ecosystem: component
@@ -752,6 +1060,7 @@ impl ComponentChange {
             component_ref: Some(ComponentRef::from_component(component)),
             old_canonical_id: Some(component.canonical_id.clone()),
             name: component.name.clone(),
+            renamed_from: None,
             old_version: component.version.clone(),
             new_version: None,
             ecosystem: component
@@ -776,6 +1085,7 @@ impl ComponentChange {
             component_ref: Some(ComponentRef::from_component(new)),
             old_canonical_id: Some(old.canonical_id.clone()),
             name: new.name.clone(),
+            renamed_from: None,
             old_version: old.version.clone(),
             new_version: new.version.clone(),
             ecosystem: new.ecosystem.as_ref().map(std::string::ToString::to_string),
@@ -802,6 +1112,10 @@ impl ComponentChange {
             component_ref: Some(ComponentRef::from_component(new)),
             old_canonical_id: Some(old.canonical_id.clone()),
             name: new.name.clone(),
+            renamed_from: field_changes
+                .iter()
+                .any(|change| change.field == "name")
+                .then(|| old.name.clone()),
             old_version: old.version.clone(),
             new_version: new.version.clone(),
             ecosystem: new.ecosystem.as_ref().map(std::string::ToString::to_string),
@@ -827,6 +1141,10 @@ impl ComponentChange {
             component_ref: Some(ComponentRef::from_component(new)),
             old_canonical_id: Some(old.canonical_id.clone()),
             name: new.name.clone(),
+            renamed_from: field_changes
+                .iter()
+                .any(|change| change.field == "name")
+                .then(|| old.name.clone()),
             old_version: old.version.clone(),
             new_version: new.version.clone(),
             ecosystem: new.ecosystem.as_ref().map(std::string::ToString::to_string),
@@ -1214,7 +1532,66 @@ pub struct VexCoverageSummary {
     pub persistent_without_vex: usize,
 }
 
+/// Whole days from the date of `then` to `today`: date-granular, so the
+/// count is the same all day.
+fn days_since(then: jiff::Timestamp, today: jiff::civil::Date) -> i64 {
+    (today - then.date_utc()).whole_days()
+}
+
+/// Whole days from `today` to the date of `then`; negative once it is past.
+fn days_until(then: jiff::Timestamp, today: jiff::civil::Date) -> i64 {
+    (then.date_utc() - today).whole_days()
+}
+
 /// SLA status for vulnerability remediation tracking
+/// The days a remediation deadline allows after a vulnerability was
+/// published, by severity: the `output.sla_days` config block.
+///
+/// A KEV due date, the deadline CISA set, always comes before them. A
+/// vulnerability of any other severity (`info`, `none`, unknown) has no
+/// deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct SlaPolicy {
+    /// Days for a critical vulnerability (default 1)
+    pub critical: u32,
+    /// Days for a high vulnerability (default 7)
+    pub high: u32,
+    /// Days for a medium vulnerability (default 30)
+    pub medium: u32,
+    /// Days for a low vulnerability (default 90)
+    pub low: u32,
+}
+
+impl Default for SlaPolicy {
+    fn default() -> Self {
+        Self {
+            critical: 1,
+            high: 7,
+            medium: 30,
+            low: 90,
+        }
+    }
+}
+
+impl SlaPolicy {
+    /// The days this policy allows a vulnerability whose severity reads
+    /// `severity`; `None` for a severity that has no deadline.
+    #[must_use]
+    pub fn days_for(&self, severity: &str) -> Option<i64> {
+        let Ok(severity) = severity.parse::<Severity>();
+        let days = match severity {
+            Severity::Critical => self.critical,
+            Severity::High => self.high,
+            Severity::Medium => self.medium,
+            Severity::Low => self.low,
+            _ => return None,
+        };
+        Some(i64::from(days))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlaStatus {
     /// Past SLA deadline by N days
@@ -1228,6 +1605,62 @@ pub enum SlaStatus {
 }
 
 impl SlaStatus {
+    /// The remediation deadline of a vulnerability: the one policy every
+    /// report shows.
+    ///
+    /// 1. A KEV due date, the deadline CISA set, comes first.
+    /// 2. Otherwise the days `policy` allows its severity after publication
+    ///    (by default critical 1, high 7, medium 30, low 90). Any other
+    ///    severity, and a vulnerability without a publication date, has no
+    ///    deadline.
+    ///
+    /// Three days or fewer left is [`SlaStatus::DueSoon`].
+    #[must_use]
+    pub fn from_days(
+        severity: &str,
+        days_since_published: Option<i64>,
+        days_until_due: Option<i64>,
+        policy: &SlaPolicy,
+    ) -> Self {
+        let remaining = if let Some(days) = days_until_due {
+            days
+        } else if let Some(age_days) = days_since_published {
+            let Some(sla_days) = policy.days_for(severity) else {
+                return Self::NoDueDate;
+            };
+            sla_days - age_days
+        } else {
+            return Self::NoDueDate;
+        };
+
+        if remaining < 0 {
+            Self::Overdue(-remaining)
+        } else if remaining <= 3 {
+            Self::DueSoon(remaining)
+        } else {
+            Self::OnTrack(remaining)
+        }
+    }
+
+    /// The status of a vulnerability as an SBOM records it, with its age in
+    /// days: what [`VulnerabilityDetail::sla_status`] gives the same
+    /// vulnerability in a diff. For a report on one SBOM, which has no
+    /// [`VulnerabilityDetail`].
+    #[must_use]
+    pub fn of_vulnerability(vuln: &VulnerabilityRef, policy: &SlaPolicy) -> (Self, Option<i64>) {
+        let today = jiff::Timestamp::now().date_utc();
+        let age = vuln.published.map(|published| days_since(published, today));
+        let until_due = vuln
+            .kev_info
+            .as_ref()
+            .map(|kev| days_until(kev.due_date, today));
+        let severity = vuln
+            .severity
+            .as_ref()
+            .map_or_else(|| "Unknown".to_string(), ToString::to_string);
+        (Self::from_days(&severity, age, until_due, policy), age)
+    }
+
     /// Format for display (e.g., "3d late", "2d left", "45d old")
     #[must_use]
     pub fn display(&self, days_since_published: Option<i64>) -> String {
@@ -1258,6 +1691,20 @@ impl SlaStatus {
 pub struct VulnerabilityDetail {
     /// Vulnerability ID
     pub id: String,
+    /// Other ids the same vulnerability is known by, such as the CVE id of
+    /// a GHSA advisory. Omitted from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    /// On an introduced entry: whether the old SBOM had this vulnerability
+    /// on no component at all (`true`), or had it on another component
+    /// (`false`). Absent on resolved and persistent entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_to_sbom: Option<bool>,
+    /// On a resolved entry: whether the new SBOM has this vulnerability on
+    /// no component at all (`true`), or still has it on another component
+    /// (`false`). Absent on introduced and persistent entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_from_sbom: Option<bool>,
     /// Source database
     pub source: String,
     /// Severity level
@@ -1332,31 +1779,31 @@ impl VulnerabilityDetail {
 
     /// Create from a vulnerability reference and component
     pub fn from_ref(vuln: &VulnerabilityRef, component: &Component) -> Self {
-        // Calculate days since published (published is DateTime<Utc>)
-        let days_since_published = vuln.published.map(|dt| {
-            let today = chrono::Utc::now().date_naive();
-            (today - dt.date_naive()).num_days()
-        });
+        // Calculate days since published (published is Timestamp)
+        let today = jiff::Timestamp::now().date_utc();
+        let days_since_published = vuln.published.map(|dt| days_since(dt, today));
 
         // Format published date as string for serialization
-        let published_date = vuln.published.map(|dt| dt.format("%Y-%m-%d").to_string());
+        let published_date = vuln.published.map(|dt| dt.strftime("%Y-%m-%d").to_string());
 
         // Get KEV info if present. days_until_due is DATE-granular
         // (matching days_since_published above and refresh_day_counts):
-        // KevInfo::days_until_due() truncates a DateTime delta, which is one
+        // KevInfo::days_until_due() truncates a timestamp delta, which is one
         // day lower for midnight-UTC due dates at any time past 00:00 — a
         // fresh value the refresher would immediately "correct", defeating
         // the cache's no-clone fast path and making hit/miss disagree.
         let (kev_due_date, days_until_due) = vuln.kev_info.as_ref().map_or((None, None), |kev| {
-            let today = chrono::Utc::now().date_naive();
             (
-                Some(kev.due_date.format("%Y-%m-%d").to_string()),
-                Some((kev.due_date.date_naive() - today).num_days()),
+                Some(kev.due_date.strftime("%Y-%m-%d").to_string()),
+                Some(days_until(kev.due_date, today)),
             )
         });
 
         Self {
             id: vuln.id.clone(),
+            aliases: vuln.aliases.clone(),
+            new_to_sbom: None,
+            gone_from_sbom: None,
             source: vuln.source.to_string(),
             severity: vuln
                 .severity
@@ -1385,18 +1832,19 @@ impl VulnerabilityDetail {
             kev_due_date,
             days_since_published,
             days_until_due,
-            vex_state: {
-                let vex_source = vuln.vex_status.as_ref().or(component.vex_status.as_ref());
-                vex_source.map(|v| v.status.clone())
-            },
-            vex_justification: {
-                let vex_source = vuln.vex_status.as_ref().or(component.vex_status.as_ref());
-                vex_source.and_then(|v| v.justification.clone())
-            },
-            vex_impact_statement: {
-                let vex_source = vuln.vex_status.as_ref().or(component.vex_status.as_ref());
-                vex_source.and_then(|v| v.impact_statement.clone())
-            },
+            // The vulnerability's own statement only. The component carries
+            // a copy of one of its vulnerabilities' statements; falling back
+            // to it gave every unanalysed vulnerability on the component
+            // that other vulnerability's state, and hid the VEX gap.
+            vex_state: vuln.vex_status.as_ref().map(|v| v.status.clone()),
+            vex_justification: vuln
+                .vex_status
+                .as_ref()
+                .and_then(|v| v.justification.clone()),
+            vex_impact_statement: vuln
+                .vex_status
+                .as_ref()
+                .and_then(|v| v.impact_statement.clone()),
         }
     }
 
@@ -1407,21 +1855,21 @@ impl VulnerabilityDetail {
     /// counts. Returns true if anything changed. `days_until_due` follows
     /// `KevInfo::days_until_due` semantics (whole days, date-granular here
     /// since only the date string is stored).
-    pub(crate) fn refresh_day_counts(&mut self, today: chrono::NaiveDate) -> bool {
+    pub(crate) fn refresh_day_counts(&mut self, today: jiff::civil::Date) -> bool {
         let mut changed = false;
         if let Some(published) = self.published_date.as_deref()
-            && let Ok(date) = chrono::NaiveDate::parse_from_str(published, "%Y-%m-%d")
+            && let Ok(date) = crate::utils::time::parse_date(published)
         {
-            let days = (today - date).num_days();
+            let days = (today - date).whole_days();
             if self.days_since_published != Some(days) {
                 self.days_since_published = Some(days);
                 changed = true;
             }
         }
         if let Some(due) = self.kev_due_date.as_deref()
-            && let Ok(date) = chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
+            && let Ok(date) = crate::utils::time::parse_date(due)
         {
-            let days = (date - today).num_days();
+            let days = (date - today).whole_days();
             if self.days_until_due != Some(days) {
                 self.days_until_due = Some(days);
                 changed = true;
@@ -1442,42 +1890,20 @@ impl VulnerabilityDetail {
         detail
     }
 
-    /// Calculate SLA status based on KEV due date or severity-based policy
+    /// The remediation deadline of this vulnerability under `policy`.
     ///
     /// Priority order:
     /// 1. KEV due date (CISA mandated deadline)
-    /// 2. Severity-based SLA (Critical=1d, High=7d, Medium=30d, Low=90d)
+    /// 2. The days `policy` allows the severity after publication
+    ///    (by default critical 1, high 7, medium 30, low 90)
     #[must_use]
-    pub fn sla_status(&self) -> SlaStatus {
-        // KEV due date takes priority
-        if let Some(days) = self.days_until_due {
-            if days < 0 {
-                return SlaStatus::Overdue(-days);
-            } else if days <= 3 {
-                return SlaStatus::DueSoon(days);
-            }
-            return SlaStatus::OnTrack(days);
-        }
-
-        // Fall back to severity-based SLA
-        if let Some(age_days) = self.days_since_published {
-            let sla_days = match self.severity.to_lowercase().as_str() {
-                "critical" => 1,
-                "high" => 7,
-                "medium" => 30,
-                "low" => 90,
-                _ => return SlaStatus::NoDueDate,
-            };
-            let remaining = sla_days - age_days;
-            if remaining < 0 {
-                return SlaStatus::Overdue(-remaining);
-            } else if remaining <= 3 {
-                return SlaStatus::DueSoon(remaining);
-            }
-            return SlaStatus::OnTrack(remaining);
-        }
-
-        SlaStatus::NoDueDate
+    pub fn sla_status(&self, policy: &SlaPolicy) -> SlaStatus {
+        SlaStatus::from_days(
+            &self.severity,
+            self.days_since_published,
+            self.days_until_due,
+            policy,
+        )
     }
 
     /// Get the typed component canonical ID
@@ -1684,13 +2110,13 @@ mod quality_delta_tests {
         let mut sbom = NormalizedSbom::default();
         let mut comp = Component::new(family.to_string(), format!("crypto/{family}"));
         comp.component_type = ComponentType::Cryptographic;
-        comp.crypto_properties = Some(
+        comp.crypto_properties = Some(Box::new(
             CryptoProperties::new(CryptoAssetType::Algorithm).with_algorithm_properties(
                 AlgorithmProperties::new(CryptoPrimitive::Hash)
                     .with_algorithm_family(family.to_string())
                     .with_nist_quantum_security_level(quantum_level),
             ),
-        );
+        ));
         comp.calculate_content_hash();
         sbom.add_component(comp);
         sbom
@@ -1800,9 +2226,17 @@ mod quality_delta_tests {
 
 #[cfg(test)]
 mod ml_metric_direction_tests {
-    use super::ml_metric_higher_is_better;
+    use super::{
+        DiffResult, QualityDelta, find_ml_regressions, ml_metric_higher_is_better, ml_metric_pair,
+        worst_ml_metric_value,
+    };
+    use crate::diff::DiffEngine;
+    use crate::model::{
+        Component, ComponentType, DocumentMetadata, MetricEntry, MlModelInfo, NormalizedSbom,
+    };
+    use crate::quality::{QualityScorer, ScoringProfile};
 
-    /// Locks the '@slice' strip and the table now shared by engine and TUI.
+    /// Locks the '@slice' strip and the expanded table shared by engine and TUI.
     #[test]
     fn ml_metric_direction_table() {
         assert_eq!(ml_metric_higher_is_better("accuracy"), Some(true));
@@ -1810,8 +2244,157 @@ mod ml_metric_direction_tests {
             ml_metric_higher_is_better("accuracy@validation"),
             Some(true)
         );
+        assert_eq!(ml_metric_higher_is_better("F1-Score"), Some(true));
+        assert_eq!(ml_metric_higher_is_better("ROUGE-L"), Some(true));
+        assert_eq!(ml_metric_higher_is_better("mmlu"), Some(true));
         assert_eq!(ml_metric_higher_is_better("loss"), Some(false));
         assert_eq!(ml_metric_higher_is_better("latency_ms"), Some(false));
+        assert_eq!(ml_metric_higher_is_better("RMSE"), Some(false));
+        assert_eq!(ml_metric_higher_is_better("wer"), Some(false));
         assert_eq!(ml_metric_higher_is_better("custom_metric"), None);
+        // `pass@k` has an '@' of its own, with or without a slice after it.
+        for name in ["pass@1", "pass@10", "Pass@k", "pass@1@python"] {
+            assert_eq!(ml_metric_higher_is_better(name), Some(true), "{name}");
+        }
+        assert_eq!(ml_metric_higher_is_better("custom_metric@1"), None);
+    }
+
+    #[test]
+    fn ml_metric_values_are_compared_in_one_unit() {
+        for (metric, old, new, numbers) in [
+            // One unit: the numbers as they are written.
+            ("accuracy", "95.2%", "91 %", Some((95.2, 91.0))),
+            ("accuracy", "0.952", "91", Some((0.952, 91.0))),
+            ("latency", "12.5ms", "9 MS", Some((12.5, 9.0))),
+            ("latency", "1.5s", "2 s", Some((1.5, 2.0))),
+            ("throughput", "120 tok/s", "99Tokens/s", Some((120.0, 99.0))),
+            // Two units: percent, or milliseconds.
+            ("accuracy", "0.935", "80%", Some((93.5, 80.0))),
+            ("accuracy", "80%", "0.935", Some((80.0, 93.5))),
+            ("accuracy", "93.5", "80%", Some((93.5, 80.0))),
+            ("accuracy", "1", "100%", Some((100.0, 100.0))),
+            ("r2", "-0.25", "10%", Some((-25.0, 10.0))),
+            ("latency", "120ms", "1.2s", Some((120.0, 1200.0))),
+            ("latency", "1.2s", "900ms", Some((1200.0, 900.0))),
+            // The name of the metric has the unit.
+            ("latency_ms", "120", "1.2s", Some((120.0, 1200.0))),
+            ("Latency-MS@p99", "120", "0.1 s", Some((120.0, 100.0))),
+            ("tokens_per_sec", "120", "99 tok/s", Some((120.0, 99.0))),
+            // Exact where a multiplication is not.
+            ("accuracy", "0.57", "57%", Some((57.0, 57.0))),
+            ("accuracy", "5.7e-1", "57%", Some((57.0, 57.0))),
+            ("latency", "1.005s", "1005ms", Some((1005.0, 1005.0))),
+            // No unit in common.
+            ("latency", "120", "1.2s", None),
+            ("latency", "5%", "5ms", None),
+            ("throughput", "120", "99 tok/s", None),
+            // No number, or no finite one.
+            ("accuracy", "high", "80%", None),
+            ("accuracy", "%", "80%", None),
+            ("accuracy", "", "80%", None),
+            ("accuracy", "NaN", "0.8", None),
+            ("accuracy", "0.8", "inf", None),
+            ("accuracy", "0.8", "infinity%", None),
+            ("accuracy", "1e400", "0.8", None),
+            ("accuracy", "1e", "0.8", None),
+            ("accuracy", "1e99999999999", "0.8", None),
+            ("latency", "1e2147483647s", "1ms", None),
+        ] {
+            assert_eq!(
+                ml_metric_pair(metric, old, new),
+                numbers,
+                "{metric}: {old:?} and {new:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_worst_ml_metric_value_is_found_in_any_unit() {
+        for (metric, values, worst) in [
+            ("accuracy", vec!["0.9", "85%"], Some("85%")),
+            ("accuracy", vec!["0.8", "85%", "high"], Some("0.8")),
+            // Read in one unit, all three: 90, 85 and 88 percent.
+            ("accuracy", vec!["0.9", "85", "88%"], Some("85")),
+            ("latency", vec!["900ms", "1.2s"], Some("1.2s")),
+            ("latency", vec!["1.2s"], Some("1.2s")),
+            ("latency", vec!["120", "1.2s"], None),
+            ("accuracy", vec!["high", "low"], None),
+            ("accuracy", vec![], None),
+            ("custom", vec!["1", "2"], None),
+        ] {
+            let values: Vec<String> = values.into_iter().map(String::from).collect();
+            assert_eq!(
+                worst_ml_metric_value(metric, &values).map(String::as_str),
+                worst,
+                "{metric}: {values:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_engine_populates_ml_regressions_and_ai_readiness_quality_delta() {
+        let make = |acc: &str, f1: Option<&str>, has_card: bool| {
+            let mut sbom = NormalizedSbom::new(DocumentMetadata::default());
+            let mut m = Component::new("llm-core".to_string(), "model-1".to_string());
+            m.component_type = ComponentType::MachineLearningModel;
+            m.version = Some("1.0.0".to_string());
+            let mut metrics = vec![MetricEntry {
+                metric_type: Some("accuracy".to_string()),
+                value: Some(acc.to_string()),
+                slice: None,
+            }];
+            if let Some(f1_v) = f1 {
+                metrics.push(MetricEntry {
+                    metric_type: Some("f1-score".to_string()),
+                    value: Some(f1_v.to_string()),
+                    slice: None,
+                });
+            }
+            m.ml_model = Some(Box::new(MlModelInfo {
+                model_card_url: has_card.then(|| "https://example.test/card".to_string()),
+                performance_metrics: metrics,
+                ..Default::default()
+            }));
+            sbom.add_component(m);
+            sbom
+        };
+
+        let old = make("95.0%", None, true);
+        let new = make("91.0%", Some("0.88"), false);
+        let diff: DiffResult = DiffEngine::new().diff(&old, &new).expect("diff");
+
+        // 1. DiffEngine::diff populates ml_regressions directly (incl. % suffix).
+        assert_eq!(diff.ml_regressions.len(), 1);
+        assert_eq!(diff.ml_regressions[0].metric, "accuracy");
+        assert_eq!(diff.ml_regressions[0].previous_value, 95.0);
+        assert_eq!(diff.ml_regressions[0].new_value, 91.0);
+        assert_eq!(find_ml_regressions(&diff).len(), 1);
+
+        // 2. Simultaneously adding f1-score while modifying accuracy must NOT swallow f1-score!
+        let fcs = &diff.components.modified[0].field_changes;
+        assert!(
+            fcs.iter().any(|c| c.field == "ml_metric:accuracy"),
+            "modified accuracy must be reported: {fcs:?}"
+        );
+        assert!(
+            fcs.iter().any(|c| c.field == "ml_metric:f1-score"),
+            "added f1-score must not be swallowed when accuracy also changed: {fcs:?}"
+        );
+
+        // 3. QualityDelta::from_reports on two AiReadiness reports tracks exact AI check regressions.
+        let old_q = QualityScorer::new(ScoringProfile::AiReadiness).score(&old);
+        let new_q = QualityScorer::new(ScoringProfile::AiReadiness).score(&new);
+        let qd = QualityDelta::from_reports(&old_q, &new_q);
+        assert!(
+            qd.regressions.iter().any(|r| r.contains("AI-001")),
+            "dropping model card URL must show AI-001 in QualityDelta regressions: {:?}",
+            qd.regressions
+        );
+        assert!(
+            !qd.category_deltas
+                .iter()
+                .any(|d| d.category == "Completeness"),
+            "AI-Readiness QualityDelta must use AI check names, not bogus 0->0 software categories"
+        );
     }
 }

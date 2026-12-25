@@ -211,8 +211,8 @@ and a single finding halved the score of any SBOM, however large.
 
 ## Violations
 
-Each violation carries the same fields as in the v1 layout, plus its finding
-identity.
+Each violation carries the fields it had in the pre-0.4 layout, plus its
+finding identity.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -317,12 +317,33 @@ A year is read as its last day: "by 2030" and "after 2030" both turn on
 2030-12-31. A certificate is judged on the later of the evaluation date and
 its `notValidAfter`, since it keeps its signature until it expires.
 
+The key a certificate certifies and the algorithm a key names follow the
+schedule of that algorithm, with its deadline, up to a warning
+(`SBOM-PQC-CERT-002`, `SBOM-PQC-KEY-002`, `SBOM-CNSA2-CERT-002`,
+`SBOM-CNSA2-KEY-001`). These rules are new in 0.5.0 and report no error in
+either mode unless `--rule` raises them; see
+[Certificates, keys and TLS 1.3 in a CBOM](#certificates-keys-and-tls-13-in-a-cbom).
+
 A finding no schedule dates keeps its readiness severity, carries no
 deadline, and says why in its message: an algorithm already disallowed with
 no transition (MD5, DES, RSA below 2048 bits, SHA-1 signatures), one IR 8547
-does not list (DSA, SM2), one that is not CNSA 1.0 either, ECB mode, and
-every finding about evidence the checks cannot read (an unidentified
-algorithm, a missing `nistQuantumSecurityLevel`, an empty inventory).
+does not list (DSA, SM2), one that is not CNSA 1.0 either, and every
+finding about evidence the checks cannot read (an unidentified algorithm, a
+missing `nistQuantumSecurityLevel`, an empty inventory).
+
+A finding about what the CBOM declares, not about an algorithm's schedule,
+is the same in both modes and carries no deadline: a quantum security level
+that contradicts the algorithm (`SBOM-CNSA2-ALG-007`, `SBOM-PQC-013`),
+fields that name different algorithms (`SBOM-CNSA2-ALG-CONFLICT`,
+`SBOM-PQC-ALG-CONFLICT`), a parameter set its standard does not define
+(`SBOM-PQC-ALG-PARAM`), a post-quantum algorithm that is not a NIST
+standard as named (`SBOM-PQC-ALG-DRAFT`), a cipher in ECB mode
+(`SBOM-CNSA2-ALG-009`, `SBOM-PQC-008`), and a key whose size contradicts the
+algorithm it names (`SBOM-CNSA2-KEY-001`, `SBOM-PQC-KEY-002`).
+
+ECB is a warning in both standards because what disallows it for encryption,
+SP 800-131A Rev. 3, is a draft; Rev. 2, which is in force, does not. To gate
+on it, raise it: `--rule SBOM-PQC-008=error`.
 `--pqc-profile` and `--cnsa-category` need `--pqc-mode deadline`; without
 it either is a usage error (exit `3`). Like the other
 [inputs of a run](#inputs-of-a-run), the three flags are taken by every
@@ -495,7 +516,10 @@ ends are trimmed. The text report and the TUI clean it where they show it,
 as the text report cleans the rest of the SBOM's text: a line break shows as
 `\n`, other control and bidi characters are removed, and a leading `:` gets
 a backslash (`\::warning`), so it can neither break a terminal nor start a
-CI workflow command.
+CI workflow command. A CI runner finds the older form of a command,
+`##[error]`, anywhere in a line, so its bracket gets one too (`##\[error]`). On
+standard output the JSON formats spell that bracket `\u005b`, which is the same
+value to a JSON reader; a file written with `-O` keeps the bracket.
 
 ## Checks not evaluated
 
@@ -533,7 +557,8 @@ verdict. These checks are skipped today:
 | `cisa-2026` | `SBOM-CISA2026-SIGNATURE`, `-GENERATION-CONTEXT`, `-COVERAGE` | The SBOM is SPDX 2.x, which has no field for a signature, the lifecycle phase or a completeness declaration. |
 | `fsct` | `SBOM-FSCT-SIGNATURE` | The SBOM is SPDX 2.x, which cannot carry a document signature, as for `cisa-2026`. |
 | `fsct` | `SBOM-FSCT-SBOM-TYPE` | The SBOM is SPDX: sbom-tools reads the SBOM type from CycloneDX `metadata.lifecycles` only. |
-| `fsct` | `SBOM-FSCT-DYNAMIC-DEPS`, `SBOM-FSCT-LICENSE-CONCLUDED` | The SBOM is CycloneDX: its dependency graph cannot mark a dependency dynamic, runtime or provided, and sbom-tools reads concluded licenses from SPDX only. |
+| `fsct` | `SBOM-FSCT-DYNAMIC-DEPS` | The SBOM is CycloneDX: its dependency graph cannot mark a dependency dynamic, runtime or provided. |
+| `fsct` | `SBOM-FSCT-LICENSE-CONCLUDED` | The SBOM is CycloneDX before 1.6, which cannot mark a license as concluded (`licenses[].acknowledgement` came with 1.6), or its spec version does not parse. |
 | `cra`, `cra-phase1` | `SBOM-CRA-ANNEX-IV`, `SBOM-CRA-ANNEX-VIII` | No product class is pinned (`--cra-product-class`, or `productClass` in the CRA sidecar). |
 | `cra`, `cra-phase1` | The four `SBOM-CRA-PRE-8-RQ-02-*` hardware checks | The SBOM lists no device, firmware or device-driver component. |
 | `pqc` | `SBOM-PQC-PROTO-003` | The run is not `--pqc-mode deadline --pqc-profile federal`. |
@@ -635,8 +660,11 @@ one finding per item on a subject sets `finding_detail` to the item:
 | Rule | One finding per | `finding_detail` |
 |---|---|---|
 | `SBOM-CRA-VULN-METADATA`, `SBOM-CRA-VULN-METADATA-REMEDIATION` | vulnerability of a component | the vulnerability id |
-| `SBOM-CNSA2-PROTO-002`, `SBOM-PQC-PROTO-002` | cipher suite of a protocol, the TLS groups and the signature schemes it offers, plus the protocol's IKEv2 transforms and its crypto references | the suite's name, else its IANA identifiers, else its algorithm refs; that detail plus `/tls-groups` or `/tls-signature-schemes`; `ikev2-transforms`; `crypto-refs` |
-| `SBOM-CNSA2-CERT-001`, `SBOM-CNSA2-CERT-UNKNOWN`, `SBOM-PQC-CERT-001`, `SBOM-PQC-CERT-UNKNOWN` | signature-algorithm candidate of a certificate | the candidate's bom-ref |
+| `SBOM-CNSA2-PROTO-002`, `SBOM-PQC-PROTO-002` | cipher suite of a protocol, the TLS groups and the signature schemes it offers, plus the protocol's IKEv2 transforms, its crypto references, the algorithm assets it depends on and the suite its specification fixes | the suite's name, else its IANA identifiers, else its algorithm refs; that detail plus `/tls-groups` or `/tls-signature-schemes`; `ikev2-transforms`; `crypto-refs`; `depends-on`; `fixed-suite` |
+| `SBOM-CNSA2-CERT-001`, `SBOM-CNSA2-CERT-UNKNOWN`, `SBOM-PQC-CERT-001`, `SBOM-PQC-CERT-UNKNOWN` | signature-algorithm candidate of a certificate | the candidate's bom-ref; none on the finding for a certificate that names no signature algorithm |
+| `SBOM-CNSA2-CERT-002`, `SBOM-PQC-CERT-002` | certificate, for the key it certifies | the `subjectPublicKeyRef` |
+| `SBOM-CNSA2-KEY-001`, `SBOM-PQC-KEY-002`, `SBOM-CNSA2-KEY-UNKNOWN`, `SBOM-PQC-KEY-UNKNOWN` | key, for the algorithm it names | the `algorithmRef`; none on the finding about the key's size |
+| `SBOM-CNSA2-PROTO-UNKNOWN`, `SBOM-PQC-PROTO-UNKNOWN` | protocol | `tls13-key-exchange` on the finding for TLS 1.3 that names no key exchange; none otherwise |
 | `SBOM-CRA-ANNEX-I-CONTROLS` | sidecar control claimed without evidence | the control id |
 | `SBOM-CRA-ART-13-16-EMAIL` | invalid manufacturer email | the address |
 
@@ -721,6 +749,165 @@ longer than 64 characters is cut. `convert --to normalized` keeps it as
 `document.created_unparsed`, and `-o json` and OSCAL say it for every
 standard in `subject.timestamp_unparsed` (see [Subject](#subject)).
 
+## Certificates, keys and TLS 1.3 in a CBOM
+
+`cnsa2` and `pqc` judge more of a CBOM than its algorithm assets. Three
+kinds of evidence used to pass without being read; each is now reported, as
+a warning at most, so a CBOM that passed a gate still passes it. To gate on
+one of them, raise it: `--rule SBOM-PQC-CERT-002=error`.
+
+**The key a certificate certifies.** A certificate signed with ML-DSA that
+certifies an RSA key still puts a quantum-vulnerable key to use. The
+certificate's `subjectPublicKeyRef` is followed to the key and from there
+to the key's `algorithmRef` (or read as an algorithm asset or a name), and
+that algorithm is judged as the signature algorithm is:
+`SBOM-CNSA2-CERT-002` against the CNSA 2.0 allowlist, `SBOM-PQC-CERT-002`
+for a broken or quantum-vulnerable algorithm. A reference that cannot be
+resolved or classified is reported under the same rule. A certificate with
+no `subjectPublicKeyRef` is not reported for it.
+
+**A certificate that names no signature algorithm.** No
+`signatureAlgorithmRef` and no related algorithm asset: `-CERT-UNKNOWN`, as
+a warning under both standards.
+
+**Key material.** A key (`public-key`, `private-key`, `key-pair`,
+`symmetric-key`, `secret-key`) is judged by what it states of itself:
+
+| What the key states | `cnsa2` | `pqc` |
+|---|---|---|
+| A size that contradicts the RSA, DH, DSA or AES algorithm its `algorithmRef` names (a 2048-bit key of RSA-3072) | `SBOM-CNSA2-KEY-001` | `SBOM-PQC-KEY-002` |
+| An `algorithmRef` that names an algorithm the standard does not accept, by name and not as an algorithm asset of the inventory | `SBOM-CNSA2-KEY-001` | `SBOM-PQC-KEY-002` |
+| An `algorithmRef` that cannot be resolved or classified | `SBOM-CNSA2-KEY-UNKNOWN` | `SBOM-PQC-KEY-UNKNOWN` |
+| A symmetric key below 256 bits that names no algorithm, or names AES without a key size | `SBOM-CNSA2-KEY-001` | `SBOM-PQC-KEY-001` below 128 bits, as before |
+
+An algorithm that is an asset of the inventory is judged as that asset, so
+its keys are not reported a second time. A key that names an approved
+algorithm other than AES, an HMAC key for example, is not judged by its
+size under `cnsa2`: the suite states no key size for it. A key with no
+`algorithmRef` is not judged by algorithm, since a CBOM may tie a key to
+its algorithm through `dependencies` instead. The state of a key
+(`deactivated`, `destroyed`, `compromised`) is not read by these rules; the
+`cbom` quality profile counts compromised keys and expired certificates.
+
+**The key exchange of TLS 1.3.** A TLS 1.3 cipher suite names the AEAD
+cipher and the hash only (RFC 8446 §B.4), so `TLS_AES_256_GCM_SHA384` says
+nothing of how keys are established, which is the part a quantum computer
+breaks. A TLS 1.3 or DTLS 1.3 protocol whose suites offer no group
+(`tlsGroups`, CycloneDX 1.7) and that references, names or depends on no
+key-establishment algorithm gets `SBOM-CNSA2-PROTO-UNKNOWN` or
+`SBOM-PQC-PROTO-UNKNOWN` as a warning, with the `finding_detail`
+`tls13-key-exchange`. TLS 1.2 is not reported: its suites name the key
+exchange.
+
+**A protocol's algorithms in the dependency graph.** A generator may state
+which algorithms a protocol runs through `dependencies` and not through
+`cipherSuites`: cdxgen writes a `dependsOn` from the protocol asset to each
+algorithm asset. Those algorithm assets are judged under
+`SBOM-CNSA2-PROTO-002` and `SBOM-PQC-PROTO-002` with the `finding_detail`
+`depends-on`, and a key-establishment algorithm among them is the key
+exchange a TLS 1.3 asset has to name. An algorithm the protocol also names
+in a cipher suite or in `cryptoRefArray` is judged there and not twice. A
+dependency on a certificate, a key or a library says nothing about the
+protocol's algorithms.
+
+**A protocol with a fixed suite.** WireGuard has no cipher agility: every
+tunnel runs `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, which is X25519,
+ChaCha20-Poly1305 and BLAKE2s. A protocol asset of type `wireguard` that
+names no algorithm is judged by that suite under `SBOM-CNSA2-PROTO-002` and
+`SBOM-PQC-PROTO-002`, with the `finding_detail` `fixed-suite`: `pqc` reports
+its X25519 key exchange as quantum-vulnerable, and `cnsa2` all three as
+outside the suite. The pre-shared key WireGuard can mix into the handshake
+is optional and a CBOM does not show it; the finding is about the key
+exchange, which is X25519 with or without it. A WireGuard asset that
+references its algorithms is judged by those references. Every other
+protocol negotiates its algorithms, so one that names none still cannot be
+verified (`-PROTO-UNKNOWN`).
+
+## Where a cryptographic asset comes from
+
+A finding of `cnsa2` or `pqc` on a cryptographic asset ends with where the
+asset comes from, when the SBOM's relationships say so:
+
+```text
+'RSA-2048' (RSA-2048) is quantum-vulnerable and must migrate to PQC (IR 8547); implemented by openssl 3.2.1; used by payments-core 2.4.0
+```
+
+- **implemented by**: the components whose CycloneDX dependency entry lists
+  the asset under `provides`, which is how a CBOM states that a library
+  implements an algorithm.
+- **used by**: the components whose entry lists the asset under
+  `dependsOn`. Not another cryptographic asset (a protocol that depends on
+  an algorithm has its own finding, which names the algorithm), and not the
+  document's primary component, which uses every asset of its own CBOM.
+
+Each list is in the order of the SBOM's relationships, names a component
+once, with its version when it states one, and is cut after three (`a, b, c
+and 4 more`). An asset no relationship names reads as before. The note is on
+every finding about the asset, in `message` only: it is no part of the
+finding's key, so a finding keeps its `finding_id` when an SBOM starts to
+state its relationships, and a baseline written before still matches.
+
+## Post-quantum algorithms outside the NIST standards
+
+A CBOM can name a post-quantum algorithm that NIST has not standardized.
+The checks know these, by the names their specifications, liboqs and the
+OQS provider give them, with or without `algorithmFamily`:
+
+| Algorithm | Status at NIST | Names read |
+|---|---|---|
+| HQC | selected in March 2025 (IR 8545); FIPS 207 in development | `HQC-128`, `hqc192`, `HQC-KEM-256` |
+| FN-DSA (Falcon) | selected; FIPS 206 in development | `FN-DSA-512`, `Falcon-1024` |
+| Classic McEliece | not selected; an ISO/IEC standard since 2026 | `Classic-McEliece-348864`, `mceliece6960119f` |
+| FrodoKEM, eFrodoKEM | not selected | `FrodoKEM-640-AES`, `frodo976shake` |
+| BIKE | not selected | `BIKE-L1`, `bikel3` |
+| NTRU | not selected | `NTRU-HPS-2048-509`, `ntruhrss701` |
+| NTRU Prime | not selected | `sntrup761`, `ntrulpr857` |
+
+Each is judged as what it is, a post-quantum algorithm the standard does
+not name:
+
+- `pqc` reports the warning `SBOM-PQC-ALG-DRAFT`, as it does for a round-3
+  name, and passes no approval. It is not quantum-vulnerable, and it is not
+  counted as quantum-safe by `quality`.
+- `cnsa2` reports an error: `SBOM-CNSA2-ALG-003` for a KEM, since the suite
+  names ML-KEM-1024 alone for key establishment, and `SBOM-CNSA2-ALG-008`
+  for FN-DSA.
+
+A hybrid is judged by its post-quantum part, so `sntrup761x25519-sha512`
+(the OpenSSH key exchange), `x25519_frodo640shake` and `p256_hqc128` get the
+same findings as that part, not the quantum-vulnerable error of X25519 or
+P-256. X-Wing (`X-Wing`, `XWing`, OID `1.3.6.1.4.1.62253.25722`) is X25519
+with ML-KEM-768 and is judged as that hybrid: `pqc` accepts it and `cnsa2`
+does not.
+
+The words `Frodo` and `bike` alone are not read as algorithms in a
+component name. An asset that declares `algorithmFamily: BIKE` is.
+
+## CBOM quality counts
+
+`quality` counts the algorithm assets of a CBOM as weak, quantum-vulnerable
+or quantum-safe, and builds the quantum readiness percentage and the `cbom`
+profile's score on those counts. Each count is the verdict
+`validate --standard pqc` gives the same asset:
+
+| Count (`cryptography_metrics`) | The NIST PQC check on the asset |
+|---|---|
+| `weak_algorithm_count` | `SBOM-PQC-005`: broken or disallowed |
+| `quantum_vulnerable_count` | `SBOM-PQC-001`: quantum-vulnerable |
+| `quantum_safe_count` | identified, and neither of the two: a standardized post-quantum algorithm, a hybrid by its post-quantum part, a symmetric cipher or a hash |
+| none of the three | `SBOM-PQC-ALG-UNKNOWN`, `-ALG-PARAM` or `-ALG-DRAFT`: the check cannot show what the asset is |
+
+What an asset declares of itself decides none of them. A
+`nistQuantumSecurityLevel` of 0 on AES-256 does not make it
+quantum-vulnerable, a level above 0 does not make an unidentified algorithm
+quantum-safe, and a missing level costs nothing; the check reports a level
+that contradicts the algorithm under `SBOM-PQC-013`. Only an asset nothing
+else identifies is judged by a declared level of 0, as the check judges it.
+A broken algorithm is weak and not quantum-vulnerable as well, so the three
+counts never count one asset twice. `query --quantum-safe` lists the
+algorithms of the third row, and `query --quantum-vulnerable` every other
+algorithm.
+
 ## Compatibility
 
 The envelope follows the crate version like every other JSON payload, with two
@@ -732,20 +919,12 @@ promises:
 - **A breaking change would get a new schema id** (`sbom-tools/compliance/v3`)
   and a new schema file.
 
-`--json-schema v1` prints the pre-0.4 layout until v0.5.0, and warns on stderr
-that it is deprecated: a bare result object for one standard, an array of them
-for several, each with `is_compliant`, `level` (e.g. `NtiaMinimum`),
-`error_count`/`warning_count`/`info_count`, `applicability`, `violations`
-(without `finding_id`/`finding_key`), and `conformity_summary`, the
-[checks not evaluated](#checks-not-evaluated) (`evaluated`), the rules the
-[rule settings](#rule-settings) turned off (`suppressed`) and
-`excluded_components` when present.
-The v1 layout keeps that shape and predates passed checks, so they do not
-appear in it at all: before v0.4.0 they were Info violations
-(`SBOM-PQC-009`, `SBOM-PQC-010`), and a v1 consumer now sees fewer Info
-violations and a lower `info_count`. The not-applicable markers
-`SBOM-AIACT-NA` and `SBOM-BSIAI-NA` are gone from v1 `violations` too:
-`applicability` carries that verdict, as it already did. To migrate:
+The pre-0.4 layout (`--json-schema v1`) was deprecated in v0.4.0 and removed
+in v0.5.0; `--json-schema` takes `v2` alone. That layout was a bare result
+object for one standard and an array of them for several, each with
+`is_compliant`, `level` (e.g. `NtiaMinimum`),
+`error_count`/`warning_count`/`info_count`, `applicability` and `violations`
+(without `finding_id`/`finding_key`). To migrate:
 
 | v1 | v2 |
 |---|---|
@@ -758,11 +937,13 @@ violations and a lower `info_count`. The not-applicable markers
 | — (Info violations before v0.4.0) | `passed[]`, `counts.passed` |
 | — | `as_of`, `subject` |
 
-`--summary` is a separate compact format (the verdict and counts per standard,
-with `standard` holding the display name) and keeps its shape. Its `info`
-count, like `counts.info`, counts Info violations only, so passed checks are
-not in it. It adds `suppressed` and `excluded_components` only when they are
-not zero.
+`--summary` is a separate compact format, one line of JSON: `tool`, and
+`results[]` with the verdict and counts of each standard (`standard` holds the
+display name). With one standard its fields are at the top level too, so
+`.compliant` and `.score` work there. Until v0.5.0 several standards gave a
+bare list: read `.results[]` where a script reads `.[]`. The `info` count, like
+`counts.info`, counts Info violations only, so passed checks are not in it.
+`suppressed` and `excluded_components` are there only when they are not zero.
 
 ## OSCAL assessment results
 
@@ -882,7 +1063,7 @@ finding keys of their own, scoped `diff`, `view`, `quality` or
 | `results[].locations[0].physicalLocation` | The SBOM file (`artifactLocation.uri`, with `uriBaseId: SRCROOT` when relative) and `region.startLine`: the line of the component's `bom-ref`, `SPDXID`, `spdxId` or `@id`, or, for a finding about the document, the line of the CycloneDX `metadata` or the SPDX creation information. A component whose id the text does not state gets line 1, as does every result for a minified, single-line SBOM. |
 | `results[].locations[0].logicalLocations[0]` | For a finding about a component, `name` (its purl, else its `bom-ref`, `SPDXID` or `spdxId`) and `kind: component`. |
 | `results[].partialFingerprints` | `sbomToolsFinding/v1`: the full SHA-256 of the `finding_key` (64 hex digits). `primaryLocationLineHash`: its first 16 hex digits and `:1`. |
-| `results[].properties` | `findingKey` and `findingId` as in `-o json`; `standardIds` (`<label>:<clause>`, e.g. `CRA:Art. 13(8)`) and `standardHelpUris` (the URLs of the references that have one), the references in the compact form of earlier releases, deprecated in v0.4.0 and removed in v0.5.0 (read `standardRefs`); then the finding's [audit fields](#fields-in-every-output): `severity` (as in `-o json`: `Error`, `Warning`, `Info`), `defaultSeverity` and `severitySource` when a [rule setting](#rule-settings) set the rule, `ruleId` (the `rule_id`), `componentId` for a component finding, `affected` and `total` when the violation counts items, `deadline` and `deadlineSource` when [deadline mode](#pqc-deadline-mode) dates the finding, `field` and `observed` (see [Field and observed value](#field-and-observed-value)), `standardRefs` (the references as `-o json` gives them: `{standard, id, helpUri?}`), `remediation` and `helpUri`. A pass carries `ruleId`, `componentId` and `standardRefs`. |
+| `results[].properties` | `findingKey` and `findingId` as in `-o json`; then the finding's [audit fields](#fields-in-every-output): `severity` (as in `-o json`: `Error`, `Warning`, `Info`), `defaultSeverity` and `severitySource` when a [rule setting](#rule-settings) set the rule, `ruleId` (the `rule_id`), `componentId` for a component finding, `affected` and `total` when the violation counts items, `deadline` and `deadlineSource` when [deadline mode](#pqc-deadline-mode) dates the finding, `field` and `observed` (see [Field and observed value](#field-and-observed-value)), `standardRefs` (the references as `-o json` gives them: `{standard, id, helpUri?}`), `remediation` and `helpUri`. A pass carries `ruleId`, `componentId` and `standardRefs`. |
 
 Both fingerprints depend on the finding identity alone, never on a line
 number or the message, so moving, reformatting or reordering the SBOM keeps
@@ -938,9 +1119,10 @@ conformity summary, and each `standards[]` entry puts `compliant` before
 `applicable`. The run lists the SBOM in `artifacts` with its SHA-256, and
 states `asOf` and the `subject` as properties. Results carry the finding's
 severity, rule, references, remediation and help URI as properties, as
-`-o json` does. `standardIds` and `standardHelpUris` are deprecated in
-v0.4.0 and removed in v0.5.0: read `standardRefs`, which gives each
-reference's standard, clause and URL.
+`-o json` does. `standardIds` and `standardHelpUris`, the references in the
+compact form of earlier releases, were deprecated in v0.4.0 and removed in
+v0.5.0: read `standardRefs`, which gives each reference's standard, clause
+and URL.
 
 ## Fields in every output
 
@@ -996,9 +1178,9 @@ finding, every verdict and the SBOM read the same in all three.
 `category`, `finding_detail` and `score_basis` are in `-o json` only; the
 detail is part of the finding key. A finding built outside the checks, with
 no registered rule (a payload of another tool, say), is the one exception:
-SARIF files it under the standard's fallback rule and cites that rule's
-references in `standardIds`, while its own `rule_id` and references stay as
-they are.
+SARIF files it under the standard's fallback rule, whose descriptor cites
+that rule's references, while its own `rule_id` and references stay as they
+are.
 
 ## Rule catalogue
 

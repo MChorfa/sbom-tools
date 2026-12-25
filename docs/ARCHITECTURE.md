@@ -6,7 +6,7 @@ diffing and scoring, and renders the result through reports or the TUI.
 
 ```
 SBOM/CBOM/AI-BOM files
-  -> parsers (CycloneDX 1.4-1.7, SPDX 2.2/2.3, SPDX 3.0 JSON-LD; streaming for large files)
+  -> parsers (CycloneDX 1.4-1.7, SPDX 2.2/2.3, SPDX 3.0 JSON-LD)
   -> NormalizedSbom (canonical model, incl. CryptoProperties)
   -> BomProfile detection (SBOM / CBOM / AI-BOM auto-detect)
   -> matching (PURL, cross-ecosystem gate, name identity, alias, fuzzy, LSH index)
@@ -18,9 +18,10 @@ SBOM/CBOM/AI-BOM files
 
 ## Core Modules
 
+- **binary** (`src/main.rs`, `src/command_line.rs`, `src/command_line/dispatch.rs`, `src/cli_config.rs`, `src/data_sources.rs`): `main` runs the command line and is the only place the process exits, except for a second Ctrl-C in `watch`. `command_line` defines the arguments; a group of arguments several subcommands take (enrichment, compliance, comparison gates and filters, graph diff, SARIF) is declared once and read by one method, so those subcommands accept it and combine it with the config file identically. `dispatch` builds each command's configuration, each flag over the file's setting, calls the handler and returns its exit code. `data_sources` takes the settings that name a server or the cache folder out of a config file the user did not choose, and stops a run they would have applied to: one rule for every command that looks data up.
 - **cli** (`src/cli/`): Clap command handlers for diff, view, validate, quality, query, diff-multi, timeline, matrix, watch, enrich, tailor, merge, convert, license-check, verify, vex, cache, cra-docs, cra-standards-watch, config, completions, config-schema, and man.
 - **config** (`src/config/`): Typed configuration with YAML/JSON support, presets, validation, and schema generation.
-- **parsers** (`src/parsers/`): CycloneDX (1.4–1.7, JSON/XML) and SPDX (2.2/2.3 plus SPDX 3.0 JSON-LD via a separate `spdx3.rs` parser) format detection and parsing into NormalizedSbom. Includes a streaming parser for memory-efficient parsing of large files with progress callbacks; inputs are capped at 512 MB (`MAX_SBOM_FILE_SIZE`). The CycloneDX parser resolves every internal ref (`dependencies[].ref`/`dependsOn`, `vulnerabilities[].affects[].ref`, and the CDXA refLinks below) through one `id_map`: bom-refs are registered during the component walk, and component purls are merged in afterwards as **fallback keys**, so a genuine bom-ref always wins a collision while purl-keyed edges and CVE affects still resolve instead of being dropped. The parser also captures the CycloneDX top-level `version` revision counter into `DocumentMetadata.doc_version`.
+- **parsers** (`src/parsers/`): CycloneDX (1.4–1.7, JSON/XML) and SPDX (2.2/2.3 plus SPDX 3.0 JSON-LD via a separate `spdx3.rs` parser) format detection and parsing into NormalizedSbom. Every entry point reads the whole document and builds the whole model; inputs are capped at 512 MB (`MAX_SBOM_FILE_SIZE`). `StreamingParser` is an event interface over a finished model, not a parser that bounds memory, and is deprecated since 0.5.0. The CycloneDX parser resolves every internal ref (`dependencies[].ref`/`dependsOn`, `vulnerabilities[].affects[].ref`, and the CDXA refLinks below) through one `id_map`: bom-refs are registered during the component walk, and component purls are merged in afterwards as **fallback keys**, so a genuine bom-ref always wins a collision while purl-keyed edges and CVE affects still resolve instead of being dropped. The parser also captures the CycloneDX top-level `version` revision counter into `DocumentMetadata.doc_version`.
 - **model** (`src/model/`): Canonical data model — NormalizedSbom, Component, CanonicalId, DocumentMetadata (incl. `doc_version`), Vulnerability, DependencyEdge, License, CryptoProperties, BomProfile. Includes CycloneDX 1.6/1.7 crypto types (CryptoAssetType, AlgorithmProperties, CertificateProperties, RelatedCryptoMaterialProperties, ProtocolProperties) and the normalized CDXA attestation model (`attestation.rs`: AttestationDeclarations, EvidenceLevel, AttestationRuleFamily, CdxaResolution — see "Attestation Evidence Ingestion" below).
 - **matching** (`src/matching/`): Multi-tier fuzzy matching for component alignment.
   - Tiered scoring, in priority order: exact normalized PURL → 1.0; cross-ecosystem gate (known-different ecosystems match only via the curated equivalence DB in `cross_ecosystem.rs`, penalized and floored per config); name identity, ecosystem-normalized or case-insensitive → 1.0; alias table (opt-in) → 0.95; fuzzy/multi-field string similarity (Jaro-Winkler, Levenshtein), capped at 0.99 when names differ.
@@ -40,7 +41,7 @@ SBOM/CBOM/AI-BOM files
 - **verification** (`src/verification/`): File hash verification (SHA-256/512) and component hash auditing.
 - **license** (`src/license/`): License policy engine (allow/deny/review lists) with dependency propagation analysis.
 - **serialization** (`src/serialization/`): Raw JSON enrichment, SBOM tailoring (filter), merging with deduplication, and format emit/conversion (backing the `convert` command). The CycloneDX emitter writes `DocumentMetadata.doc_version` back out as the document's top-level `version`, defaulting to `1` only when the source carried none, so a document's revision counter survives a `convert` round-trip.
-- **watch** (`src/watch/`): Continuous SBOM monitoring with file watcher, vulnerability alerts, and debounced change detection.
+- **watch** (`src/watch/`): Continuous SBOM monitoring with file watcher, vulnerability alerts, and debounced change detection. `monitor.rs` polls: it knows an SBOM by its name and reads a folder once, however many links lead to it. `stop.rs` is Ctrl-C: the loop waits on it, not in a sleep, so a stop does not wait for the interval.
 
 ## Data Flow
 
@@ -50,7 +51,7 @@ The `diff` command uses the full pipeline:
 
 1. CLI parses arguments and merges config (`src/cli/`, `src/config/`).
 2. `pipeline::parse_sbom_with_context()` reads and parses both SBOMs into `ParsedSbom` (preserves raw content for TUI Source tab).
-3. Optional enrichment mutates SBOMs in-place with OSV/KEV data (`pipeline::enrich_sbom()`, feature-gated). Currently called from CLI, not pipeline.
+3. Optional enrichment mutates each SBOM in place with every source the configuration asks for (`pipeline::enrich_sbom_full()`, feature-gated; see Enrichment Flow).
 4. `pipeline::compute_diff()` builds `DiffEngine` with matching config, rules, and graph options, then diffs.
 5. `pipeline::output_report()` selects reporter format, pre-computes CRA compliance, and writes to file or stdout. For TUI output, raw content is preserved; for non-TUI, it is dropped to save memory.
 
@@ -78,38 +79,108 @@ Key differences from single-diff:
 The `query` command searches for components across multiple SBOMs:
 
 ```
+command_line/query_args.rs: is the first argument the pattern or a file?
 cli/query.rs
-  -> parse_multiple_sboms() (reused from multi.rs)
-  -> Optional: enrich_sbom() / enrich_eol() (feature-gated)
-  -> For each SBOM: NormalizedSbomIndex::build()
-  -> QueryFilter::matches() on each component via ComponentSortKey
-  -> Deduplicate by (name_lower, version), merge found_in sources
+  -> For each SBOM, one at a time:
+       pipeline::parse_sbom_with_context()
+       Optional: pipeline::enrich_sbom_full() (feature-gated)
+       NormalizedSbomIndex::build()
+       QueryFilter::matches() on each component via ComponentSortKey
+       Deduplicate by (name_lower, version, PURL or ecosystem), merge found_in sources
   -> Output: table (default), JSON, or CSV
 ```
 
 Key design:
-- Reuses `parse_multiple_sboms()` and `get_sbom_name()` from `cli/multi.rs`
-- Supports optional enrichment (OSV vulns + EOL) before searching
-- Version filter tries semver range parsing first (for `<2.17.0`), falls back to exact match
+- One SBOM is in memory at a time, so a fleet needs the memory of its largest one
+- An SBOM that cannot be read does not stop the run: the result of the others is written, then the run exits 3
+- `unique_sbom_names()` from `cli/multi.rs` tells apart SBOMs that share a file name
+- Supports optional enrichment (every configured source) before searching
+- The version filter is a range (`<2.17.0`, `cli/version_range.rs`), which compares versions of every form by their numbers, or an exact version
 - All filters are AND-combined; pattern filter uses `ComponentSortKey::contains()` for broad matching
-- Deduplication groups by `(name_lower, version)` and merges `found_in` sources and vulnerability IDs
-- Exit code 1 if no matches (useful for CI gate checks)
+- Deduplication merges `found_in` sources and vulnerability IDs
+- Exit code 1 if no matches (useful for CI gate checks); `--limit` cuts what is shown, not the count or the exit code
 
 ### Enrichment Flow
 
-Enrichment is feature-gated behind the `enrichment` Cargo feature. When enabled,
-the CLI layer (`src/cli/diff.rs`) constructs `OsvEnricherConfig` from `DiffConfig.enrichment`
-and calls `pipeline::enrich_sbom()` to mutate each SBOM in-place before diffing.
+Enrichment is feature-gated behind the `enrichment` Cargo feature. One function
+runs it for every command: `pipeline::enrich_sbom_full()` in
+`src/pipeline/enrich.rs`. `diff`, `view`, `vex`, `watch`, `diff-multi`,
+`timeline`, `matrix`, `quality`, `query`, `enrich` and `cache warm` all call it;
+none of them runs a source or builds a source's client itself.
 
 ```
-DiffConfig.enrichment → OsvEnricherConfig
-  → pipeline::enrich_sbom(&mut sbom, &config)
-    → OsvEnricher::new() → enricher.enrich(&mut components)
-    → Re-insert enriched components into sbom.components
+EnrichmentConfig
+  → pipeline::enrich_sbom_full(&mut sbom, &config, quiet)
+    → sets the process-wide offline switch when config.offline is set
+    → for each EnrichmentSource the config asks for, in running order:
+        OSV → KEV → EPSS → EOL → staleness → HuggingFace → VEX
+        (client settings: cache directory, TTL, cache bypass, timeout, URL override)
+    → refreshes the content hashes of the components and the document
+  → AggregatedEnrichmentStats
+      per-source statistics, warnings,
+      outcome(source, &config): NotRequested | Done | Failed
 ```
 
-The pipeline module exports `enrich_sbom()` but does not orchestrate it — the CLI is
-responsible for calling it at the right time.
+A failed source is not an error of the function: it prints the cause and the
+run records the failure. The command decides what that means. A gate that
+needs a source's data reads its outcome and stops the run with exit code 3
+when the data is missing (`cli::require_gate_data`: OSV for every vulnerability
+gate, the KEV catalog for `--fail-on-kev`), and so do `enrich` and `cache warm`,
+which exist to fetch it (`cli::require_enrichment`); the TUIs show the failed
+sources in the footer. A source that looks components up one by one has failed
+when it answered no lookup; when only some of them failed it is `Done` and warns.
+"Not found" is an answer, and is cached like any other. Each source keeps its
+cache in its own folder (`osv`, `kev`, `eol`, ...), which `cache warm` fills for a
+later `--offline` run; `--vuln-cache-dir` puts them all in one.
+The `vex` command reads its own `--vex` documents through
+`pipeline::apply_vex()`, where an unreadable document is an error.
+
+A new source, client setting or gate goes into that module, so every command
+gets it.
+
+### Gates and quiet runs
+
+A gate that fails says so through `cli::gates::say`: one line on stderr with its
+name and what it found, whatever the report format is and under `--quiet` too.
+`gates::judge_diffs` evaluates `--fail-on-vex-gap`, `--fail-on-kev`,
+`--fail-on-vuln` and `--fail-on-change` for `diff`, `diff-multi`, `timeline` and
+`matrix`, so that they agree on what fails and in which order.
+
+Everything else a command says beside its report is either progress, a line of
+the log at `info`, or a warning on stderr. `dispatch` works out once whether the
+run is quiet (`--quiet`, or `behavior.quiet` in the config file) and starts the
+log at `warn` then, so a command does not have to pass the option on to have its
+progress hidden.
+
+### What the library prints
+
+The stages of the pipeline do not write to the terminal on their own. Where a
+command shows something beside its report, the stage has two forms: one that
+returns or hands over the data, for a program that uses the library, and one
+that prints it, which the commands call.
+
+- Enrichment progress and warnings: `enrich_sbom_full_with()` gives each line
+  to a listener as an `EnrichmentEvent`; `enrich_sbom_full()` logs the progress
+  and prints the warnings to stderr (`EnrichmentEvent::print`).
+- The diagnostics of `--explain-matches`, `--warn-lookalikes` and
+  `--recommend-threshold`: `compute_diff_with_diagnostics()` returns a
+  `DiffDiagnostics`; `compute_diff()` prints it to stderr.
+
+The report itself goes through `pipeline::output_report()` / `write_output()`,
+to a file or stdout as the configuration says. The watch loop is a command
+body and prints its own status lines.
+
+### The argument parser and the library
+
+`clap` is a dependency of the `cli` feature only. The enums that are both
+library types and command-line values (`ScoringProfile`, `PqcMode`,
+`StandardSelector` and the like) implement `clap::ValueEnum` under
+`cfg(feature = "cli")`. The config file, `FromStr` and the C ABI read the same
+names through `utils::NamedValue`, the library's own table of names and
+aliases; a unit test (`the_command_line_and_the_library_agree_on_every_name`)
+fails when the two tables differ. CI builds the library without the feature
+(`cargo check --no-default-features --features ffi`), so a use of `clap`
+outside `cfg(feature = "cli")` does not compile there.
 
 ## TUI Architecture
 
@@ -120,6 +191,11 @@ The TUI has two independent app types:
 - **ViewApp** (`src/tui/view/app.rs`, `src/tui/view/views/`): Handles single-SBOM/CBOM/AI-BOM view mode. Profile-driven tab system via `ViewTab::tabs_for_profile(BomProfile)` — SBOM mode shows 8 tabs, CBOM mode shows 8 crypto-specific tabs, AI-BOM mode shows 6 tabs (Overview, Models, Datasets, AI Readiness, Compliance, Source). Quality scoring uses `ScoringProfile::Cbom` when CBOM is detected. Runtime toggle via `P` key re-scores with the selected profile. When `view --severity`, `--ecosystem` or `--vulnerable-only` filter the component list, the app keeps the whole SBOM (`ViewApp::new_filtered`), and the compliance tab, its exports and the quality score judge it (`ViewApp::judged_sbom`).
 
 Both app types share rendering utilities in `src/tui/shared/` (quality charts, component info, theme) and use `RenderContext` for read-only frame preparation.
+
+The two apps are separate by design: the view app is not being ported onto the diff app's trait. What they share is data preparation and row resolution, in `src/tui/shared/`, not an app type. Two rules hold in both:
+
+- **A row is resolved in one place.** The cursor is a position in the table as it is shown (filtered, sorted, grouped, split in panes), never an index into the model's lists. Whatever acts on the cursor (the highlight, the detail panel, Enter, copy, export, the mouse) asks the same function for the row there, for example `grouped_vulnerability_row` and `views::licenses::selected_license`. Three diff tabs copied another row than the one shown because copy indexed the diff's lists instead.
+- **The keys that are not about a tab do the same in both.** Help, export, legend, search, Esc and quit are compared between the apps by `the_two_apps_answer_the_shared_keys_alike`.
 
 Color is resolved once at startup by `theme::startup_theme(no_color_flag, prefs_name)`: either the `--no-color` flag *or* a non-empty `NO_COLOR` environment variable forces the monochrome theme regardless of the saved preference, and monochrome is sticky — the `T` theme rotation cannot reintroduce hue for those users. `NO_COLOR=` (empty) counts as unset, matching the check the CLI applies to log and report output, so one invocation cannot be monochrome in one surface and colored in another.
 
@@ -142,7 +218,7 @@ Color is resolved once at startup by `theme::startup_theme(no_color_flag, prefs_
 - Similarity/deviation scales are fixed and test-pinned: `DiffResult.semantic_score` is **0-100** (single-diff scale), `MatrixResult::similarity_scores` is **0-1** (`semantic_score / 100`), and multi-SBOM `deviation_scores`/`max_deviation` are **0-1** (`1 - similarity`).
 - Multi-SBOM aggregation (variable/inconsistent/divergent/evolution entries) is keyed by the **version-stripped logical purl**, so a version bump is one component with a version spread rather than an Added + Removed pair.
 - Absence of data is never rendered as absence of risk: an empty vulnerability list, a document with no crypto assets, and an unavailable graph diff each render as an explicit "no data" state, not as a clean/100% result.
-- TUI layers should align selection/sort with the same source lists.
+- A TUI cursor is a position in the table as shown; every reader of it resolves the row through the same function (see TUI Architecture).
 - Builders use `with_*` naming and `mut self -> Self` pattern.
 - Error handling: thiserror for library code, anyhow for CLI.
 - No `&String`, `&Vec<T>`, `Box<dyn Error>`, or production panics.
@@ -227,7 +303,6 @@ tool already loads; no new I/O surface is involved.
 ## Known Technical Debt
 
 - Multi-SBOM fleet commands (diff-multi, timeline, matrix) support enrichment but remain limited to JSON/TUI output — `-o` accepts only `auto|tui|json`, and anything else is rejected as a clap usage error before parsing begins.
-- Enrichment is orchestrated by CLI, not the pipeline module.
 - TUI has two parallel app types (DiffApp for diff modes, ViewApp for view mode) — intentionally separate but share rendering utilities.
 - SPDX 3.0 parser does not extract crypto properties (CycloneDX-only for CBOM).
 - CDXA `declarations` are normalized from CycloneDX JSON only; the XML path leaves them unparsed.

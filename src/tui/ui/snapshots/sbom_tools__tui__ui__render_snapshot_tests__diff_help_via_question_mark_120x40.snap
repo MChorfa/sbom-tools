@@ -3,39 +3,39 @@ source: src/tui/ui/render_snapshot_tests.rs
 expression: text
 ---
 sbom-tools  DIFF  │ acme-webapp@1.0.0 ⟷ acme-webapp@2.0.0
-
 « [2] Components  │ [3] Dependencies  │ [4] Licenses  │ [5] Vulnerabilities  │ [6] Quality  │ [7] Compliance  »
-
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-Filter:  All   Sort: Name┌──────────────────── Keyboard Shortcuts (Diff) ─────────────────────┐
-                         │This Tab — Components                                               │
-─────────────────────────│                                                                    │─────────────────────────
-┌ Components (13) ───────│f  filter                                                           │────────────────────────┐
-│               Name     │s  sort                                                             │7                       │
-│▶  ~ MODIFIED  acme-weba│F  flag                                                             │                        │
-│   ~ MODIFIED  axios    │o  CVE                                                              │                        │
-│   + ADDED     dayjs    │n  note                                                             │                        │
-│   ~ MODIFIED  express  │j/k  Navigate                                                       │                        │
-│   - REMOVED   jquery   │Enter  Component deep dive                                          │                        │
-│   ~ MODIFIED  lodash   │d  Dependencies                                                     │                        │
-│   - REMOVED   moment   │v  Multi-select                                                     │                        │
-│   + ADDED     prisma   │Q  Quick filters                                                    │                        │
-│   ~ MODIFIED  react    │y  Copy                                                             │names: 'acme-webapp'    │
-│   - REMOVED   request  │                                                                    │_name                   │
-│   + ADDED     typescrip│Global                                                              │                        │
-│   - REMOVED   underscor│                                                                    │                        │
-│   + ADDED     zod      │q  Quit application                                                 │                        │
-│                        │?  Toggle help                                                      │dents)                  │
+Filter:  All   Sort: Name  │  [f] filter  [s] sort  [Q] quick filters  [v] multi-select
+
+─────────────────────────┌──────────────────── Keyboard Shortcuts (Diff) ─────────────────────┐─────────────────────────
+┌ Components (13) ───────│This Tab — Components                                               │────────────────────────┐
+│               Name     │                                                                    │7                       │
+│▶  ~ MODIFIED  acme-weba│f  filter                                                           │                        │
+│   ~ MODIFIED  axios    │s  sort                                                             │                        │
+│   + ADDED     dayjs    │F  flag                                                             │                        │
+│   ~ MODIFIED  express  │o  CVE                                                              │                        │
+│   - REMOVED   jquery   │n  note                                                             │                        │
+│   ~ MODIFIED  lodash   │j/k  Navigate                                                       │                        │
+│   - REMOVED   moment   │J/K  Scroll detail                                                  │                        │
+│   + ADDED     prisma   │p  Toggle panel focus                                               │                        │
+│   ~ MODIFIED  react    │Enter  Component deep dive                                          │names: 'acme-webapp'    │
+│   - REMOVED   request  │d  Dependencies                                                     │_name                   │
+│   + ADDED     typescrip│v  Multi-select                                                     │                        │
+│   - REMOVED   underscor│Q  Quick filters                                                    │                        │
+│   + ADDED     zod      │y  Copy                                                             │                        │
+│                        │                                                                    │dents)                  │
+│                        │Global                                                              │                        │
+│                        │                                                                    │                        │
+│                        │q  Quit application                                                 │                        │
+│                        │?  Toggle help                                                      │                        │
 │                        │e  Export dialog                                                    │                        │
 │                        │l  Color legend                                                     │                        │
 │                        │T  Toggle theme                                                     │                        │
-│                        │K  Keyboard shortcuts                                               │                        │
 │                        │D  Component deep dive                                              │                        │
 │                        │Ctrl+C  Copy selected to clipboard                                  │                        │
 │                        │Shift+drag  Select text with mouse                                  │                        │
 │                        │b/Backspace  Navigate back                                          │                        │
 │                        │                                                                    │                        │
-│                        │Navigation                                                          │                        │
 │                        └───────────────────────────────────────── ↓ 17 more — ↑↓/j/k scroll ┘                        │
 │                                                                ││                                                    │
 │                                                                ││                                                    │

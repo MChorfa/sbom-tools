@@ -3,6 +3,7 @@
 use crate::tui::theme::colors;
 use crate::tui::view::app::ViewApp;
 use crate::tui::widgets::{extract_display_name, format_count};
+use crate::utils::time::WholeDays as _;
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
@@ -29,9 +30,8 @@ fn render_sbom_overview(frame: &mut Frame, area: Rect, app: &ViewApp) {
 
 fn render_cbom_overview(frame: &mut Frame, area: Rect, app: &ViewApp) {
     use crate::model::{ComponentType, CryptoAssetType};
-    use crate::quality::CryptographyMetrics;
 
-    let metrics = CryptographyMetrics::from_sbom(&app.sbom);
+    let metrics = &app.crypto_metrics;
     let scheme = colors();
 
     let chunks = Layout::default()
@@ -270,7 +270,8 @@ fn render_aibom_overview(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 /// Left AI panel: model and dataset inventories by name, mirroring what the
-/// Models/Datasets tabs list (`MachineLearningModel` / `Data` components).
+/// Models/Datasets tabs list (`MachineLearningModel` / `Data` components plus
+/// mistyped carriers that still hold parsed modelCard / dataset metadata).
 fn render_ai_inventory_panel(frame: &mut Frame, area: Rect, app: &ViewApp) {
     use crate::model::ComponentType;
     use crate::tui::widgets::truncate_str;
@@ -278,20 +279,8 @@ fn render_ai_inventory_panel(frame: &mut Frame, area: Rect, app: &ViewApp) {
     let scheme = colors();
     let name_width = area.width.saturating_sub(6) as usize;
 
-    let mut models: Vec<_> = app
-        .sbom
-        .components
-        .values()
-        .filter(|c| c.component_type == ComponentType::MachineLearningModel)
-        .collect();
-    models.sort_by(|a, b| a.name.cmp(&b.name));
-    let mut datasets: Vec<_> = app
-        .sbom
-        .components
-        .values()
-        .filter(|c| c.component_type == ComponentType::Data)
-        .collect();
-    datasets.sort_by(|a, b| a.name.cmp(&b.name));
+    let models = app.visible_models();
+    let datasets = app.visible_datasets();
 
     // Split the inner rows between the two sections: each gets its header
     // plus an equal share of the remaining rows (min 1 name row each).
@@ -300,7 +289,10 @@ fn render_ai_inventory_panel(frame: &mut Frame, area: Rect, app: &ViewApp) {
     let per_section = name_budget.max(1);
 
     let mut lines: Vec<Line> = Vec::new();
-    let push_section = |lines: &mut Vec<Line>, title: &str, comps: &[&crate::model::Component]| {
+    let push_section = |lines: &mut Vec<Line>,
+                        title: &str,
+                        expected_type: ComponentType,
+                        comps: &[&crate::model::Component]| {
         lines.push(Line::from(vec![Span::styled(
             format!(" {}: {}", title, comps.len()),
             Style::default().fg(scheme.accent).bold(),
@@ -313,13 +305,20 @@ fn render_ai_inventory_panel(frame: &mut Frame, area: Rect, app: &ViewApp) {
         };
         for comp in comps.iter().take(shown) {
             let ver = comp.version.as_deref().unwrap_or("");
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     format!("   {}", truncate_str(&comp.name, name_width)),
                     Style::default().fg(scheme.text),
                 ),
                 Span::styled(format!("  {ver}"), Style::default().fg(scheme.text_muted)),
-            ]));
+            ];
+            if comp.component_type != expected_type {
+                spans.push(Span::styled(
+                    format!("  [typed: {}]", comp.component_type),
+                    Style::default().fg(scheme.warning),
+                ));
+            }
+            lines.push(Line::from(spans));
         }
         if comps.len() > shown {
             lines.push(Line::styled(
@@ -332,9 +331,14 @@ fn render_ai_inventory_panel(frame: &mut Frame, area: Rect, app: &ViewApp) {
         }
     };
 
-    push_section(&mut lines, "Models", &models);
+    push_section(
+        &mut lines,
+        "Models",
+        ComponentType::MachineLearningModel,
+        &models,
+    );
     lines.push(Line::raw(""));
-    push_section(&mut lines, "Datasets", &datasets);
+    push_section(&mut lines, "Datasets", ComponentType::Data, &datasets);
 
     let panel = Paragraph::new(lines).block(
         Block::default()
@@ -731,7 +735,9 @@ fn vuln_breakdown_lines(app: &ViewApp) -> Vec<Line<'static>> {
     let add_severity_line = |lines: &mut Vec<Line>, label: &str, count: usize, color: Color| {
         let pct = (count as f64 / total as f64 * 100.0) as usize;
         let bar_width = 20;
-        let filled = (count * bar_width / total.max(1)).max(usize::from(count > 0));
+        let filled = (count * bar_width / total.max(1))
+            .max(usize::from(count > 0))
+            .min(bar_width);
         let scheme = colors();
 
         lines.push(Line::from(vec![
@@ -795,7 +801,9 @@ fn eol_breakdown_lines(app: &ViewApp) -> Vec<Line<'static>> {
     let add_eol_line = |lines: &mut Vec<Line>, label: &str, count: usize, color: Color| {
         let pct = (count as f64 / total as f64 * 100.0) as usize;
         let bar_width = 20;
-        let filled = (count * bar_width / total.max(1)).max(usize::from(count > 0));
+        let filled = (count * bar_width / total.max(1))
+            .max(usize::from(count > 0))
+            .min(bar_width);
         let scheme = colors();
 
         lines.push(Line::from(vec![
@@ -881,7 +889,9 @@ fn ecosystem_dist_lines(app: &ViewApp, max_rows: usize) -> Vec<Line<'static>> {
     for (i, (eco, count)) in ecosystems.iter().take(shown).enumerate() {
         let pct = (**count as f64 / total as f64 * 100.0) as usize;
         let bar_width = 25;
-        let filled = (**count * bar_width / total).max(usize::from(**count > 0));
+        let filled = (**count * bar_width / total)
+            .max(usize::from(**count > 0))
+            .min(bar_width);
         let color = palette[i % palette.len()];
 
         lines.push(Line::from(vec![
@@ -975,7 +985,9 @@ fn license_dist_lines(app: &ViewApp, max_rows: usize) -> Vec<Line<'static>> {
     for (i, (lic, count)) in licenses.iter().take(shown).enumerate() {
         let pct = (**count as f64 / total as f64 * 100.0) as usize;
         let bar_width = 25;
-        let filled = (**count * bar_width / total).max(usize::from(**count > 0));
+        let filled = (**count * bar_width / total)
+            .max(usize::from(**count > 0))
+            .min(bar_width);
         let color = palette[i % palette.len()];
 
         lines.push(Line::from(vec![
@@ -1150,7 +1162,7 @@ fn render_document_info(frame: &mut Frame, area: Rect, app: &ViewApp) {
     lines.push(Line::from(vec![
         Span::styled("Format:  ", label_style),
         Span::styled(
-            format!(" {} {} ", doc.format, doc.format_version),
+            format!("{} {}", doc.format, doc.format_version),
             Style::default().fg(scheme.badge_fg_dark).bg(scheme.primary),
         ),
     ]));
@@ -1161,12 +1173,12 @@ fn render_document_info(frame: &mut Frame, area: Rect, app: &ViewApp) {
         let (age_str, age_color) = format_age(doc.created);
         let mut spans = vec![
             Span::styled("Created: ", label_style),
-            Span::raw(doc.created.format("%Y-%m-%d %H:%M:%S").to_string()),
+            Span::raw(doc.created.strftime("%Y-%m-%d %H:%M:%S").to_string()),
         ];
-        // Append the relative age only when it fits whole — narrow panels
-        // clipped it to a meaningless "(2 y".
-        let age_suffix = format!("  ({age_str})");
-        if 9 + 19 + age_suffix.len() <= area.width.saturating_sub(2) as usize {
+        // Append the relative age only when it fits whole with a 1-col right
+        // margin so the suffix never presses directly against the panel border.
+        let age_suffix = format!(" ({age_str})");
+        if 9 + 19 + age_suffix.len() < area.width.saturating_sub(2) as usize {
             spans.push(Span::styled(age_suffix, Style::default().fg(age_color)));
         }
         lines.push(Line::from(spans));
@@ -1379,7 +1391,7 @@ fn render_document_info(frame: &mut Frame, area: Rect, app: &ViewApp) {
             let (eol_str, eol_color) = format_support_eol(eol);
             lines.push(Line::from(vec![
                 Span::styled("EOL:      ", label_style),
-                Span::raw(eol.format("%Y-%m-%d").to_string()),
+                Span::raw(eol.strftime("%Y-%m-%d").to_string()),
                 Span::styled(format!("  ({eol_str})"), Style::default().fg(eol_color)),
             ]));
         }
@@ -1415,9 +1427,9 @@ fn render_document_info(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 /// Format support end-of-life date with color coding.
-fn format_support_eol(eol: chrono::DateTime<chrono::Utc>) -> (String, Color) {
+fn format_support_eol(eol: jiff::Timestamp) -> (String, Color) {
     let scheme = colors();
-    let days_until = (eol - chrono::Utc::now()).num_days();
+    let days_until = (eol - jiff::Timestamp::now()).whole_days();
 
     let label = if days_until < 0 {
         let days_past = -days_until;
@@ -1577,9 +1589,9 @@ fn render_top_depended_on(frame: &mut Frame, area: Rect, app: &ViewApp) {
 }
 
 /// Format SBOM age as a human-readable string with appropriate color.
-fn format_age(created: chrono::DateTime<chrono::Utc>) -> (String, Color) {
+fn format_age(created: jiff::Timestamp) -> (String, Color) {
     let scheme = colors();
-    let age_days = (chrono::Utc::now() - created).num_days();
+    let age_days = (jiff::Timestamp::now() - created).whole_days();
 
     let age_str = if age_days < 0 {
         "in the future".to_string()

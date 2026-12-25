@@ -2,13 +2,15 @@
 //!
 //! Provides detailed metrics for different aspects of SBOM quality.
 
+use crate::utils::time::WholeDays as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{
-    AlgorithmClass, CompletenessDeclaration, Component, ComponentType, CreatorType,
-    CryptoAssetType, CryptoMaterialState, CryptoPrimitive, EolStatus, ExternalRefType,
-    HashAlgorithm, NormalizedSbom, StalenessLevel, classify_algorithm,
+    CompletenessDeclaration, Component, ComponentType, CreatorType, CryptoAssetType,
+    CryptoMaterialState, CryptoPrimitive, EolStatus, ExternalRefType, HashAlgorithm,
+    NormalizedSbom, StalenessLevel,
 };
+use crate::quality::QuantumPosture;
 use serde::{Deserialize, Serialize};
 
 /// Overall completeness metrics for an SBOM
@@ -36,6 +38,20 @@ pub struct CompletenessMetrics {
     pub has_serial_number: bool,
     /// Total component count
     pub total_components: usize,
+    /// How many components the percentages are of: the package-scoped
+    /// ones. File and snippet entries, cryptographic assets and services
+    /// have no version, supplier or hash to ask for, and are left out.
+    #[serde(default)]
+    pub package_components: usize,
+    /// Package-scoped components without a version.
+    #[serde(default)]
+    pub missing_version: usize,
+    /// Package-scoped components without a supplier.
+    #[serde(default)]
+    pub missing_supplier: usize,
+    /// Package-scoped components without a hash.
+    #[serde(default)]
+    pub missing_hashes: usize,
 }
 
 impl CompletenessMetrics {
@@ -127,6 +143,10 @@ impl CompletenessMetrics {
             has_timestamp: sbom.document.has_known_timestamp(),
             has_serial_number: sbom.document.serial_number.is_some(),
             total_components: total,
+            package_components: countable,
+            missing_version: countable - with_version,
+            missing_supplier: countable - with_supplier,
+            missing_hashes: countable - with_hashes,
         }
     }
 
@@ -145,6 +165,10 @@ impl CompletenessMetrics {
             has_timestamp: false,
             has_serial_number: false,
             total_components: 0,
+            package_components: 0,
+            missing_version: 0,
+            missing_supplier: 0,
+            missing_hashes: 0,
         }
     }
 
@@ -1317,7 +1341,7 @@ impl ProvenanceMetrics {
     /// Compute provenance metrics, measuring document age at `now` (the
     /// scorer's `--as-of` instant) instead of the wall clock.
     #[must_use]
-    pub fn from_sbom_at(sbom: &NormalizedSbom, now: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn from_sbom_at(sbom: &NormalizedSbom, now: jiff::Timestamp) -> Self {
         Self::compute(sbom, now)
     }
 
@@ -1325,10 +1349,10 @@ impl ProvenanceMetrics {
     /// against the wall clock. Use [`Self::from_sbom_at`] to pin the instant.
     #[must_use]
     pub fn from_sbom(sbom: &NormalizedSbom) -> Self {
-        Self::compute(sbom, chrono::Utc::now())
+        Self::compute(sbom, jiff::Timestamp::now())
     }
 
-    fn compute(sbom: &NormalizedSbom, now: chrono::DateTime<chrono::Utc>) -> Self {
+    fn compute(sbom: &NormalizedSbom, now: jiff::Timestamp) -> Self {
         let doc = &sbom.document;
 
         let has_tool_creator = doc
@@ -1355,7 +1379,7 @@ impl ProvenanceMetrics {
 
         let timestamp_known = doc.has_known_timestamp();
         // Signed age: negative means the document is dated in the future.
-        let age_days_signed = (now - doc.created).num_days();
+        let age_days_signed = (now - doc.created).whole_days();
         let age_days = age_days_signed.max(0) as u32;
 
         Self {
@@ -1378,7 +1402,8 @@ impl ProvenanceMetrics {
             has_primary_component: sbom.primary_component_id.is_some(),
             lifecycle_phase: doc.lifecycle_phase.clone(),
             completeness_declaration: doc.completeness_declaration.clone(),
-            has_signature: doc.signature.is_some(),
+            // An entry without a value signs nothing.
+            has_signature: doc.signature.as_ref().is_some_and(|s| s.has_value),
             has_citations: doc.citations_count > 0,
             citations_count: doc.citations_count,
         }
@@ -1685,11 +1710,16 @@ pub struct CryptographyMetrics {
     pub keys_count: usize,
     /// Number of protocol assets
     pub protocols_count: usize,
-    /// Algorithms with `nistQuantumSecurityLevel > 0`
+    /// Algorithms the NIST PQC check identifies and finds neither broken
+    /// nor quantum-vulnerable: a standardized post-quantum algorithm, a
+    /// hybrid by its post-quantum part, a symmetric cipher or a hash. The
+    /// declared `nistQuantumSecurityLevel` does not decide it.
     pub quantum_safe_count: usize,
-    /// Algorithms with `nistQuantumSecurityLevel == 0`
+    /// Algorithms the NIST PQC check reports as quantum-vulnerable
+    /// (`SBOM-PQC-001`)
     pub quantum_vulnerable_count: usize,
-    /// Algorithms flagged as weak/broken (MD5, SHA-1, DES, etc.)
+    /// Algorithms the NIST PQC check reports as broken or disallowed
+    /// (`SBOM-PQC-005`: MD5, SHA-1, DES, etc.)
     pub weak_algorithm_count: usize,
     /// Hybrid PQC combiner algorithms
     pub hybrid_pqc_count: usize,
@@ -1745,13 +1775,13 @@ impl CryptographyMetrics {
     /// against the wall clock. Use [`Self::from_sbom_at`] to pin the instant.
     #[must_use]
     pub fn from_sbom(sbom: &NormalizedSbom) -> Self {
-        Self::from_sbom_at(sbom, chrono::Utc::now())
+        Self::from_sbom_at(sbom, jiff::Timestamp::now())
     }
 
     /// Compute cryptography metrics, judging certificate expiry at `now`
     /// (the scorer's `--as-of` instant).
     #[must_use]
-    pub fn from_sbom_at(sbom: &NormalizedSbom, now: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn from_sbom_at(sbom: &NormalizedSbom, now: jiff::Timestamp) -> Self {
         let mut m = Self::default();
         // References only earn credit when they resolve inside the SBOM.
         let index = sbom.build_index();
@@ -1794,47 +1824,26 @@ impl CryptographyMetrics {
                         }
                     }
 
-                    // Weakness / quantum posture come from the same shared
-                    // classifier the compliance checkers use (family, OID,
-                    // name, curve, alias normalization), unioned with the
-                    // declared-field helpers — so the quality score cannot
-                    // be softer than `validate` on the same file (a name
-                    // like "HMAC_SHA1" escaped the old `starts_with` check).
-                    let algo = cp.algorithm_properties.as_ref();
-                    let cls = classify_algorithm(
-                        algo.and_then(|a| a.algorithm_family.as_deref()),
-                        Some(&comp.name),
-                        cp.oid.as_deref(),
-                        algo.and_then(|a| a.parameter_set_identifier.as_deref()),
-                        algo.and_then(|a| a.elliptic_curve.as_deref()),
-                    );
-                    // A classical public-key family (RSA/ECDSA/DH/…) is
-                    // quantum-vulnerable on the family alone — real CBOMs
-                    // rarely set nistQuantumSecurityLevel=0. A broken
-                    // algorithm (RSA-1024, …) is counted as weak below, not
-                    // here as well: counting it twice inflated the
-                    // quantum-vulnerable figure past what `validate` reports.
-                    // A PQ/T hybrid counts by its post-quantum part, as the
-                    // NIST PQC check judges it.
-                    let quantum = cls.hybrid_parts().map_or(&cls, |h| &h.post_quantum);
-                    if cls.class != AlgorithmClass::Broken
-                        && (cls.class == AlgorithmClass::ClassicalQuantumVulnerable
-                            || algo.is_some_and(|a| {
-                                a.is_classical_quantum_vulnerable()
-                                    || a.nist_quantum_security_level == Some(0)
-                            }))
-                    {
-                        m.quantum_vulnerable_count += 1;
-                    } else if matches!(quantum.class, AlgorithmClass::PostQuantum(_))
-                        || algo.is_some_and(|a| a.is_quantum_safe())
-                    {
-                        m.quantum_safe_count += 1;
-                    }
-                    if cls.class == AlgorithmClass::Broken
-                        || algo.is_some_and(|a| a.is_weak_by_name(&comp.name))
-                    {
-                        m.weak_algorithm_count += 1;
-                        m.weak_algorithm_names.push(comp.name.clone());
+                    // Weak, quantum-vulnerable and quantum-safe are the
+                    // verdicts of the NIST PQC check, decided by the one
+                    // function both use, so the score can be neither softer
+                    // nor harder than `validate` on the same file. What the
+                    // asset declares of itself decides nothing: a declared
+                    // level of 0 made AES-256 quantum-vulnerable and a
+                    // level above 0 made an unknown algorithm quantum-safe,
+                    // an undeclared AES-256 counted as neither, and a name
+                    // that begins like a weak cipher's ("Destination key
+                    // wrap") counted as DES. A broken algorithm (RSA-1024)
+                    // is weak and not quantum-vulnerable as well, and an
+                    // asset the check cannot verify is none of the three.
+                    match QuantumPosture::of_asset(comp) {
+                        QuantumPosture::Broken => {
+                            m.weak_algorithm_count += 1;
+                            m.weak_algorithm_names.push(comp.name.clone());
+                        }
+                        QuantumPosture::Vulnerable => m.quantum_vulnerable_count += 1,
+                        QuantumPosture::Safe => m.quantum_safe_count += 1,
+                        QuantumPosture::Unverified => {}
                     }
                 }
                 CryptoAssetType::Certificate => {
@@ -2214,6 +2223,7 @@ fn is_restrictive_license(expr: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::time::TimestampExt as _;
 
     /// File inventory entries (SPDX files/snippets, CycloneDX type=file)
     /// must not dilute package completeness percentages: files structurally
@@ -2381,9 +2391,9 @@ mod tests {
         let mut sbom = NormalizedSbom::default();
         let mut c = Component::new("mystery-asset".to_string(), "ma@1".to_string());
         c.component_type = ComponentType::Cryptographic;
-        c.crypto_properties = Some(CryptoProperties::new(CryptoAssetType::Other(
+        c.crypto_properties = Some(Box::new(CryptoProperties::new(CryptoAssetType::Other(
             "unknown".to_string(),
-        )));
+        ))));
         sbom.add_component(c);
 
         let m = CryptographyMetrics::from_sbom(&sbom);
@@ -2411,10 +2421,10 @@ mod tests {
         let mut c = Component::new("opaque-cert".to_string(), "oc@1".to_string());
         c.component_type = ComponentType::Cryptographic;
         // Certificate with no signatureAlgorithmRef: classified, unlinked.
-        c.crypto_properties = Some(
+        c.crypto_properties = Some(Box::new(
             CryptoProperties::new(CryptoAssetType::Certificate)
                 .with_certificate_properties(CertificateProperties::new()),
-        );
+        ));
         sbom.add_component(c);
 
         let m = CryptographyMetrics::from_sbom(&sbom);
@@ -2440,10 +2450,10 @@ mod tests {
             let mut c = Component::new(name.to_string(), format!("{name}@1"));
             c.component_type = ComponentType::Cryptographic;
             let mat = RelatedCryptoMaterialProperties::new(mtype).with_size(size);
-            c.crypto_properties = Some(
+            c.crypto_properties = Some(Box::new(
                 CryptoProperties::new(CryptoAssetType::RelatedCryptoMaterial)
                     .with_related_crypto_material_properties(mat),
-            );
+            ));
             c
         };
         let mut sbom = NormalizedSbom::default();
@@ -2971,7 +2981,7 @@ mod tests {
         // When graph_analysis_skipped, DependencyMetrics should have None complexity fields.
         // We test compute_complexity separately; the from_sbom integration handles the None case.
         let (simplicity, _, _) = compute_complexity(100, 50, 5, 10, 2, 5, 3);
-        assert!(simplicity >= 0.0 && simplicity <= 100.0);
+        assert!((0.0..=100.0).contains(&simplicity));
     }
 
     #[test]
@@ -3191,9 +3201,32 @@ mod tests {
         assert!((m.quantum_readiness_pct() - 0.0).abs() < 0.01);
     }
 
+    /// The rule of the compliance checks: an entry without a value is no
+    /// signature. `"signature": {}` raised the score of an unsigned SBOM. Of
+    /// several signers, or a chain, one with a value is enough.
+    #[test]
+    fn a_signature_without_a_value_does_not_count_as_one() {
+        let signature = r#"{"algorithm":"ES256","value":"abc"}"#;
+        for (jsf, signed) in [
+            (signature.to_string(), true),
+            (format!(r#"{{"signers":[{signature}]}}"#), true),
+            (format!(r#"{{"chain":[{signature}]}}"#), true),
+            (r#"{"signers":[{"algorithm":"ES256"}]}"#.to_string(), false),
+            (r#"{"algorithm":"ES256"}"#.to_string(), false),
+            ("{}".to_string(), false),
+        ] {
+            let sbom = crate::parsers::parse_sbom_str(&format!(
+                r#"{{"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"signature":{jsf}}}"#
+            ))
+            .expect("parse");
+            let provenance = ProvenanceMetrics::from_sbom(&sbom);
+            assert_eq!(provenance.has_signature, signed, "{jsf}");
+        }
+    }
+
     /// A document with no timestamp (epoch sentinel) must NOT be counted as
     /// fresh, and its age must report as unknown (0), not ~20000 days — the
-    /// old Utc::now() fallback silently granted freshness credit.
+    /// old Timestamp::now() fallback silently granted freshness credit.
     #[test]
     fn provenance_missing_timestamp_is_not_fresh() {
         let cdx = r#"{"bomFormat":"CycloneDX","specVersion":"1.5",
@@ -3212,7 +3245,7 @@ mod tests {
         );
 
         // A recently-timestamped document is fresh.
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_rfc3339();
         let cdx_ts = format!(
             r#"{{"bomFormat":"CycloneDX","specVersion":"1.5",
             "metadata":{{"timestamp":"{now}"}},

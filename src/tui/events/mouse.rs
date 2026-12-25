@@ -28,18 +28,10 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent) {
 
     match mouse.kind {
         MouseEventKind::ScrollUp => {
-            if app.active_tab == crate::tui::TabKind::Source {
-                app.source_state_mut().select_prev();
-            } else {
-                app.select_up();
-            }
+            handle_diff_scroll(app, mouse.column, true);
         }
         MouseEventKind::ScrollDown => {
-            if app.active_tab == crate::tui::TabKind::Source {
-                app.source_state_mut().select_next();
-            } else {
-                app.select_down();
-            }
+            handle_diff_scroll(app, mouse.column, false);
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let x = mouse.column;
@@ -51,11 +43,9 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent) {
                 return;
             }
 
-            // Tab bar is in the first rows. Derive the clicked tab from the real
-            // rendered tab set + geometry so every profile/mode tab is reachable
-            // (the old fixed-13-col estimate mis-selected once Compliance/Graph/
-            // Source were present).
-            if y <= 2 {
+            // Tab bar lives on row 1 (with its bottom border on row 2); row 0
+            // is the application header and must not trigger tab switches.
+            if y == 1 || y == 2 {
                 let entries = crate::tui::ui::diff_tab_entries(app);
                 let labels: Vec<String> = entries
                     .iter()
@@ -83,12 +73,17 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent) {
             // Handle click on list items
             // Layout: header (2 rows) + filter bar (3 rows) + content
             // Content area starts around row 5, with 1-row header inside tables
-            // Clicks inside the Source detail strip must not fall through
-            // to the tree-list index math below it.
-            if app.active_tab == crate::tui::TabKind::Source
-                && let Some(top) = app.source_state().detail_strip_top
-                && y >= top
-            {
+            // The Source tab has two lists side by side: the click goes to
+            // the one under the pointer. A click inside the detail strip
+            // below them selects nothing.
+            if app.active_tab == crate::tui::TabKind::Source {
+                if app
+                    .source_state()
+                    .detail_strip_top
+                    .is_none_or(|top| y < top)
+                {
+                    handle_source_click(app, x, y);
+                }
                 return;
             }
 
@@ -104,40 +99,151 @@ pub fn handle_mouse_event(app: &mut App, mouse: MouseEvent) {
     }
 }
 
-/// Handle a click on a list item
-pub(super) fn handle_list_click(app: &mut App, clicked_index: usize, _x: u16) {
+/// Route scroll wheel events in Diff mode: scroll open modals first, scroll
+/// the right detail panel when hovering it, and cover all 10 Diff tabs.
+fn handle_diff_scroll(app: &mut App, x: u16, up: bool) {
+    use crate::tui::TabKind;
+    use crate::tui::state::ListNavigation;
+
+    if app.overlays.shortcuts.visible {
+        if up {
+            app.overlays.shortcuts.scroll_up();
+        } else {
+            app.overlays.shortcuts.scroll_down();
+        }
+        return;
+    }
+    if app.overlays.search.active {
+        if up {
+            app.overlays.search.select_prev();
+        } else {
+            app.overlays.search.select_next();
+        }
+        return;
+    }
+    if app.has_overlay() {
+        return;
+    }
+
+    // Hovering over the right 45% detail pane on Components scrolls details.
+    if app.active_tab == TabKind::Components
+        && let Some(area) = app.last_frame_area
+        && x >= area.width * 55 / 100
+    {
+        let st = app.components_state_mut();
+        st.detail_scroll = if up {
+            st.detail_scroll.saturating_sub(2)
+        } else {
+            st.detail_scroll.saturating_add(2)
+        };
+        return;
+    }
+
+    match app.active_tab {
+        TabKind::Source => {
+            if up {
+                app.source_state_mut().select_prev();
+            } else {
+                app.source_state_mut().select_next();
+            }
+        }
+        TabKind::Dependencies => {
+            if up {
+                app.dependencies_state_mut().select_prev();
+            } else {
+                app.dependencies_state_mut().select_next();
+            }
+        }
+        TabKind::Quality => {
+            if up {
+                app.quality_state_mut().select_prev();
+            } else {
+                app.quality_state_mut().select_next();
+            }
+        }
+        TabKind::Compliance => {
+            app.ensure_compliance_results();
+            let max_v = {
+                let ctx = crate::tui::render_context::RenderContext::from_app(app);
+                crate::tui::views::diff_compliance_violation_count(&ctx)
+            };
+            if up {
+                app.compliance_view.inner_mut().select_prev();
+            } else {
+                app.compliance_view.inner_mut().select_next(max_v);
+            }
+        }
+        TabKind::SideBySide => {
+            if up {
+                app.side_by_side_state_mut().scroll_up();
+            } else {
+                app.side_by_side_state_mut().scroll_down();
+            }
+        }
+        TabKind::GraphChanges => {
+            if up {
+                app.graph_changes_state_mut().select_prev();
+            } else {
+                app.graph_changes_state_mut().select_next();
+            }
+        }
+        _ => {
+            if up {
+                app.select_up();
+            } else {
+                app.select_down();
+            }
+        }
+    }
+}
+
+/// Handle a click on a list item, respecting the left/right 55/45 split so
+/// clicking the detail panel focuses it instead of mutating left-list selection.
+pub(super) fn handle_list_click(app: &mut App, clicked_index: usize, x: u16) {
+    let left_pane_limit = app.last_frame_area.map_or(u16::MAX, |a| a.width * 55 / 100);
+
     match app.active_tab {
         crate::tui::TabKind::Components => {
-            if clicked_index < app.components_state().total {
+            if x >= left_pane_limit {
+                app.components_state_mut().focus_detail = true;
+            } else if clicked_index < app.components_state().total {
+                app.components_state_mut().focus_detail = false;
+                if app.components_state().selected != clicked_index {
+                    app.components_state_mut().detail_scroll = 0;
+                }
                 app.components_state_mut().selected = clicked_index;
             }
         }
         crate::tui::TabKind::Vulnerabilities => {
-            if clicked_index < app.vulnerabilities_state().total {
+            if x < left_pane_limit && clicked_index < app.vulnerabilities_state().total {
                 app.vulnerabilities_state_mut().selected = clicked_index;
             }
         }
-        crate::tui::TabKind::Dependencies => {
-            if clicked_index < app.dependencies_state().total {
-                app.dependencies_state_mut().selected = clicked_index;
-            }
-        }
-        crate::tui::TabKind::Source => {
-            // Determine which panel from x position (50/50 split)
-            let panel = app.source_state_mut().active_panel_mut();
-            let max = match panel.view_mode {
-                crate::tui::app_states::SourceViewMode::Tree => {
-                    panel.ensure_flat_cache();
-                    panel.cached_flat_items.len()
-                }
-                crate::tui::app_states::SourceViewMode::Raw => panel.raw_lines.len(),
-            };
-            let idx = panel.scroll_offset + clicked_index;
-            if idx < max {
-                panel.selected = idx;
-            }
+        crate::tui::TabKind::Dependencies if clicked_index < app.dependencies_state().total => {
+            app.dependencies_state_mut().selected = clicked_index;
         }
         _ => {}
+    }
+}
+
+/// A click on the Source tab: select the row under the pointer, in the
+/// panel under the pointer, which becomes the active one. Each panel is
+/// read by its own rows and its own scroll position: with the panels
+/// unlocked they show different parts of their documents.
+fn handle_source_click(app: &mut App, x: u16, y: u16) {
+    use crate::tui::app_states::SourceSide;
+
+    let source = app.source_state_mut();
+    let hit = [
+        (SourceSide::Old, &source.old_panel),
+        (SourceSide::New, &source.new_panel),
+    ]
+    .into_iter()
+    .find_map(|(side, panel)| {
+        crate::tui::shared::source::row_at(panel, x, y).map(|row| (side, row))
+    });
+    if let Some((side, row)) = hit {
+        source.select_row(side, row);
     }
 }
 
@@ -151,10 +257,10 @@ fn diff_click_index(app: &App, y: u16) -> Option<usize> {
     let frame_h = app.last_frame_area?.height;
     match app.active_tab {
         crate::tui::TabKind::Components | crate::tui::TabKind::Vulnerabilities => {
-            // content row 5 + filter bar 3 + block border 1 + header row 1
-            let body_start = 10u16;
-            // table area = frame_h - 10, minus 2 borders + 1 header
-            let visible_rows = (frame_h.saturating_sub(13)) as usize;
+            // content row 3 + filter bar 3 + block border 1 + header row 1
+            let body_start = 8u16;
+            // table area = frame_h - 8, minus 2 borders + 1 header
+            let visible_rows = (frame_h.saturating_sub(11)) as usize;
             let row = y.checked_sub(body_start)? as usize;
             if row >= visible_rows {
                 return None; // bottom border / status bar / footer
@@ -179,19 +285,14 @@ fn diff_click_index(app: &App, y: u16) -> Option<usize> {
             if deps.show_breadcrumbs && !deps.breadcrumb_trail.is_empty() {
                 context_height += 1;
             }
-            let body_start = 5 + context_height + 1;
+            let body_start = 3 + context_height + 1;
             let row = y.checked_sub(body_start)? as usize;
-            let viewport = (frame_h.saturating_sub(7 + context_height + 2)) as usize;
+            let viewport = (frame_h.saturating_sub(5 + context_height + 2)) as usize;
             if row >= viewport {
                 return None;
             }
             // The render skips by exactly the (pre-clamped) scroll offset.
             Some(deps.scroll_offset + row)
-        }
-        crate::tui::TabKind::Source => {
-            // Panel block top border sits at content row 5.
-            let row = y.checked_sub(6)? as usize;
-            Some(row)
         }
         _ => None,
     }
@@ -404,20 +505,32 @@ fn handle_matrix_mouse(app: &mut App, mouse: MouseEvent) {
 // Cross-View Helper Functions
 // ============================================================================
 
-/// Switch to a different multi-comparison view
+/// Switch to a different multi-comparison view (only when its data is loaded).
 pub(super) fn switch_to_view(app: &mut App, view: crate::tui::app_states::MultiViewType) {
     match view {
         crate::tui::app_states::MultiViewType::MultiDiff => {
-            app.mode = AppMode::MultiDiff;
-            app.set_status_message("Switched to Multi-Diff Dashboard".to_string());
+            if app.data.multi_diff_result.is_some() {
+                app.mode = AppMode::MultiDiff;
+                app.set_status_message("Switched to Multi-Diff Dashboard".to_string());
+            } else {
+                app.set_status_message("Multi-Diff data not loaded in this session".to_string());
+            }
         }
         crate::tui::app_states::MultiViewType::Timeline => {
-            app.mode = AppMode::Timeline;
-            app.set_status_message("Switched to Timeline View".to_string());
+            if app.data.timeline_result.is_some() {
+                app.mode = AppMode::Timeline;
+                app.set_status_message("Switched to Timeline View".to_string());
+            } else {
+                app.set_status_message("Timeline data not loaded in this session".to_string());
+            }
         }
         crate::tui::app_states::MultiViewType::Matrix => {
-            app.mode = AppMode::Matrix;
-            app.set_status_message("Switched to Matrix Comparison".to_string());
+            if app.data.matrix_result.is_some() {
+                app.mode = AppMode::Matrix;
+                app.set_status_message("Switched to Matrix Comparison".to_string());
+            } else {
+                app.set_status_message("Matrix data not loaded in this session".to_string());
+            }
         }
     }
 }

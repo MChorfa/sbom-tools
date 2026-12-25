@@ -17,36 +17,104 @@ pub enum ComponentListData<'a> {
     Empty,
 }
 
+/// Approximate numeric bit-width rank for common ML quantization labels so
+/// diffs can tell precision downgrades (`fp16 -> int4`) apart from upgrades
+/// (`int4 -> fp16`).
+fn quantization_precision_rank(label: &str) -> Option<u8> {
+    let norm = label.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "fp64" | "float64" | "f64" => Some(64),
+        "fp32" | "float32" | "f32" | "full" => Some(32),
+        "tf32" => Some(19),
+        "bf16" | "bfloat16" | "fp16" | "float16" | "f16" | "half" => Some(16),
+        "fp8" | "float8" | "e4m3" | "e5m2" => Some(9),
+        "int8" | "uint8" | "q8" | "q8_0" | "w8a8" | "w8a16" => Some(8),
+        "int6" | "q6" | "q6_k" => Some(6),
+        "int5" | "q5" | "q5_0" | "q5_k" | "q5_k_m" | "q5_k_s" => Some(5),
+        "int4" | "uint4" | "nf4" | "fp4" | "q4" | "q4_0" | "q4_k" | "q4_k_m" | "q4_k_s" | "awq"
+        | "gptq" | "w4a16" => Some(4),
+        "int3" | "q3" | "q3_k" | "q3_k_m" | "q3_k_s" => Some(3),
+        "int2" | "q2" | "q2_k" => Some(2),
+        "binary" | "1bit" | "int1" => Some(1),
+        _ => None,
+    }
+}
+
+/// Parse a NIST quantum security level (0..=5) from a field-change string such
+/// as `"5"`, `"Level 5"`, or `"0"`.
+fn parse_quantum_level(val: Option<&str>) -> Option<u32> {
+    let s = val?.trim();
+    s.parse::<u32>().ok().or_else(|| {
+        s.split(|c: char| !c.is_ascii_digit())
+            .find(|tok| !tok.is_empty())
+            .and_then(|tok| tok.parse::<u32>().ok())
+    })
+}
+
 /// Classify an AI/dataset/crypto field-change key into a severity badge label
 /// and color, or `None` for fields that should render generically.
 ///
-/// `old_is_none` distinguishes additions (no old value) from removals for the
-/// per-classification keys the diff engine emits one row per value for
-/// (`ml_training_dataset`, `dataset_sensitivity`). The keys mirror the field
-/// strings produced in `diff/changes/components.rs` (#244):
+/// The keys mirror the field strings produced in `diff/changes/components.rs`:
 /// - `ml_training_dataset` removal = provenance loss (red)
-/// - `dataset_sensitivity` addition = new PII/sensitive tag (warning)
-/// - `crypto_downgrade` / `ml_quantization` = security/precision downgrade
-fn field_change_severity(field: &str, old_is_none: bool) -> Option<(&'static str, Color, Color)> {
+/// - `dataset_sensitivity` non-benign addition = new PII/sensitive tag (warning)
+/// - `ml_quantization` = direction-aware precision DOWNGRADE / UPGRADE / QUANT
+/// - `crypto_quantum_level` increase = PQC upgrade (green), decrease = downgrade (red)
+fn field_change_severity(
+    field: &str,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+) -> Option<(&'static str, Color, Color)> {
     let scheme = colors();
     // Badge foreground follows the theme convention: light text on dark
-    // `error` backgrounds, dark text on bright `warning` ones.
+    // `error` backgrounds, dark text on bright `warning` / `added` ones.
     match field {
         // Training-data removal drops model provenance — the highest-cost ML
         // signal. An addition is benign and renders generically.
-        "ml_training_dataset" if !old_is_none => {
+        "ml_training_dataset" if old_value.is_some() && new_value.is_none() => {
             Some(("PROVENANCE LOSS", scheme.error, scheme.badge_fg_light))
         }
-        // A dataset newly gaining a sensitivity classification (e.g. `pii`) is a
-        // data-governance escalation; losing one renders generically.
-        "dataset_sensitivity" if old_is_none => Some(("PII", scheme.warning, scheme.badge_fg_dark)),
+        // A dataset newly gaining a non-benign sensitivity classification
+        // (e.g. `pii`, `confidential`) is a data-governance escalation; benign
+        // labels like `none` or `public` and removals render generically.
+        "dataset_sensitivity"
+            if old_value.is_none()
+                && new_value
+                    .is_some_and(|v| !crate::model::DatasetInfo::is_benign_sensitivity(v)) =>
+        {
+            Some(("PII", scheme.warning, scheme.badge_fg_dark))
+        }
         // Explicit classical-security-bit downgrade detected by the diff engine.
         "crypto_downgrade" => Some(("DOWNGRADE", scheme.error, scheme.badge_fg_light)),
-        // Quantization changes can reduce model precision; quantum-level changes
-        // alter post-quantum posture. Flag both as downgrades to draw the eye.
-        "ml_quantization" | "crypto_quantum_level" => {
-            Some(("DOWNGRADE", scheme.warning, scheme.badge_fg_dark))
-        }
+        // Quantization changes are direction-aware: reducing precision (e.g.
+        // fp16 -> int4) is a downgrade, increasing precision (int4 -> fp16) is
+        // an upgrade, and unrecognized/equal schemes get a neutral QUANT badge.
+        "ml_quantization" => match (
+            old_value.and_then(quantization_precision_rank),
+            new_value.and_then(quantization_precision_rank),
+        ) {
+            (Some(old_r), Some(new_r)) if new_r < old_r => {
+                Some(("DOWNGRADE", scheme.warning, scheme.badge_fg_dark))
+            }
+            (Some(old_r), Some(new_r)) if new_r > old_r => {
+                Some(("UPGRADE", scheme.added, scheme.badge_fg_dark))
+            }
+            _ => Some(("QUANT", scheme.info, scheme.badge_fg_dark)),
+        },
+        // Direction-aware post-quantum level transitions: increasing NIST
+        // quantum security level is a PQC upgrade, not a downgrade.
+        // `parse_quantum_level` accepts `"Level 5"` as well as a bare number.
+        "crypto_quantum_level" => match (
+            parse_quantum_level(old_value),
+            parse_quantum_level(new_value),
+        ) {
+            (Some(old_lvl), Some(new_lvl)) if new_lvl > old_lvl => {
+                Some(("PQC UPGRADE", scheme.added, scheme.badge_fg_dark))
+            }
+            (Some(old_lvl), Some(new_lvl)) if new_lvl < old_lvl => {
+                Some(("DOWNGRADE", scheme.error, scheme.badge_fg_light))
+            }
+            _ => Some(("CRYPTO", scheme.warning, scheme.badge_fg_dark)),
+        },
         // Algorithm / protocol / key-state churn is security-relevant.
         "crypto_algorithm"
         | "crypto_protocol_version"
@@ -531,8 +599,22 @@ fn render_component_table(
                 None,
             );
         } else {
-            // Filter is hiding everything
-            widgets::render_no_results_state(frame, area, "Filter", ctx.components.filter.label());
+            // Filter or quick filter is hiding everything — report honestly
+            // which filter(s) are active instead of claiming "Filter = All".
+            let base = ctx.components.filter;
+            let has_quick = ctx.components.security_filter.has_active_filters();
+            let active_label = match (base, has_quick) {
+                (crate::tui::app_states::ComponentFilter::All, true) => {
+                    ctx.components.security_filter.summary()
+                }
+                (_, true) => format!(
+                    "{} + {}",
+                    base.label(),
+                    ctx.components.security_filter.summary()
+                ),
+                (_, false) => base.label().to_string(),
+            };
+            widgets::render_no_results_state(frame, area, "Filter", &active_label);
         }
         return;
     }
@@ -565,11 +647,12 @@ fn render_component_table(
         Style::default().fg(scheme.text_muted)
     };
 
-    let table = Table::new(rows.clone(), widths)
+    let row_count = rows.len();
+    let table = Table::new(rows, widths)
         .header(header)
         .block(
             Block::default()
-                .title(format!(" Components ({}) ", rows.len()))
+                .title(format!(" Components ({row_count}) "))
                 .title_style(table_title_style)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(table_border_color)),
@@ -581,22 +664,20 @@ fn render_component_table(
         )
         .highlight_symbol("▶ ");
 
-    let mut state = TableState::default()
-        .with_offset(ctx.components.scroll_offset)
-        .with_selected(Some(selected_idx));
+    let mut state = TableState::default().with_selected(Some(selected_idx));
 
     frame.render_stateful_widget(table, area, &mut state);
 
     // Render scrollbar
     let scroll_offset = state.offset();
-    if rows.len() > area.height.saturating_sub(3) as usize {
+    if row_count > area.height.saturating_sub(3) as usize {
         widgets::render_scrollbar(
             frame,
             area.inner(Margin {
                 vertical: 1,
                 horizontal: 0,
             }),
-            rows.len(),
+            row_count,
             scroll_offset,
         );
     }
@@ -624,9 +705,13 @@ fn render_diff_detail(
 
     if let Some(comp) = components.get(selected) {
         let change_type = &comp.change_type;
+        // A pairing whose name changed is a rename, as in the reports.
         let (status_text, status_color, status_symbol) = match change_type {
             crate::diff::ChangeType::Added => ("ADDED", colors().added, "+"),
             crate::diff::ChangeType::Removed => ("REMOVED", colors().removed, "-"),
+            crate::diff::ChangeType::Modified if comp.renamed_from.is_some() => {
+                ("RENAMED", colors().modified, "\u{2192}")
+            }
             crate::diff::ChangeType::Modified => ("MODIFIED", colors().modified, "~"),
             crate::diff::ChangeType::Unchanged => ("UNCHANGED", colors().muted, "="),
         };
@@ -658,6 +743,15 @@ fn render_diff_detail(
                 Span::styled(&comp.id, Style::default().fg(colors().text)),
             ]),
         ];
+        if let Some(old_name) = comp.renamed_from.as_deref() {
+            lines.insert(
+                3,
+                Line::from(vec![
+                    Span::styled("Renamed from: ", Style::default().fg(colors().text_muted)),
+                    Span::styled(old_name, Style::default().fg(colors().removed)),
+                ]),
+            );
+        }
         // CBOM/AI-BOM: the CycloneDX type (algorithm/certificate/ml-model/…)
         // identifies what kind of asset this is — surface it instead of
         // leaving it buried inside the ID string (#80).
@@ -816,11 +910,7 @@ fn render_diff_detail(
             && !full_comp.hashes.is_empty()
         {
             for hash in full_comp.hashes.iter().take(2) {
-                let truncated_value = if hash.value.len() > 16 {
-                    format!("{}...", &hash.value[..16])
-                } else {
-                    hash.value.clone()
-                };
+                let truncated_value = crate::tui::shared::shorten_hash(&hash.value, 16, 0);
                 lines.push(Line::from(vec![
                     Span::styled(
                         format!("{}: ", hash.algorithm),
@@ -837,20 +927,51 @@ fn render_diff_detail(
             }
         }
 
-        // ML model / dataset metadata (CycloneDX ML BOM, SPDX 3.0 AI). Resolve from the
-        // new SBOM, falling back to the old one so removed components still display.
-        let ml_comp = full_component.or_else(|| {
-            ctx.old_sbom.as_ref().and_then(|sbom| {
-                sbom.components
-                    .get(&crate::model::CanonicalId::from_format_id(&comp.id))
+        // ML model / dataset / crypto metadata (CycloneDX ML-BOM / CBOM, SPDX 3.0 AI).
+        // Resolve from the new SBOM, falling back to the old one so removed components display.
+        let (detail_comp, detail_sbom) = full_component
+            .zip(ctx.new_sbom)
+            .or_else(|| {
+                ctx.old_sbom.and_then(|sbom| {
+                    sbom.components
+                        .get(&crate::model::CanonicalId::from_format_id(&comp.id))
+                        .map(|c| (c, sbom))
+                })
             })
-        });
-        if let Some(fc) = ml_comp {
+            .unzip();
+        if let Some(fc) = detail_comp {
             lines.extend(crate::tui::shared::components::render_ml_dataset_lines(
-                fc.ml_model.as_ref(),
+                fc.ml_model.as_deref(),
                 fc.dataset.as_ref(),
                 area.width,
             ));
+            if let Some(ref cp) = fc.crypto_properties {
+                use crate::tui::shared::crypto as sc;
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("━━━ ", Style::default().fg(colors().border)),
+                    Span::styled(
+                        format!("Crypto ({})", cp.asset_type),
+                        Style::default().fg(colors().primary).bold(),
+                    ),
+                    Span::styled(" ━━━", Style::default().fg(colors().border)),
+                ]));
+                if let Some(ref algo) = cp.algorithm_properties {
+                    lines.extend(sc::algorithm_detail_lines(&fc.name, algo));
+                }
+                if let Some(sbom) = detail_sbom {
+                    let refs = sc::CryptoRefLookup::new(sbom);
+                    if let Some(ref cert) = cp.certificate_properties {
+                        lines.extend(sc::certificate_detail_lines(cert, &refs));
+                    }
+                    if let Some(ref mat) = cp.related_crypto_material_properties {
+                        lines.extend(sc::key_material_detail_lines(mat, &refs));
+                    }
+                    if let Some(ref proto) = cp.protocol_properties {
+                        lines.extend(sc::protocol_detail_lines(proto, &refs));
+                    }
+                }
+            }
         }
 
         // Match confidence (item 1.5) — show how old/new components were correlated
@@ -972,9 +1093,11 @@ fn render_diff_detail(
                 let scheme = colors();
                 let mut field_line =
                     vec![Span::styled("  • ", Style::default().fg(scheme.text_muted))];
-                let field_color = if let Some((badge, color, badge_fg)) =
-                    field_change_severity(&change.field, change.old_value.is_none())
-                {
+                let field_color = if let Some((badge, color, badge_fg)) = field_change_severity(
+                    &change.field,
+                    change.old_value.as_deref(),
+                    change.new_value.as_deref(),
+                ) {
                     field_line.push(Span::styled(
                         format!(" {badge} "),
                         Style::default().fg(badge_fg).bg(color).bold(),
@@ -999,26 +1122,24 @@ fn render_diff_detail(
                     Improved,
                     Equal,
                 }
-                let ml_direction = change
-                    .field
-                    .strip_prefix("ml_metric:")
-                    .and_then(crate::diff::ml_metric_higher_is_better)
-                    .and_then(|hib| {
-                        let old: f64 = change.old_value.as_deref()?.parse().ok()?;
-                        let new: f64 = change.new_value.as_deref()?.parse().ok()?;
-                        // NaN/inf compare as "not regressed, not equal" and
-                        // would fall through to green "improved".
-                        if !old.is_finite() || !new.is_finite() {
-                            return None;
-                        }
-                        Some(if (hib && new < old) || (!hib && new > old) {
-                            MetricDirection::Regressed
-                        } else if new == old {
-                            MetricDirection::Equal
-                        } else {
-                            MetricDirection::Improved
-                        })
-                    });
+                let ml_direction = change.field.strip_prefix("ml_metric:").and_then(|metric| {
+                    let hib = crate::diff::ml_metric_higher_is_better(metric)?;
+                    // No numbers for NaN and inf: they compare as "not
+                    // regressed, not equal" and would fall through to
+                    // green "improved".
+                    let (old, new) = crate::diff::ml_metric_pair(
+                        metric,
+                        change.old_value.as_deref()?,
+                        change.new_value.as_deref()?,
+                    )?;
+                    Some(if (hib && new < old) || (!hib && new > old) {
+                        MetricDirection::Regressed
+                    } else if new == old {
+                        MetricDirection::Equal
+                    } else {
+                        MetricDirection::Improved
+                    })
+                });
                 let (old_color, new_color, arrow) = match ml_direction {
                     Some(MetricDirection::Regressed) => {
                         (scheme.text_muted, scheme.error, Some(" \u{25bc}"))
@@ -1134,6 +1255,7 @@ fn render_diff_detail(
             lines,
             " Component Details ",
             ctx.components.focus_detail,
+            ctx.components.detail_scroll,
         );
     } else {
         render_empty_detail(frame, area, ctx.components.focus_detail);
@@ -1185,6 +1307,13 @@ fn get_diff_rows(
                     scheme.removed,
                     scheme.badge_fg_light,
                     Style::default().fg(scheme.removed),
+                ),
+                crate::diff::ChangeType::Modified if comp.renamed_from.is_some() => (
+                    " \u{2192} RENAMED  ",
+                    " \u{2192} ",
+                    scheme.modified,
+                    scheme.badge_fg_dark,
+                    Style::default().fg(scheme.modified),
                 ),
                 crate::diff::ChangeType::Modified => (
                     " ~ MODIFIED ",
@@ -1292,16 +1421,47 @@ mod field_badge_tests {
         crate::tui::test_support::pin_theme();
         let scheme = colors();
 
-        let (_, _, fg) = field_change_severity("ml_training_dataset", false)
+        let (_, _, fg) = field_change_severity("ml_training_dataset", Some("imagenet"), None)
             .expect("training-data removal is flagged");
         assert_eq!(fg, scheme.badge_fg_light, "error-background badge");
 
-        let (_, _, fg) =
-            field_change_severity("dataset_sensitivity", true).expect("new PII tag is flagged");
+        let (_, _, fg) = field_change_severity("dataset_sensitivity", None, Some("pii"))
+            .expect("new PII tag is flagged");
         assert_eq!(fg, scheme.badge_fg_dark, "warning-background badge");
 
+        let (label, bg, _) = field_change_severity("crypto_quantum_level", Some("0"), Some("5"))
+            .expect("quantum level upgrade is flagged");
+        assert_eq!(label, "PQC UPGRADE");
+        assert_eq!(bg, scheme.added);
+
+        let (label, bg, _) = field_change_severity("crypto_quantum_level", Some("5"), Some("0"))
+            .expect("quantum level drop is flagged");
+        assert_eq!(label, "DOWNGRADE");
+        assert_eq!(bg, scheme.error);
+
         assert!(
-            field_change_severity("description", false).is_none(),
+            field_change_severity("dataset_sensitivity", None, Some("none")).is_none(),
+            "benign sensitivity label must not badge PII"
+        );
+        assert!(
+            field_change_severity("dataset_sensitivity", None, Some("public")).is_none(),
+            "public sensitivity label must not badge PII"
+        );
+
+        let (label, _, _) = field_change_severity("ml_quantization", Some("fp16"), Some("int4"))
+            .expect("precision drop is flagged");
+        assert_eq!(label, "DOWNGRADE");
+
+        let (label, _, _) = field_change_severity("ml_quantization", Some("int4"), Some("fp16"))
+            .expect("precision increase is flagged as upgrade");
+        assert_eq!(label, "UPGRADE");
+
+        let (label, _, _) = field_change_severity("ml_quantization", Some("custom"), Some("mixed"))
+            .expect("unknown quantization gets neutral badge");
+        assert_eq!(label, "QUANT");
+
+        assert!(
+            field_change_severity("description", Some("a"), Some("b")).is_none(),
             "benign fields render generically"
         );
     }

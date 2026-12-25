@@ -51,11 +51,11 @@ fn elements_checked_follow_the_standards_scope() {
     sbom.add_component(file);
     let mut aes = Component::new("AES-256-GCM".to_string(), "aes-ref".to_string());
     aes.component_type = ComponentType::Cryptographic;
-    aes.crypto_properties = Some(CryptoProperties::new(CryptoAssetType::Algorithm));
+    aes.crypto_properties = Some(Box::new(CryptoProperties::new(CryptoAssetType::Algorithm)));
     sbom.add_component(aes);
     let mut model = Component::new("model".to_string(), "model-ref".to_string());
     model.component_type = ComponentType::MachineLearningModel;
-    model.ml_model = Some(MlModelInfo::default());
+    model.ml_model = Some(Box::new(MlModelInfo::default()));
     sbom.add_component(model);
 
     let checked = |level| checker(level).check(&sbom).elements_checked;
@@ -143,10 +143,8 @@ fn one_gap_in_a_large_sbom_barely_moves_the_score() {
 }
 
 /// The evaluation instant the remediation tests pin the checker to.
-fn remediation_test_clock() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
-        .expect("valid RFC 3339 instant")
-        .with_timezone(&chrono::Utc)
+fn remediation_test_clock() -> jiff::Timestamp {
+    crate::utils::time::parse_rfc3339("2026-10-12T00:00:00Z").expect("valid RFC 3339 instant")
 }
 
 /// An NTIA run over a one-component SBOM of the given format whose
@@ -332,11 +330,7 @@ fn as_of_clock_pins_deadline_checks() {
             .with_version("1.0".to_string())
             .with_purl("pkg:cargo/lib@1.0".to_string()),
     );
-    let ts = |s: &str| {
-        chrono::DateTime::parse_from_rfc3339(s)
-            .unwrap()
-            .with_timezone(&chrono::Utc)
-    };
+    let ts = |s: &str| crate::utils::time::parse_rfc3339(s).unwrap();
 
     // Art. 14: Info before the 2026-09-11 application date, stronger after.
     let art14_severity = |as_of: &str| {

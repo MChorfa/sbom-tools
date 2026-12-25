@@ -37,6 +37,7 @@ mod eo14028;
 mod eu_ai_act;
 mod eucc;
 mod evidence;
+pub(crate) use evidence::has_plausible_nist_hash;
 mod finding;
 mod fsct;
 mod generic;
@@ -60,6 +61,7 @@ pub use catalog::{
 };
 pub use checker::{ClassCheck, ComplianceChecker};
 use context::{ComplianceContext, Findings, NotEvaluated, checker_for};
+pub(crate) use crypto::{AlgorithmStanding, QuantumPosture, tls_version_of};
 use evidence::SbomEvidence;
 pub(crate) use finding::compose_finding_key;
 pub use finding::{

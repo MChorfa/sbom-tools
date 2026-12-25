@@ -16,12 +16,14 @@ use std::cell::RefCell;
 // the filter/sort/expand state hasn't changed.
 thread_local! {
     static GROUPED_ITEMS_CACHE: RefCell<GroupedItemsCache> = const { RefCell::new(GroupedItemsCache {
-        generation: u64::MAX, // Will never match initial state (0)
+        instance_id: 0, // Valid instance IDs start at 1
+        generation: u64::MAX,
         items: Vec::new(),
     }) };
 }
 
 struct GroupedItemsCache {
+    instance_id: u64,
     generation: u64,
     items: Vec<VulnRenderItem>,
 }
@@ -37,6 +39,10 @@ fn has_embedded_vulns(sbom: &crate::model::NormalizedSbom) -> bool {
 /// Structured vulnerability detail for the detail panel.
 struct VulnDetailInfo {
     status: String,
+    /// Where else the SBOM has the vulnerability, when it does: what
+    /// `new_to_sbom: false` says of an introduced one and
+    /// `gone_from_sbom: false` of a resolved one.
+    elsewhere: Option<&'static str>,
     id: String,
     severity: String,
     cvss: Option<f32>,
@@ -107,13 +113,15 @@ pub fn render_vulnerabilities(frame: &mut Frame, area: Rect, ctx: &RenderContext
         AppMode::MultiDiff | AppMode::Timeline | AppMode::Matrix => VulnListData::Empty,
     };
 
-    // Pre-compute grouped render items (cached across frames, only rebuilt when state changes)
+    // Pre-compute grouped render items (cached across frames, keyed per state instance)
     if ctx.vulnerabilities.group_by_component {
+        let instance_id = ctx.vulnerabilities.instance_id;
         let generation = ctx.vulnerabilities.grouped_cache_generation;
         GROUPED_ITEMS_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
-            if cache.generation != generation {
+            if cache.instance_id != instance_id || cache.generation != generation {
                 cache.items = build_grouped_render_items(ctx, &vuln_data);
+                cache.instance_id = instance_id;
                 cache.generation = generation;
             }
         });
@@ -159,12 +167,33 @@ fn render_filter_bar(frame: &mut Frame, area: Rect, ctx: &RenderContext) {
     let mut spans = vec![
         Span::styled("Filter: ", Style::default().fg(colors().text_muted)),
         filter_badge(filter),
+    ];
+    if ctx.vulnerabilities.advanced_filter.kev_only {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " KEV ",
+            Style::default()
+                .fg(colors().badge_fg_light)
+                .bg(colors().critical)
+                .bold(),
+        ));
+    }
+    if ctx.vulnerabilities.advanced_filter.actionable_only {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            " Actionable ",
+            Style::default()
+                .fg(colors().badge_fg_dark)
+                .bg(colors().accent)
+                .bold(),
+        ));
+    }
+    spans.extend(vec![
         Span::raw("  "),
-        Span::styled("[s]", Style::default().fg(colors().accent)),
-        Span::styled(" Sort: ", Style::default().fg(colors().text_muted)),
+        Span::styled("Sort: ", Style::default().fg(colors().text_muted)),
         Span::styled(sort_label, Style::default().fg(colors().accent).bold()),
         Span::raw("  "),
-    ];
+    ]);
 
     // Add stats based on mode
     if ctx.mode == AppMode::Diff
@@ -400,8 +429,16 @@ fn render_vuln_table(
     grouped_items: Option<&[VulnRenderItem]>,
 ) {
     let is_diff = ctx.mode == AppMode::Diff;
+    let compact_cols = is_diff && area.width < 56;
     let header_style = Style::default().fg(colors().accent).bold();
-    let header = if is_diff {
+    let header = if compact_cols {
+        Row::new(vec![
+            Cell::from("St").style(header_style),
+            Cell::from("Sev").style(header_style),
+            Cell::from("ID").style(header_style),
+            Cell::from("Component").style(header_style),
+        ])
+    } else if is_diff {
         Row::new(vec![
             Cell::from("Status").style(header_style),
             Cell::from("Sev").style(header_style),
@@ -438,10 +475,19 @@ fn render_vuln_table(
 
     // Build rows (flat or grouped)
     let rows: Vec<Row> = if let Some(items) = grouped_items {
-        build_grouped_rows(ctx, vuln_data, cached_depths, items, &vex_changed)
+        build_grouped_rows(
+            ctx,
+            vuln_data,
+            cached_depths,
+            items,
+            &vex_changed,
+            compact_cols,
+        )
     } else {
         match vuln_data {
-            VulnListData::Diff(items) => get_diff_vuln_rows(items, &vex_changed),
+            VulnListData::Diff(items) => {
+                get_diff_vuln_rows(items, &vex_changed, &ctx.sla_policy, compact_cols)
+            }
             VulnListData::Empty => vec![],
         }
     };
@@ -498,7 +544,18 @@ fn render_vuln_table(
         return;
     }
 
-    let table = if is_diff {
+    let table = if compact_cols {
+        // Narrow master pane (e.g. 80x24 left 55% = 44 cols): drop CVSS & SLA
+        // (both shown in the detail panel beside it) so CVE IDs and component
+        // names remain legible instead of crushing to "TRN" / "ax".
+        let widths = [
+            Constraint::Length(5),
+            Constraint::Length(3),
+            Constraint::Min(15),
+            Constraint::Min(8),
+        ];
+        Table::new(rows, widths)
+    } else if is_diff {
         let widths = [
             Constraint::Length(12),
             Constraint::Length(3),
@@ -564,52 +621,26 @@ fn build_grouped_render_items(
 
     match vuln_data {
         VulnListData::Diff(diff_items) => {
-            // Group by component name
-            let mut groups: indexmap::IndexMap<String, Vec<(usize, &DiffVulnItem)>> =
-                indexmap::IndexMap::new();
-            for (idx, item) in diff_items.iter().enumerate() {
-                groups
-                    .entry(item.vuln.component_name.clone())
-                    .or_default()
-                    .push((idx, item));
-            }
-
-            // Sort groups by max severity
-            let mut sorted_groups: Vec<_> = groups.into_iter().collect();
-            sorted_groups.sort_by(|a, b| {
-                let max_sev_a =
-                    a.1.iter()
-                        .map(|(_, it)| severity_rank(&it.vuln.severity))
-                        .min()
-                        .unwrap_or(99);
-                let max_sev_b =
-                    b.1.iter()
-                        .map(|(_, it)| severity_rank(&it.vuln.severity))
-                        .min()
-                        .unwrap_or(99);
-                max_sev_a.cmp(&max_sev_b)
-            });
-
-            for (comp_name, vulns) in sorted_groups {
-                let max_sev = vulns
+            // The groups and their order are those the cursor is resolved by
+            for (comp_name, members) in vulnerability_groups(diff_items) {
+                let max_sev = members
                     .iter()
-                    .map(|(_, it)| it.vuln.severity.as_str())
+                    .filter_map(|&idx| diff_items.get(idx))
+                    .map(|item| item.vuln.severity.as_str())
                     .min_by_key(|s| severity_rank(s))
                     .unwrap_or("Unknown")
                     .to_string();
-                let expanded = ctx.vulnerabilities.is_group_expanded(&comp_name);
+                let expanded = ctx.vulnerabilities.is_group_expanded(comp_name);
 
                 items.push(VulnRenderItem::ComponentHeader {
-                    name: comp_name,
-                    vuln_count: vulns.len(),
+                    name: comp_name.to_string(),
+                    vuln_count: members.len(),
                     max_severity: max_sev,
                     expanded,
                 });
 
                 if expanded {
-                    for (idx, _) in &vulns {
-                        items.push(VulnRenderItem::VulnRow(*idx));
-                    }
+                    items.extend(members.into_iter().map(VulnRenderItem::VulnRow));
                 }
             }
         }
@@ -619,6 +650,7 @@ fn build_grouped_render_items(
     items
 }
 
+use crate::tui::app_impl_items::vulnerability_groups;
 use crate::tui::shared::vulnerabilities::severity_rank;
 
 /// Build table rows for grouped mode using pre-computed render items.
@@ -628,6 +660,7 @@ fn build_grouped_rows(
     _cached_depths: &std::collections::HashMap<String, usize>,
     render_items: &[VulnRenderItem],
     vex_changed: &std::collections::HashSet<&str>,
+    compact_cols: bool,
 ) -> Vec<Row<'static>> {
     let scheme = colors();
 
@@ -663,8 +696,9 @@ fn build_grouped_rows(
                     Style::default().fg(scheme.text_muted),
                 ));
 
-                // Diff mode has 6 columns (extra Sev column), view mode has 5
-                let cells: Vec<Cell<'static>> = if ctx.mode == AppMode::Diff {
+                let cells: Vec<Cell<'static>> = if compact_cols {
+                    vec![Cell::from(""), sev_badge, name_cell, count_cell]
+                } else if ctx.mode == AppMode::Diff {
                     vec![
                         Cell::from(""),
                         sev_badge,
@@ -692,6 +726,8 @@ fn build_grouped_rows(
                             row,
                             &scheme,
                             vex_changed.contains(row.vuln.id.as_str()),
+                            &ctx.sla_policy,
+                            compact_cols,
                         )
                     },
                 ),
@@ -706,6 +742,8 @@ fn build_single_diff_row(
     item: &DiffVulnItem<'_>,
     scheme: &crate::tui::theme::ColorScheme,
     vex_changed: bool,
+    policy: &crate::diff::SlaPolicy,
+    compact_cols: bool,
 ) -> Row<'static> {
     use crate::tui::shared::vulnerabilities::{
         render_depth_badge_spans, render_kev_badge_spans, render_vex_badge_spans,
@@ -713,19 +751,19 @@ fn build_single_diff_row(
 
     let (status_label, status_bg, status_fg, row_style) = match item.status {
         DiffVulnStatus::Introduced => (
-            " + NEW ",
+            if compact_cols { " +NEW" } else { " + NEW " },
             scheme.removed,
             scheme.badge_fg_light,
             Style::default().fg(scheme.text),
         ),
         DiffVulnStatus::Resolved => (
-            " - FIXED ",
+            if compact_cols { " -FIX" } else { " - FIXED " },
             scheme.added,
             scheme.badge_fg_dark,
             Style::default().fg(scheme.added),
         ),
         DiffVulnStatus::Persistent => (
-            " = PERSIST ",
+            if compact_cols { " =PER" } else { " = PERSIST " },
             scheme.modified,
             scheme.badge_fg_dark,
             Style::default().fg(scheme.text),
@@ -734,14 +772,17 @@ fn build_single_diff_row(
 
     let vuln = item.vuln;
 
-    // Build ID cell with KEV, DIR/TRN, and VEX badges
+    // Build ID cell: in compact mode keep the CVE ID legible by omitting the
+    // DIR/TRN depth prefix (depth/CVSS/SLA live in the adjacent detail pane).
     let mut id_spans: Vec<Span<'_>> = Vec::new();
     id_spans.extend(render_kev_badge_spans(vuln.is_kev, scheme));
-    id_spans.extend(render_depth_badge_spans(
-        vuln.component_depth.map(|d| d as usize),
-        scheme,
-    ));
-    id_spans.extend(render_vex_badge_spans(vuln.vex_state.as_ref(), scheme));
+    if !compact_cols {
+        id_spans.extend(render_depth_badge_spans(
+            vuln.component_depth.map(|d| d as usize),
+            scheme,
+        ));
+        id_spans.extend(render_vex_badge_spans(vuln.vex_state.as_ref(), scheme));
+    }
     if vex_changed {
         // VEX status transitioned between the two SBOMs (summarized in the
         // filter bar); mark the row so the transition is scannable.
@@ -752,45 +793,52 @@ fn build_single_diff_row(
     }
     id_spans.push(Span::raw(vuln.id.clone()));
 
-    let sla_cell = format_sla_cell(vuln.sla_status(), vuln.days_since_published, scheme);
-
     let bg_tint = if item.status == DiffVulnStatus::Resolved {
         Color::Reset
     } else {
         scheme.severity_bg_tint(&vuln.severity)
     };
 
-    use crate::tui::shared::vulnerabilities::cvss_score_color;
-
     let sev_color = scheme.severity_color(&vuln.severity);
-    let cvss_cell = vuln.cvss_score.map_or_else(
-        || Cell::from("-".to_string()),
-        |s| {
-            Cell::from(Span::styled(
-                format!("{s:.1}"),
-                Style::default().fg(cvss_score_color(s, scheme)).bold(),
-            ))
-        },
-    );
+    let status_cell = Cell::from(Span::styled(
+        status_label,
+        Style::default().fg(status_fg).bg(status_bg).bold(),
+    ));
+    let sev_cell = Cell::from(Span::styled(
+        format!(" {} ", vuln.severity.chars().next().unwrap_or('?')),
+        Style::default()
+            .fg(scheme.severity_badge_fg(&vuln.severity))
+            .bg(sev_color)
+            .bold(),
+    ));
+    let id_cell = Cell::from(Line::from(id_spans));
+    let comp_cell = Cell::from(widgets::truncate_str(&vuln.component_name, 30));
 
-    Row::new(vec![
-        Cell::from(Span::styled(
-            status_label,
-            Style::default().fg(status_fg).bg(status_bg).bold(),
-        )),
-        Cell::from(Span::styled(
-            format!(" {} ", vuln.severity.chars().next().unwrap_or('?')),
-            Style::default()
-                .fg(scheme.severity_badge_fg(&vuln.severity))
-                .bg(sev_color)
-                .bold(),
-        )),
-        Cell::from(Line::from(id_spans)),
-        cvss_cell,
-        sla_cell,
-        Cell::from(widgets::truncate_str(&vuln.component_name, 30)),
-    ])
-    .style(row_style.bg(bg_tint))
+    let cells = if compact_cols {
+        vec![status_cell, sev_cell, id_cell, comp_cell]
+    } else {
+        use crate::tui::shared::vulnerabilities::cvss_score_color;
+        let sla_cell = format_sla_cell(vuln.sla_status(policy), vuln.days_since_published, scheme);
+        let cvss_cell = vuln.cvss_score.map_or_else(
+            || Cell::from("-".to_string()),
+            |s| {
+                Cell::from(Span::styled(
+                    format!("{s:.1}"),
+                    Style::default().fg(cvss_score_color(s, scheme)).bold(),
+                ))
+            },
+        );
+        vec![
+            status_cell,
+            sev_cell,
+            id_cell,
+            cvss_cell,
+            sla_cell,
+            comp_cell,
+        ]
+    };
+
+    Row::new(cells).style(row_style.bg(bg_tint))
 }
 
 fn render_detail_panel(
@@ -818,6 +866,7 @@ fn render_detail_panel(
                 // Show a summary for the component group header
                 Some(VulnDetailInfo {
                     status: "Component Group".to_string(),
+                    elsewhere: None,
                     id: name.clone(),
                     severity: max_severity.clone(),
                     cvss: None,
@@ -961,6 +1010,12 @@ fn render_detail_panel(
                 Span::styled(&info.component, Style::default().fg(scheme.secondary)),
             ]),
         ];
+        if let Some(elsewhere) = info.elsewhere {
+            lines.push(Line::from(Span::styled(
+                elsewhere,
+                Style::default().fg(scheme.text_muted),
+            )));
+        }
 
         // === Section 2: Remediation (actionable fix) ===
         if info.fixed_version.is_some()
@@ -1234,8 +1289,23 @@ fn get_diff_vuln_at(
 ) -> Option<VulnDetailInfo> {
     items.get(index).map(|item| {
         let vuln = item.vuln;
+        // "Introduced" is new to the component, and "resolved" is gone from
+        // it. The line says so when the SBOM as a whole says otherwise: it
+        // had the vulnerability before, or still has it, on another
+        // component. The usual case (new to the SBOM, gone from it) needs
+        // no line.
+        let elsewhere = match (item.status, vuln.new_to_sbom, vuln.gone_from_sbom) {
+            (DiffVulnStatus::Introduced, Some(false), _) => {
+                Some("Already in the old SBOM, on another component")
+            }
+            (DiffVulnStatus::Resolved, _, Some(false)) => {
+                Some("Still in the new SBOM, on another component")
+            }
+            _ => None,
+        };
         VulnDetailInfo {
             status: item.status.label().to_string(),
+            elsewhere,
             id: vuln.id.clone(),
             severity: vuln.severity.clone(),
             cvss: vuln.cvss_score,
@@ -1265,12 +1335,20 @@ fn get_diff_vuln_at(
 fn get_diff_vuln_rows(
     items: &[crate::tui::app::DiffVulnItem<'_>],
     vex_changed: &std::collections::HashSet<&str>,
+    policy: &crate::diff::SlaPolicy,
+    compact_cols: bool,
 ) -> Vec<Row<'static>> {
     let scheme = colors();
     items
         .iter()
         .map(|item| {
-            build_single_diff_row(item, &scheme, vex_changed.contains(item.vuln.id.as_str()))
+            build_single_diff_row(
+                item,
+                &scheme,
+                vex_changed.contains(item.vuln.id.as_str()),
+                policy,
+                compact_cols,
+            )
         })
         .collect()
 }
@@ -1324,29 +1402,18 @@ pub(crate) fn count_grouped_items(app: &App) -> usize {
     match app.mode {
         AppMode::Diff => {
             let items = app.diff_vulnerability_items_from_cache();
-            let mut groups: Vec<(String, usize)> = Vec::new();
-            let mut group_map: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-
-            for item in &items {
-                let name = &item.vuln.component_name;
-                if let Some(&group_idx) = group_map.get(name) {
-                    groups[group_idx].1 += 1;
-                } else {
-                    let group_idx = groups.len();
-                    group_map.insert(name.clone(), group_idx);
-                    groups.push((name.clone(), 1));
-                }
-            }
-
-            let mut count = 0;
-            for (comp_name, vuln_count) in &groups {
-                count += 1; // header
-                if app.vulnerabilities_state().is_group_expanded(comp_name) {
-                    count += vuln_count;
-                }
-            }
-            count
+            let state = app.vulnerabilities_state();
+            vulnerability_groups(&items)
+                .iter()
+                .map(|(comp_name, members)| {
+                    // header, and the vulnerabilities of an open group
+                    1 + if state.is_group_expanded(comp_name) {
+                        members.len()
+                    } else {
+                        0
+                    }
+                })
+                .sum()
         }
         _ => 0,
     }

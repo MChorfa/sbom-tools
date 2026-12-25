@@ -1,11 +1,14 @@
 //! Core SBOM and Component data structures.
 
+use super::merge::UnsettledMerge;
 use super::{
-    CanonicalId, ComponentExtensions, ComponentIdentifiers, ComponentType, CryptoProperties,
-    DependencyScope, DependencyType, DocumentMetadata, DuplicateComponent, Ecosystem,
-    ExternalReference, FormatExtensions, Hash, LicenseInfo, Organization, RekeyIndex, VexStatus,
-    VulnerabilityRef,
+    CanonicalId, ComparedField, ComponentExtensions, ComponentIdentifiers, ComponentType,
+    CryptoProperties, DependencyScope, DependencyType, DocumentMetadata, DuplicateComponent,
+    Ecosystem, ExternalReference, FormatExtensions, Hash, LicenseInfo, Organization, RekeyIndex,
+    VexStatus, VulnerabilityRef,
 };
+use crate::utils::time::TimestampExt as _;
+use crate::utils::time::WholeDays as _;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
@@ -68,6 +71,12 @@ pub struct NormalizedSbom {
     /// deserialized SBOM.
     #[serde(skip)]
     pub(crate) rekeyed: RekeyIndex,
+    /// The components a repeat was merged into with
+    /// [`Self::add_component_deferred`], whose value lists are not sorted
+    /// yet; [`Self::settle_duplicates`] empties it. Always empty outside a
+    /// parser.
+    #[serde(skip)]
+    pub(crate) unsettled: IndexMap<CanonicalId, UnsettledMerge>,
 }
 
 impl NormalizedSbom {
@@ -85,6 +94,7 @@ impl NormalizedSbom {
             duplicate_components: IndexMap::new(),
             collision_count: 0,
             rekeyed: RekeyIndex::default(),
+            unsettled: IndexMap::new(),
         }
     }
 
@@ -140,7 +150,31 @@ impl NormalizedSbom {
     /// [`Self::claim_canonical_id`] gives it an id of its own first, and
     /// gives a later entry of it that same id, so the two merge here.
     pub fn add_component(&mut self, component: Component) -> bool {
+        let merged = self.add_component_deferred(component);
+        self.settle_duplicates();
+        merged
+    }
+
+    /// [`Self::add_component`] for a parser, which adds every component of
+    /// a document and reads none of their value lists meanwhile: a repeat
+    /// is merged without sorting the lists (see
+    /// [`Component::merge_duplicate_deferred`]), and one
+    /// [`Self::settle_duplicates`] after the last component sorts them.
+    /// The result is the one [`Self::add_component`] gives; the time is in
+    /// proportion to the entries, where sorting at every repeat took the
+    /// square of their number.
+    pub(crate) fn add_component_deferred(&mut self, component: Component) -> bool {
         let id = component.canonical_id.clone();
+        if self.unsettled.contains_key(&id)
+            && self
+                .components
+                .get(&id)
+                .is_some_and(|existing| !existing.is_same_component(&component))
+        {
+            // The component under this id is about to be replaced: what it
+            // owes is settled first, so that nothing is owed by the new one.
+            self.settle_duplicate(&id);
+        }
         let Some(existing) = self.components.get_mut(&id) else {
             if let Some((shared, base, suffix)) = self.rekeyed_from(&component) {
                 self.rekeyed
@@ -157,7 +191,8 @@ impl NormalizedSbom {
         }
         let first_format_id = existing.identifiers.format_id.clone();
         let format_id = component.identifiers.format_id.clone();
-        let conflicts = existing.merge_duplicate(component);
+        let owed = self.unsettled.entry(id.clone()).or_default();
+        let conflicts = existing.merge_duplicate_deferred(component, owed);
         // The merge can teach a re-keyed component its name or version.
         self.rekeyed.refresh(&id, existing);
         self.duplicate_components
@@ -165,6 +200,31 @@ impl NormalizedSbom {
             .or_insert_with(|| DuplicateComponent::first_entry(id, first_format_id))
             .count_entry(format_id, conflicts);
         true
+    }
+
+    /// Finish the merges [`Self::add_component_deferred`] began: the value
+    /// lists of every merged component sorted, each value once, its content
+    /// hash computed, and the format ids of its record in order.
+    pub(crate) fn settle_duplicates(&mut self) {
+        for (id, owed) in std::mem::take(&mut self.unsettled) {
+            self.settle(&id, owed);
+        }
+    }
+
+    /// [`Self::settle_duplicates`] for one component.
+    fn settle_duplicate(&mut self, id: &CanonicalId) {
+        if let Some(owed) = self.unsettled.shift_remove(id) {
+            self.settle(id, owed);
+        }
+    }
+
+    fn settle(&mut self, id: &CanonicalId, owed: UnsettledMerge) {
+        if let Some(component) = self.components.get_mut(id) {
+            component.settle_merge(owed);
+        }
+        if let Some(record) = self.duplicate_components.get_mut(id) {
+            record.settle();
+        }
     }
 
     /// Whether `component`, about to be inserted, was re-keyed by
@@ -307,8 +367,28 @@ impl NormalizedSbom {
         self.edges.iter().filter(|e| &e.to == id).collect()
     }
 
-    /// Calculate and update the content hash
+    /// Compute every content hash again from what the SBOM holds now: each
+    /// component's, then the document's.
+    ///
+    /// A component's hash is computed when a reader converts it. What is put
+    /// on the component afterwards is not in that hash: the licences,
+    /// vulnerabilities and scopes a document states apart from its
+    /// components, and everything enrichment adds. Code that does so calls
+    /// this when it is done, because the diff does not compare a component
+    /// whose hash did not change, nor two documents with one hash.
+    pub fn refresh_content_hashes(&mut self) {
+        for component in self.components.values_mut() {
+            component.calculate_content_hash();
+        }
+        self.calculate_content_hash();
+    }
+
+    /// Calculate and update the content hash of the document, from the
+    /// hashes its components have (see [`Self::refresh_content_hashes`])
     pub fn calculate_content_hash(&mut self) {
+        // A parser settles its merges when its last component is in; this
+        // is for one that did not, since the hash is over settled content.
+        self.settle_duplicates();
         let mut hasher_input = Vec::new();
 
         // Hash document metadata
@@ -642,7 +722,7 @@ pub struct StalenessInfo {
     /// Staleness classification
     pub level: StalenessLevel,
     /// Last publish/release date
-    pub last_published: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_published: Option<jiff::Timestamp>,
     /// Whether explicitly deprecated by maintainer
     pub is_deprecated: bool,
     /// Whether repository/package is archived
@@ -672,8 +752,10 @@ impl StalenessInfo {
 
     /// Create from last published date
     #[must_use]
-    pub fn from_date(last_published: chrono::DateTime<chrono::Utc>) -> Self {
-        let days = (chrono::Utc::now() - last_published).num_days().max(0) as u32;
+    pub fn from_date(last_published: jiff::Timestamp) -> Self {
+        let days = (jiff::Timestamp::now() - last_published)
+            .whole_days()
+            .max(0) as u32;
         let level = StalenessLevel::from_days(days);
         Self {
             level,
@@ -763,15 +845,15 @@ pub struct EolInfo {
     /// Matched release cycle (e.g., "3.11")
     pub cycle: String,
     /// EOL date if known
-    pub eol_date: Option<chrono::NaiveDate>,
+    pub eol_date: Option<jiff::civil::Date>,
     /// Active support end date
-    pub support_end_date: Option<chrono::NaiveDate>,
+    pub support_end_date: Option<jiff::civil::Date>,
     /// Whether this is an LTS release
     pub is_lts: bool,
     /// Latest patch version in this cycle
     pub latest_in_cycle: Option<String>,
     /// Latest release date in this cycle
-    pub latest_release_date: Option<chrono::NaiveDate>,
+    pub latest_release_date: Option<jiff::civil::Date>,
     /// Days until EOL (negative = past EOL)
     pub days_until_eol: Option<i64>,
 }
@@ -814,7 +896,9 @@ pub struct Component {
     pub vulnerabilities: Vec<VulnerabilityRef>,
     /// VEX status
     pub vex_status: Option<VexStatus>,
-    /// Content hash for quick comparison
+    /// Content hash for quick comparison: `0` until it is computed
+    /// ([`Component::calculate_content_hash`]), which a reader does and
+    /// [`Component::new`] does not
     pub content_hash: u64,
     /// Format-specific extensions
     pub extensions: ComponentExtensions,
@@ -839,13 +923,17 @@ pub struct Component {
     pub staleness: Option<StalenessInfo>,
     /// End-of-life information (populated by enrichment)
     pub eol: Option<EolInfo>,
-    /// ML model metadata (populated for MachineLearningModel components)
-    pub ml_model: Option<crate::model::MlModelInfo>,
+    /// ML model metadata (populated for MachineLearningModel components).
+    /// Behind a pointer: few components have it (see
+    /// [`Component::with_ml_model`]).
+    pub ml_model: Option<Box<crate::model::MlModelInfo>>,
     /// Dataset metadata (populated for Data components)
     pub dataset: Option<crate::model::DatasetInfo>,
-    /// Cryptographic properties (CycloneDX 1.6+ cryptoProperties)
+    /// Cryptographic properties (CycloneDX 1.6+ cryptoProperties). Behind
+    /// a pointer: few components have them (see
+    /// [`Component::with_crypto_properties`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crypto_properties: Option<CryptoProperties>,
+    pub crypto_properties: Option<Box<CryptoProperties>>,
     /// Whether the product needs the component at runtime: the CycloneDX
     /// component `scope` (`required`, `optional`, `excluded`). SPDX states
     /// it on the relationships instead, so an SPDX component is `Excluded`
@@ -1009,7 +1097,14 @@ impl Component {
     /// Attach ML model metadata (CycloneDX modelCard)
     #[must_use]
     pub fn with_ml_model(mut self, ml_model: crate::model::MlModelInfo) -> Self {
-        self.ml_model = Some(ml_model);
+        self.ml_model = Some(Box::new(ml_model));
+        self
+    }
+
+    /// Set the cryptographic properties
+    #[must_use]
+    pub fn with_crypto_properties(mut self, crypto_properties: CryptoProperties) -> Self {
+        self.crypto_properties = Some(Box::new(crypto_properties));
         self
     }
 
@@ -1067,84 +1162,68 @@ impl Component {
         }
     }
 
-    fn extend_with_ml_model(
+    /// A nested record as the content hash covers it: all of it.
+    ///
+    /// The record is serialized, so the hash has no list of fields to keep
+    /// in step with the record: a field added to it later is covered. The
+    /// hash used to take a chosen few fields of each record, and a change to
+    /// any other (the use cases of a model, the mode of an algorithm, the
+    /// issuer of a certificate) left the component "unchanged".
+    fn extend_with_record<T: serde::Serialize + std::fmt::Debug>(
         hasher_input: &mut Vec<u8>,
-        ml_model: &Option<crate::model::MlModelInfo>,
+        record: &T,
     ) {
-        if let Some(ml_model) = ml_model {
-            Self::extend_with_optional_str(hasher_input, &ml_model.approach);
-            Self::extend_with_optional_str(hasher_input, &ml_model.architecture_family);
-            Self::extend_with_optional_str(hasher_input, &ml_model.architecture_name);
-            Self::extend_with_optional_str(hasher_input, &ml_model.task);
-            Self::extend_with_optional_str(hasher_input, &ml_model.quantization);
-            Self::extend_with_optional_str(hasher_input, &ml_model.limitations);
-            Self::extend_with_optional_str(hasher_input, &ml_model.model_card_url);
-            Self::extend_with_optional_f64(hasher_input, ml_model.energy_kwh_training);
-
-            // Count-prefix each list: entries of both lists are three
-            // optional strings, so without framing a training dataset and a
-            // performance metric with the same payload are byte-identical
-            // and the two lists collide.
-            hasher_input.extend((ml_model.training_datasets.len() as u64).to_le_bytes());
-            for dataset in &ml_model.training_datasets {
-                Self::extend_with_optional_str(hasher_input, &dataset.reference);
-                Self::extend_with_optional_str(hasher_input, &dataset.name);
-                Self::extend_with_optional_str(hasher_input, &dataset.purl);
-            }
-            hasher_input.extend((ml_model.performance_metrics.len() as u64).to_le_bytes());
-            for metric in &ml_model.performance_metrics {
-                Self::extend_with_optional_str(hasher_input, &metric.metric_type);
-                Self::extend_with_optional_str(hasher_input, &metric.value);
-                Self::extend_with_optional_str(hasher_input, &metric.slice);
-            }
+        hasher_input.push(1);
+        let start = hasher_input.len();
+        if serde_json::to_writer(&mut *hasher_input, record).is_err() {
+            // No record of the model fails to serialize; if one ever does,
+            // its `Debug` form names every field too.
+            hasher_input.truncate(start);
+            hasher_input.extend(format!("{record:?}").into_bytes());
         }
     }
 
-    fn extend_with_dataset(
+    pub(super) fn extend_with_ml_model(
+        hasher_input: &mut Vec<u8>,
+        ml_model: Option<&crate::model::MlModelInfo>,
+    ) {
+        let Some(ml_model) = ml_model else {
+            return;
+        };
+        // Canonicalize set-semantics lists so reordering them never causes a
+        // spurious hash miss against set-based diffing, and hash the float via
+        // canonical bits (0.0 == -0.0, all NaNs equal).
+        let mut normalized = ml_model.clone();
+        let energy = normalized.energy_kwh_training.take();
+        normalized.training_datasets.sort_by(|a, b| {
+            (&a.reference, &a.name, &a.purl).cmp(&(&b.reference, &b.name, &b.purl))
+        });
+        normalized.use_cases.sort();
+        normalized.data_preprocessing.sort();
+        Self::extend_with_record(hasher_input, &normalized);
+        Self::extend_with_optional_f64(hasher_input, energy);
+    }
+
+    pub(super) fn extend_with_dataset(
         hasher_input: &mut Vec<u8>,
         dataset: &Option<crate::model::DatasetInfo>,
     ) {
         if let Some(dataset) = dataset {
-            Self::extend_with_optional_str(hasher_input, &dataset.dataset_type);
-            Self::extend_with_string_list(hasher_input, &dataset.sensitivity_classifications);
-            Self::extend_with_string_list(hasher_input, &dataset.governance_owners);
+            let mut normalized = dataset.clone();
+            normalized.sensitivity_classifications.sort();
+            normalized.governance_owners.sort();
+            normalized.preprocessing.sort();
+            normalized.anonymization.sort();
+            Self::extend_with_record(hasher_input, &normalized);
         }
     }
-    /// Calculate and update content hash.
-    ///
-    /// Every field is tagged and length-prefixed (see `extend_tagged`) so a
-    /// value moving between fields always changes the hash. Coverage matters:
-    /// the diff's modified-component gate and the incremental cache key both
-    /// trust this hash, so any semantic field left out produces silently
-    /// empty or stale diffs (vulnerability severity and VEX status were
-    /// previously invisible here).
-    pub fn calculate_content_hash(&mut self) {
-        let mut hasher_input = Vec::new();
 
-        Self::extend_tagged(&mut hasher_input, 1, self.name.as_bytes());
-        hasher_input.push(2);
-        Self::extend_with_optional_str(&mut hasher_input, &self.version);
-        hasher_input.push(3);
-        Self::extend_with_optional_str(&mut hasher_input, &self.identifiers.purl);
-        if let Some(ecosystem) = &self.ecosystem {
-            Self::extend_tagged(&mut hasher_input, 4, ecosystem.to_string().as_bytes());
-        }
-        if let Some(group) = &self.group {
-            // Group/namespace is a fuzzy-matcher scoring input; leaving it
-            // out lets a group-only change slip past the identical-SBOM
-            // short-circuit and the incremental cache key.
-            Self::extend_tagged(&mut hasher_input, 15, group.as_bytes());
-        }
-        for license in &self.licenses.declared {
-            Self::extend_tagged(&mut hasher_input, 5, license.expression.as_bytes());
-        }
-        if let Some(supplier) = &self.supplier {
-            Self::extend_tagged(&mut hasher_input, 6, supplier.name.as_bytes());
-        }
-        for hash in &self.hashes {
-            Self::extend_tagged(&mut hasher_input, 7, hash.value.as_bytes());
-        }
-        for vuln in &self.vulnerabilities {
+    /// The vulnerabilities, as the content hash covers them.
+    pub(super) fn extend_with_vulnerabilities(
+        hasher_input: &mut Vec<u8>,
+        vulnerabilities: &[VulnerabilityRef],
+    ) {
+        for vuln in vulnerabilities {
             // Cover every VulnerabilityRef field that VulnerabilityDetail
             // serializes: a field change invisible here short-circuits
             // DiffEngine::diff as "identical" and collides incremental cache
@@ -1184,83 +1263,114 @@ impl Component {
                     )
                 }),
             );
-            Self::extend_tagged(&mut hasher_input, 8, &vuln_buf);
-        }
-        if let Some(vex) = &self.vex_status {
-            Self::extend_tagged(&mut hasher_input, 9, format!("{vex:?}").as_bytes());
-        }
-        if self.is_external {
-            hasher_input.push(10);
-        }
-        if let Some(vr) = &self.version_range {
-            Self::extend_tagged(&mut hasher_input, 11, vr.as_bytes());
-        }
-        let mut ml_buf = Vec::new();
-        Self::extend_with_ml_model(&mut ml_buf, &self.ml_model);
-        if !ml_buf.is_empty() {
-            Self::extend_tagged(&mut hasher_input, 12, &ml_buf);
-        }
-        let mut dataset_buf = Vec::new();
-        Self::extend_with_dataset(&mut dataset_buf, &self.dataset);
-        if !dataset_buf.is_empty() {
-            Self::extend_tagged(&mut hasher_input, 13, &dataset_buf);
-        }
-
-        // Crypto properties: include fields that affect security semantics
-        if let Some(cp) = &self.crypto_properties {
-            let mut crypto_buf = Vec::new();
-            Self::extend_with_optional_str(&mut crypto_buf, &Some(cp.asset_type.to_string()));
-            Self::extend_with_optional_str(&mut crypto_buf, &cp.oid);
-            let (family, level, classical) =
-                cp.algorithm_properties
-                    .as_ref()
-                    .map_or((None, None, None), |a| {
-                        (
-                            a.algorithm_family.clone(),
-                            a.nist_quantum_security_level,
-                            a.classical_security_level,
-                        )
-                    });
-            Self::extend_with_optional_str(&mut crypto_buf, &family);
-            match level {
-                Some(level) => {
-                    crypto_buf.push(1);
-                    crypto_buf.push(level);
-                }
-                None => crypto_buf.push(0),
+            // Aliases are serialized by VulnerabilityDetail too. Hashed only
+            // when present, behind a marker byte, so a record without
+            // aliases keeps the hash it had before the field existed.
+            if !vuln.aliases.is_empty() {
+                vuln_buf.push(0xA1);
+                Self::extend_with_string_list(&mut vuln_buf, &vuln.aliases);
             }
-            // classical_security_level drives the crypto-downgrade detector;
-            // protocol version drives TLS-version change reporting — both
-            // must be hash-visible or those diffs are gated away.
-            match classical {
-                Some(bits) => {
-                    crypto_buf.push(1);
-                    crypto_buf.extend(bits.to_le_bytes());
-                }
-                None => crypto_buf.push(0),
-            }
-            Self::extend_with_optional_str(
-                &mut crypto_buf,
-                &cp.protocol_properties
-                    .as_ref()
-                    .and_then(|p| p.version.clone()),
-            );
-            Self::extend_with_optional_str(
-                &mut crypto_buf,
-                &cp.related_crypto_material_properties
-                    .as_ref()
-                    .and_then(|m| m.state.as_ref().map(std::string::ToString::to_string)),
-            );
-            Self::extend_with_optional_str(
-                &mut crypto_buf,
-                &cp.certificate_properties
-                    .as_ref()
-                    .and_then(|c| c.not_valid_after.as_ref().map(|e| e.to_rfc3339())),
-            );
-            Self::extend_tagged(&mut hasher_input, 14, &crypto_buf);
+            Self::extend_tagged(hasher_input, 8, &vuln_buf);
         }
+    }
 
+    /// The cryptographic properties, as the content hash covers them: every
+    /// field of the record and of the records in it.
+    pub(super) fn extend_with_crypto(
+        hasher_input: &mut Vec<u8>,
+        crypto_properties: Option<&CryptoProperties>,
+    ) {
+        if let Some(crypto_properties) = crypto_properties {
+            Self::extend_with_record(hasher_input, crypto_properties);
+        }
+    }
+
+    /// Whether the content hashes say that this component and `other` have
+    /// the same content.
+    ///
+    /// A hash of `0` was never computed and says nothing: two components
+    /// built with [`Component::new`] both have it, whatever they hold. The
+    /// answer is then `false`, and the caller compares the fields.
+    #[must_use]
+    pub const fn has_same_content_hash(&self, other: &Self) -> bool {
+        self.content_hash != 0 && self.content_hash == other.content_hash
+    }
+
+    /// Calculate and update content hash.
+    ///
+    /// The hash covers the fields of [`ComparedField`], which is also the
+    /// list the component differ reports changes from: a component whose hash
+    /// changed has a change to show, and a change the differ can show changes
+    /// the hash. The diff's modified-component gate and the incremental cache
+    /// key both trust this hash.
+    ///
+    /// Each field is tagged and length-prefixed (see `extend_tagged`), so a
+    /// value moving between fields always changes the hash.
+    pub fn calculate_content_hash(&mut self) {
+        let mut hasher_input = Vec::new();
+        let mut value = Vec::new();
+        for &field in ComparedField::ALL {
+            value.clear();
+            self.write_fingerprint(field, &mut value);
+            Self::extend_tagged(&mut hasher_input, field as u8, &value);
+        }
         self.content_hash = xxh3_64(&hasher_input);
+    }
+
+    /// The name with its namespace in front, as one `/`-separated path:
+    /// `org.apache.commons/commons-lang3`, `github.com/gin-gonic/gin`,
+    /// `@babel/core`.
+    ///
+    /// Producers disagree on where the namespace of a package goes: in the
+    /// `group` beside the name, in the name itself
+    /// (`org.apache.commons:commons-lang3`), or in the PURL alone. This is
+    /// the one form all three come to, so that two components can be
+    /// compared by it.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        let name = self.name.replace(':', "/");
+        let namespace = self
+            .group
+            .as_deref()
+            .filter(|group| !group.is_empty())
+            .map(|group| group.replace(':', "/"))
+            .or_else(|| self.namespace_from_purl());
+        let Some(namespace) = namespace else {
+            return name;
+        };
+        // The name may have the namespace in front already.
+        let prefixed = name.len() > namespace.len()
+            && name.is_char_boundary(namespace.len())
+            && name[..namespace.len()].eq_ignore_ascii_case(&namespace)
+            && name[namespace.len()..].starts_with('/');
+        if prefixed || name.eq_ignore_ascii_case(&namespace) {
+            name
+        } else {
+            format!("{namespace}/{name}")
+        }
+    }
+
+    /// The namespace of the PURL, in the ecosystems where it is part of the
+    /// package's name. Elsewhere it is something else: the distribution of
+    /// a Debian package, say.
+    fn namespace_from_purl(&self) -> Option<String> {
+        matches!(
+            self.ecosystem,
+            Some(
+                Ecosystem::Maven
+                    | Ecosystem::Golang
+                    | Ecosystem::Npm
+                    | Ecosystem::Composer
+                    | Ecosystem::HuggingFace
+            )
+        )
+        .then(|| {
+            self.identifiers
+                .purl
+                .as_deref()
+                .and_then(super::purl_namespace)
+        })
+        .flatten()
     }
 
     /// Check if this is an OSS (open source) component
@@ -1328,36 +1438,109 @@ impl DependencyEdge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document's components are held inline in the model's map, so the
+    /// size of this struct times the component count is the floor of what
+    /// an SBOM costs in memory. Few components have crypto properties or
+    /// model metadata: those are behind a pointer, and a component without
+    /// them does not pay for them. (With both inline the struct was 2,720
+    /// bytes, 272 MB for a hundred thousand components.)
+    #[test]
+    fn a_component_does_not_hold_the_rare_blocks_inline() {
+        let size = std::mem::size_of::<Component>();
+        assert!(
+            size <= 1500,
+            "a component is {size} bytes: a large field was added inline"
+        );
+    }
     use crate::model::MlModelInfo;
+
+    /// The namespace of a package in the group, in the name, or in the PURL
+    /// alone comes to one qualified name.
+    #[test]
+    fn the_qualified_name_puts_the_namespace_in_front() {
+        let component = |name: &str, group: Option<&str>, purl: Option<&str>| {
+            let mut component = Component::new(name.to_string(), name.to_string());
+            component.group = group.map(ToString::to_string);
+            if let Some(purl) = purl {
+                component = component.with_purl(purl.to_string());
+            }
+            component.qualified_name()
+        };
+        let lang3 = "pkg:maven/org.apache.commons/commons-lang3@3.12.0";
+        for spelling in [
+            component("commons-lang3", Some("org.apache.commons"), None),
+            component("org.apache.commons:commons-lang3", None, None),
+            component("commons-lang3", None, Some(lang3)),
+            component("org.apache.commons:commons-lang3", None, Some(lang3)),
+            component("commons-lang3", Some("org.apache.commons"), Some(lang3)),
+        ] {
+            assert_eq!(spelling, "org.apache.commons/commons-lang3");
+        }
+
+        let gin = "pkg:golang/github.com/gin-gonic/gin@v1.9.1";
+        for spelling in [
+            component("github.com/gin-gonic/gin", None, Some(gin)),
+            component("gin", Some("github.com/gin-gonic"), None),
+            component("gin", None, Some(gin)),
+        ] {
+            assert_eq!(spelling, "github.com/gin-gonic/gin");
+        }
+
+        assert_eq!(
+            component("core", None, Some("pkg:npm/%40babel/core@7.24.0")),
+            "@babel/core"
+        );
+        assert_eq!(
+            component("@babel/core", None, Some("pkg:npm/%40babel/core@7.24.0")),
+            "@babel/core"
+        );
+
+        // No namespace, or one that is not part of the name.
+        assert_eq!(
+            component("lodash", None, Some("pkg:npm/lodash@4.17.21")),
+            "lodash"
+        );
+        assert_eq!(
+            component("curl", None, Some("pkg:deb/debian/curl@8.5.0")),
+            "curl",
+            "the distribution is not part of a Debian package's name"
+        );
+        // A name that only begins like the namespace is not prefixed by it.
+        assert_eq!(
+            component("org.apache.commonsense", Some("org.apache.commons"), None),
+            "org.apache.commons/org.apache.commonsense"
+        );
+    }
 
     #[test]
     fn test_content_hash_normalizes_ml_energy_zero_and_nan() {
         let mut positive_zero = Component::new("model".to_string(), "model@1".to_string());
-        positive_zero.ml_model = Some(MlModelInfo {
+        positive_zero.ml_model = Some(Box::new(MlModelInfo {
             energy_kwh_training: Some(0.0),
             ..MlModelInfo::default()
-        });
+        }));
         positive_zero.calculate_content_hash();
 
         let mut negative_zero = Component::new("model".to_string(), "model@1".to_string());
-        negative_zero.ml_model = Some(MlModelInfo {
+        negative_zero.ml_model = Some(Box::new(MlModelInfo {
             energy_kwh_training: Some(-0.0),
             ..MlModelInfo::default()
-        });
+        }));
         negative_zero.calculate_content_hash();
 
         let mut nan_a = Component::new("model".to_string(), "model@1".to_string());
-        nan_a.ml_model = Some(MlModelInfo {
+        nan_a.ml_model = Some(Box::new(MlModelInfo {
             energy_kwh_training: Some(f64::NAN),
             ..MlModelInfo::default()
-        });
+        }));
         nan_a.calculate_content_hash();
 
         let mut nan_b = Component::new("model".to_string(), "model@1".to_string());
-        nan_b.ml_model = Some(MlModelInfo {
+        nan_b.ml_model = Some(Box::new(MlModelInfo {
             energy_kwh_training: Some(f64::from_bits(CANONICAL_NAN_BITS + 1)),
             ..MlModelInfo::default()
-        });
+        }));
         nan_b.calculate_content_hash();
 
         assert_eq!(positive_zero.content_hash, negative_zero.content_hash);
@@ -1405,5 +1588,61 @@ mod tests {
             .with_version("1.0.0".to_string())
             .with_purl("pkg:npm/beta".to_string());
         assert_eq!(sbom.claim_canonical_id(&mut dup), id1);
+    }
+
+    #[test]
+    fn ml_and_dataset_set_order_does_not_change_content_hash() {
+        use crate::model::{DatasetInfo, DatasetRef, MlModelInfo};
+
+        let make_model = |datasets: Vec<DatasetRef>, use_cases: Vec<&str>| {
+            let mut c = Component::new("llm".to_string(), "llm-1".to_string());
+            c.ml_model = Some(Box::new(MlModelInfo {
+                training_datasets: datasets,
+                use_cases: use_cases.into_iter().map(String::from).collect(),
+                ..Default::default()
+            }));
+            c.calculate_content_hash();
+            c.content_hash
+        };
+        let ds_a = DatasetRef {
+            reference: Some("ds-a".to_string()),
+            name: Some("Alpha".to_string()),
+            purl: None,
+        };
+        let ds_b = DatasetRef {
+            reference: Some("ds-b".to_string()),
+            name: Some("Beta".to_string()),
+            purl: None,
+        };
+        assert_eq!(
+            make_model(vec![ds_a.clone(), ds_b.clone()], vec!["chat", "code"]),
+            make_model(vec![ds_b, ds_a], vec!["code", "chat"]),
+            "reordering ML set fields must keep content_hash identical"
+        );
+
+        let make_ds = |sens: Vec<&str>, owners: Vec<&str>| {
+            let mut c = Component::new("corpus".to_string(), "ds-1".to_string());
+            c.dataset = Some(DatasetInfo {
+                sensitivity_classifications: sens.into_iter().map(String::from).collect(),
+                governance_owners: owners.into_iter().map(String::from).collect(),
+                ..Default::default()
+            });
+            c.calculate_content_hash();
+            c.content_hash
+        };
+        assert_eq!(
+            make_ds(vec!["pii", "financial"], vec!["Alice", "Bob"]),
+            make_ds(vec!["financial", "pii"], vec!["Bob", "Alice"]),
+            "reordering dataset set fields must keep content_hash identical"
+        );
+    }
+
+    #[test]
+    fn huggingface_purl_namespace_feeds_qualified_name() {
+        let with_purl = Component::new("Llama-3.2-1B".to_string(), "m1".to_string())
+            .with_purl("pkg:huggingface/meta-llama/Llama-3.2-1B@main".to_string());
+        let with_slash = Component::new("meta-llama/Llama-3.2-1B".to_string(), "m2".to_string());
+        assert_eq!(with_purl.qualified_name(), "meta-llama/Llama-3.2-1B");
+        assert_eq!(with_purl.qualified_name(), with_slash.qualified_name());
     }
 }

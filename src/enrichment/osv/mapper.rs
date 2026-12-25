@@ -5,12 +5,13 @@ use crate::model::{
     CvssScore, CvssVersion, Remediation, RemediationType, Severity, VulnerabilityRef,
     VulnerabilitySource,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Map an OSV vulnerability to our internal `VulnerabilityRef`.
 pub fn map_osv_to_vulnerability_ref(osv: &OsvVulnerability) -> VulnerabilityRef {
-    VulnerabilityRef {
+    let mut vuln = VulnerabilityRef {
         id: osv.id.clone(),
+        aliases: Vec::new(),
         source: VulnerabilitySource::Osv,
         severity: extract_severity(&osv.severity)
             .or_else(|| extract_database_severity(osv.database_specific.as_ref())),
@@ -26,7 +27,37 @@ pub fn map_osv_to_vulnerability_ref(osv: &OsvVulnerability) -> VulnerabilityRef 
         epss_score: None, // Will be enriched by EPSS client
         epss_percentile: None,
         vex_status: None,
+    };
+    // OSV files an advisory under its own id (often GHSA) and lists the CVE
+    // as an alias. KEV and EPSS are keyed by CVE, and VEX statements usually
+    // name the CVE, so the aliases are what those lookups match on.
+    for alias in &osv.aliases {
+        vuln.add_alias(alias);
     }
+    rate_malicious_package(&mut vuln);
+    vuln
+}
+
+/// Rate a malicious-package advisory that states no severity as critical.
+///
+/// Applied to freshly mapped records and to records read back from the
+/// cache, so that an entry cached by an older version is rated too.
+pub(super) fn rate_malicious_package(vuln: &mut VulnerabilityRef) {
+    if vuln.severity.is_none() && is_malicious_package_advisory(&vuln.id) {
+        vuln.severity = Some(Severity::Critical);
+    }
+}
+
+/// Whether `id` is an advisory of the OpenSSF Malicious Packages feed: the
+/// package itself is malware, as opposed to having a flaw.
+///
+/// The feed states no severity, and an advisory without one ranks below
+/// `low`: every `--severity` filter removed it, and with it the one finding
+/// that should stop a build. Such an advisory is rated critical unless the
+/// record says otherwise.
+fn is_malicious_package_advisory(id: &str) -> bool {
+    id.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("MAL-"))
 }
 
 /// Extract severity from OSV severity array.
@@ -271,13 +302,11 @@ fn extract_cwes(database_specific: Option<&serde_json::Value>) -> Vec<String> {
     cwes
 }
 
-/// Parse a datetime string to `DateTime`<Utc>.
-fn parse_datetime(dt_str: Option<&String>) -> Option<DateTime<Utc>> {
+/// Parse an RFC 3339 datetime string to a `Timestamp`.
+fn parse_datetime(dt_str: Option<&String>) -> Option<Timestamp> {
     dt_str.map(String::as_str).and_then(|s| {
         // OSV uses RFC 3339 format
-        DateTime::parse_from_rfc3339(s)
-            .map(|dt| dt.with_timezone(&Utc))
-            .ok()
+        crate::utils::time::parse_rfc3339(s).ok()
     })
 }
 
@@ -383,5 +412,55 @@ mod tests {
         let osv: OsvVulnerability = serde_json::from_str(json).unwrap();
         let vuln = map_osv_to_vulnerability_ref(&osv);
         assert_eq!(vuln.severity, None);
+    }
+
+    /// A malicious-package advisory (`MAL-…`, the OpenSSF Malicious Packages
+    /// feed) carries no severity: the format has none for "this package is
+    /// malware". As an unknown severity it ranked below `low`, so any
+    /// `--severity` filter removed it and `--fail-on-vuln` passed with a
+    /// known-malicious package added.
+    #[test]
+    fn a_malicious_package_advisory_is_critical() {
+        let json = r#"{
+            "id": "MAL-2025-18479",
+            "summary": "Malicious code in discord.dll (npm)",
+            "details": "The package discord.dll was found to contain malicious code."
+        }"#;
+        let osv: OsvVulnerability = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            map_osv_to_vulnerability_ref(&osv).severity,
+            Some(Severity::Critical)
+        );
+
+        // A severity the record does state is kept.
+        let rated = r#"{
+            "id": "MAL-2025-00001",
+            "database_specific": {"severity": "HIGH"}
+        }"#;
+        let osv: OsvVulnerability = serde_json::from_str(rated).unwrap();
+        assert_eq!(
+            map_osv_to_vulnerability_ref(&osv).severity,
+            Some(Severity::High)
+        );
+
+        // Any other advisory without a severity stays without one.
+        let unrated = r#"{"id": "GO-2024-0001"}"#;
+        let osv: OsvVulnerability = serde_json::from_str(unrated).unwrap();
+        assert_eq!(map_osv_to_vulnerability_ref(&osv).severity, None);
+    }
+
+    /// OSV lists the same vulnerability's ids in other databases as
+    /// `aliases`. They are how a GHSA advisory is matched against KEV, EPSS
+    /// and a VEX statement written for the CVE.
+    #[test]
+    fn aliases_are_carried_without_repeating_the_id() {
+        let json = r#"{
+            "id": "GHSA-jf85-cpcp-j695",
+            "aliases": ["CVE-2019-10744", "ghsa-jf85-cpcp-j695", "", "CVE-2019-10744"]
+        }"#;
+        let osv: OsvVulnerability = serde_json::from_str(json).unwrap();
+        let vuln = map_osv_to_vulnerability_ref(&osv);
+        assert_eq!(vuln.id, "GHSA-jf85-cpcp-j695");
+        assert_eq!(vuln.aliases, ["CVE-2019-10744"]);
     }
 }

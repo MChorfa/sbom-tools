@@ -158,16 +158,15 @@ pub struct DataContext {
     pub(crate) diff_result: Option<DiffResult>,
     pub(crate) old_sbom: Option<NormalizedSbom>,
     pub(crate) new_sbom: Option<NormalizedSbom>,
-    pub(crate) sbom: Option<NormalizedSbom>,
     pub(crate) multi_diff_result: Option<MultiDiffResult>,
     pub(crate) timeline_result: Option<TimelineResult>,
     pub(crate) matrix_result: Option<MatrixResult>,
     pub(crate) old_sbom_index: Option<NormalizedSbomIndex>,
     pub(crate) new_sbom_index: Option<NormalizedSbomIndex>,
-    pub(crate) sbom_index: Option<NormalizedSbomIndex>,
     pub(crate) old_quality: Option<QualityReport>,
     pub(crate) new_quality: Option<QualityReport>,
-    pub(crate) quality_report: Option<QualityReport>,
+    pub(crate) old_crypto_metrics: Option<crate::quality::CryptographyMetrics>,
+    pub(crate) new_crypto_metrics: Option<crate::quality::CryptographyMetrics>,
     pub(crate) old_cra_compliance: Option<ComplianceResult>,
     pub(crate) new_cra_compliance: Option<ComplianceResult>,
     pub(crate) old_compliance_results: Option<Vec<ComplianceResult>>,
@@ -221,6 +220,10 @@ pub struct App {
     pub(crate) compliance_state: crate::tui::app_states::PolicyComplianceState,
     /// Optional export filename template (from `--export-template` CLI arg).
     pub(crate) export_template: Option<String>,
+    /// The days a remediation deadline allows by severity (the
+    /// `output.sla_days` config block): the vulnerabilities tab and the
+    /// exports date the SLA with them, as the reports do.
+    pub(crate) sla_policy: crate::diff::SlaPolicy,
     // ========================================================================
     // ViewState implementations
     // ========================================================================
@@ -307,15 +310,44 @@ impl App {
         self.overlays.toggle_legend();
     }
 
-    /// Close all overlays
-    pub const fn close_overlays(&mut self) {
+    /// Close all global overlays and any tab-local modal on the active tab.
+    pub fn close_overlays(&mut self) {
         self.overlays.close_all();
+        if self.mode == AppMode::Diff {
+            match self.active_tab {
+                TabKind::Components => {
+                    self.components_view.quick_filter_picker_open = false;
+                }
+                TabKind::Compliance => {
+                    self.compliance_view.inner_mut().show_detail = false;
+                }
+                TabKind::SideBySide => {
+                    self.sidebyside_view.inner_mut().close_detail_modal();
+                }
+                _ => {}
+            }
+        }
     }
 
-    /// Check if any overlay is open
+    /// Whether the active diff tab currently has a local modal open.
     #[must_use]
-    pub const fn has_overlay(&self) -> bool {
-        self.overlays.has_active()
+    pub fn active_tab_has_modal(&self) -> bool {
+        use super::traits::ViewState;
+        if self.mode != AppMode::Diff {
+            return false;
+        }
+        match self.active_tab {
+            TabKind::Components => self.components_view.has_modal(),
+            TabKind::Compliance => self.compliance_view.has_modal(),
+            TabKind::SideBySide => self.sidebyside_view.has_modal(),
+            _ => false,
+        }
+    }
+
+    /// Check if any global overlay or active tab-local modal is open
+    #[must_use]
+    pub fn has_overlay(&self) -> bool {
+        self.overlays.has_active() || self.active_tab_has_modal()
     }
 
     /// Toggle threshold tuning overlay
@@ -428,6 +460,7 @@ impl App {
                 let config = ReportConfig {
                     old_cra_compliance: self.data.old_cra_compliance.clone(),
                     new_cra_compliance: self.data.new_cra_compliance.clone(),
+                    sla: self.sla_policy,
                     ..ReportConfig::with_types(vec![report_type])
                 };
                 if let (Some(diff_result), Some(old_sbom), Some(new_sbom)) = (
@@ -614,14 +647,13 @@ impl App {
             return;
         };
 
-        // Find the SBOM to check (prefer new_sbom in diff mode, sbom in the
-        // other modes) together with its compliance run, mirroring
+        // In diff mode check new_sbom with its compliance run, mirroring
         // `ensure_compliance_results` so the policy widget renders the same
-        // verdict as the compliance tab (the other modes carry no run).
+        // verdict as the compliance tab.
         let default_run = crate::quality::ComplianceRunConfig::default();
         let (sbom, compliance) = match self.mode {
             AppMode::Diff => (self.data.new_sbom.as_ref(), &self.data.new_compliance_run),
-            _ => (self.data.sbom.as_ref(), &default_run),
+            _ => (None, &default_run),
         };
         let Some(sbom) = sbom else {
             self.set_status_message("No SBOM loaded to check");
@@ -900,8 +932,12 @@ impl App {
         // 1. Graph cache for dependencies (was inline in render_dependencies)
         super::views::update_graph_cache(self.dependencies_view.inner_mut(), &self.data, self.mode);
 
-        // 2. Compliance results (was inline in render_diff_compliance)
-        self.ensure_compliance_results();
+        // 2. Compliance results (lazy: evaluate all standards only when the
+        //    Compliance tab is active; export/yank/key handlers also call
+        //    `ensure_compliance_results()` on demand).
+        if self.active_tab == TabKind::Compliance {
+            self.ensure_compliance_results();
+        }
 
         // 3. Vulnerability cache (was inline in render_vulnerabilities)
         if self.mode == AppMode::Diff {
@@ -943,30 +979,42 @@ impl App {
         self.prepare_license_totals();
 
         // 9. Side-by-side row model + panel totals (was inline in render_sidebyside).
-        // Build the aligned-rows / unified-entries lists and grouped panel counts
-        // into owned locals BEFORE taking a &mut on the side-by-side state, so the
-        // immutable `self.data.diff_result` borrow does not overlap the &mut borrow.
+        // The rows come from the diff, which does not change while the app
+        // runs, and the aligned ones from the change-type filter too. They
+        // are built when they are missing or the filter is another one: a
+        // frame is prepared for every key and every tick, whichever tab is
+        // shown, and building them is in proportion to the diff.
         if self.mode == AppMode::Diff {
             let filter = self.side_by_side_state().filter.clone();
-            let (aligned, unified, grouped_left, grouped_right) =
-                self.data.diff_result.as_ref().map_or_else(
-                    || (Vec::new(), Vec::new(), 0, 0),
-                    |result| {
-                        let grouped_left =
-                            result.components.removed.len() + result.components.modified.len();
-                        let grouped_right =
-                            result.components.added.len() + result.components.modified.len();
-                        (
-                            crate::tui::views::build_aligned_rows(result, &filter),
-                            crate::tui::views::build_unified_entries(result),
-                            grouped_left,
-                            grouped_right,
-                        )
-                    },
-                );
+            let aligned_stale =
+                self.side_by_side_state().aligned_rows_filter.as_ref() != Some(&filter);
+            let unified_missing = !self.side_by_side_state().unified_entries_built;
+            // Built into owned locals BEFORE taking a &mut on the
+            // side-by-side state, so the immutable `self.data.diff_result`
+            // borrow does not overlap the &mut borrow.
+            let result = self.data.diff_result.as_ref();
+            let aligned = aligned_stale.then(|| {
+                result.map_or_else(Vec::new, |result| {
+                    crate::tui::views::build_aligned_rows(result, &filter)
+                })
+            });
+            let unified = unified_missing
+                .then(|| result.map_or_else(Vec::new, crate::tui::views::build_unified_entries));
+            let (grouped_left, grouped_right) = result.map_or((0, 0), |result| {
+                (
+                    result.components.removed.len() + result.components.modified.len(),
+                    result.components.added.len() + result.components.modified.len(),
+                )
+            });
             let st = self.side_by_side_state_mut();
-            st.aligned_rows = aligned;
-            st.unified_entries = unified;
+            if let Some(aligned) = aligned {
+                st.aligned_rows = aligned;
+                st.aligned_rows_filter = Some(filter);
+            }
+            if let Some(unified) = unified {
+                st.unified_entries = unified;
+                st.unified_entries_built = true;
+            }
             st.set_totals(grouped_left, grouped_right);
             st.recompute_row_model();
         }

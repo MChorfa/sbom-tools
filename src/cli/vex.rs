@@ -5,11 +5,24 @@
 //! - `vex status` — Show VEX coverage summary
 //! - `vex filter` — Filter vulnerabilities by VEX state
 
+use super::gates;
+use super::query::truncate;
 use crate::config::VexConfig;
 use crate::model::{NormalizedSbom, VexState};
 use crate::pipeline::{OutputTarget, exit_codes, write_output};
 use crate::reports::escape::sanitize_line;
+use crate::reports::{ReportFormat, to_json_with_tool};
 use anyhow::Result;
+use std::borrow::Cow;
+
+/// The formats `vex apply`, `vex status` and `vex filter` render. `summary`
+/// and `table` are the same text.
+pub const VEX_OUTPUT_FORMATS: &[ReportFormat] = &[
+    ReportFormat::Auto,
+    ReportFormat::Json,
+    ReportFormat::Summary,
+    ReportFormat::Table,
+];
 
 /// VEX action to perform.
 #[derive(Debug, Clone)]
@@ -35,87 +48,49 @@ pub enum VexExportFormat {
 /// Run the vex subcommand.
 #[allow(clippy::needless_pass_by_value)]
 pub fn run_vex(config: VexConfig, action: VexAction) -> Result<i32> {
+    // Every format was taken, and any but `json` ignored: `vex apply -o
+    // sarif` printed plain JSON. An export has the format of its action.
+    let command = match action {
+        VexAction::Apply => Some("vex apply"),
+        VexAction::Status => Some("vex status"),
+        VexAction::Filter => Some("vex filter"),
+        VexAction::Export(_) => None,
+    };
+    if let Some(command) = command {
+        super::ensure_output_format_supported(command, config.output_format, VEX_OUTPUT_FORMATS)?;
+    }
+
     let quiet = config.quiet;
+    #[cfg_attr(not(feature = "enrichment"), allow(unused_mut))]
     let mut parsed = crate::pipeline::parse_sbom_with_context(&config.sbom_path, quiet)?;
 
-    // Apply enrichment if configured
-    #[cfg(feature = "enrichment")]
-    {
-        if config.enrichment.enabled {
-            let osv_config = crate::pipeline::build_enrichment_config(&config.enrichment);
-            crate::pipeline::enrich_sbom(parsed.sbom_mut(), &osv_config, quiet);
-        }
-        if config.enrichment.enable_eol {
-            let eol_config = crate::enrichment::EolClientConfig {
-                cache_dir: config
-                    .enrichment
-                    .cache_dir
-                    .clone()
-                    .unwrap_or_else(crate::pipeline::dirs::eol_cache_dir),
-                cache_ttl: std::time::Duration::from_secs(config.enrichment.cache_ttl_hours * 3600),
-                bypass_cache: config.enrichment.bypass_cache,
-                timeout: std::time::Duration::from_secs(config.enrichment.timeout_secs),
-                ..Default::default()
-            };
-            crate::pipeline::enrich_eol(parsed.sbom_mut(), &eol_config, quiet);
-        }
-    }
+    // Every source the configuration asks for, the way every command
+    // enriches. The VEX documents of this command are `config.vex_paths`,
+    // read below, where one that cannot be read stops the run.
+    let sources = crate::config::EnrichmentConfig {
+        vex_paths: Vec::new(),
+        ..config.enrichment.clone()
+    };
+    let enrichment = crate::pipeline::enrich_sbom_full(parsed.sbom_mut(), &sources, quiet);
+    super::warn_enrichment_unavailable(&enrichment);
+    // A source that failed has said why on stderr.
+    require_vuln_data_for_verdict(&config, &action, enrichment.osv_missing(&sources))?;
 
     // Apply external VEX documents. A missing or malformed --vex document is
     // a hard error (exit 3): silently continuing would let CI believe the VEX
     // statements were applied when they were not.
     #[cfg(feature = "enrichment")]
     if !config.vex_paths.is_empty() {
-        if !quiet {
-            eprintln!(
-                "Enriching SBOM with VEX data from {} document(s)...",
-                config.vex_paths.len()
-            );
-        }
-        let mut enricher = crate::enrichment::VexEnricher::from_files(&config.vex_paths)
-            .map_err(|e| anyhow::anyhow!("failed to load VEX documents: {e}"))?;
-        let stats = enricher.enrich_sbom(parsed.sbom_mut());
-        if !quiet {
-            eprintln!(
-                "VEX enrichment: {} documents, {} statements, {} vulns matched, {} components",
-                stats.documents_loaded,
-                stats.statements_parsed,
-                stats.vulns_matched,
-                stats.components_with_vex,
-            );
-        }
+        crate::pipeline::apply_vex(parsed.sbom_mut(), &config.vex_paths, quiet)?;
     }
-
-    // This flow calls the step-level enrichers directly (not
-    // enrich_sbom_full), so refresh content hashes here too: enrichment
-    // mutates vulnerability/VEX content after parse-time hashes were
-    // computed, and Component.content_hash is a serialized field.
-    #[cfg(feature = "enrichment")]
-    if config.enrichment.enabled || config.enrichment.enable_eol || !config.vex_paths.is_empty() {
-        let sbom = parsed.sbom_mut();
-        for comp in sbom.components.values_mut() {
-            comp.calculate_content_hash();
-        }
-        sbom.calculate_content_hash();
-    }
-
+    // --vex must not silently no-op: CI would believe the VEX documents
+    // were applied. Hard error instead.
     #[cfg(not(feature = "enrichment"))]
-    {
-        // --vex must not silently no-op: CI would believe the VEX documents
-        // were applied. Hard error instead.
-        if !config.vex_paths.is_empty() {
-            anyhow::bail!(
-                "--vex requires the 'enrichment' feature, which is not enabled in this build. \
-                 Rebuild with: cargo build --features enrichment"
-            );
-        }
-        // Warn if other enrichment was requested but the feature is not enabled
-        if config.enrichment.enabled || config.enrichment.enable_eol {
-            eprintln!(
-                "Warning: enrichment requested but the 'enrichment' feature is not enabled. \
-                 Rebuild with: cargo build --features enrichment"
-            );
-        }
+    if !config.vex_paths.is_empty() {
+        anyhow::bail!(
+            "--vex requires the 'enrichment' feature, which is not enabled in this build. \
+             Rebuild with: cargo build --features enrichment"
+        );
     }
 
     match action {
@@ -124,6 +99,32 @@ pub fn run_vex(config: VexConfig, action: VexAction) -> Result<i32> {
         VexAction::Filter => run_vex_filter(parsed.sbom(), &config),
         VexAction::Export(format) => run_vex_export(parsed.sbom(), &config, format),
     }
+}
+
+/// Stop a `status` or `filter` run whose `--actionable-only` verdict cannot
+/// be judged.
+///
+/// The verdict is "no actionable vulnerability" (exit 0) or "some" (exit 1).
+/// With `--enrich-vulns`, the list it is read from is what OSV adds. When
+/// OSV could not be queried, or a lookup failed, the list is short and the
+/// verdict would be "none" for an SBOM nobody looked up. That is an
+/// operational error (exit 3), as it is for `diff --fail-on-vuln`. Without
+/// the verdict the failed enrichment stays a warning.
+fn require_vuln_data_for_verdict(
+    config: &VexConfig,
+    action: &VexAction,
+    osv_missing: bool,
+) -> Result<()> {
+    let has_verdict =
+        config.actionable_only && matches!(action, VexAction::Status | VexAction::Filter);
+    if has_verdict && osv_missing {
+        anyhow::bail!(
+            "--actionable-only requires vulnerability data: --enrich-vulns was requested but \
+             OSV data is missing or incomplete (see the warning above for the cause; if running \
+             offline, pre-populate the cache first)"
+        );
+    }
+    Ok(())
 }
 
 /// Emit a CSAF v2.0 (or future) advisory document derived from the SBOM's
@@ -145,18 +146,85 @@ fn run_vex_export(
     Ok(exit_codes::SUCCESS)
 }
 
-/// Apply VEX documents and output the enriched SBOM vulnerability data as JSON.
+/// Apply VEX documents and output the enriched SBOM vulnerability data.
 ///
 /// `--state` and `--actionable-only` restrict the emitted vulnerability list
 /// (AND-composed); they do not affect the exit code here — `apply` is a
 /// transformation, gating belongs to `filter`/`status`.
 fn run_vex_apply(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
     let vulns = collect_all_vulns(sbom);
-    let filtered = filter_entries(&vulns, config)?;
-    let output = serde_json::to_string_pretty(&filtered)?;
-    let target = OutputTarget::from_option(config.output_file.clone());
-    write_output(&output, &target, false)?;
+    write_list(&filter_entries(&vulns, config)?, config)?;
     Ok(exit_codes::SUCCESS)
+}
+
+/// Write the vulnerabilities `apply` and `filter` list: as JSON, unless a
+/// table was asked for.
+fn write_list(vulns: &[&VulnEntry], config: &VexConfig) -> Result<()> {
+    let output = match config.output_format {
+        ReportFormat::Summary | ReportFormat::Table => list_text(vulns),
+        _ => serde_json::to_string_pretty(vulns)?,
+    };
+    let target = OutputTarget::from_option(config.output_file.clone());
+    write_output(&output, &target, false)
+}
+
+/// The vulnerabilities for a person: a line for each, and their count.
+fn list_text(vulns: &[&VulnEntry]) -> String {
+    const HEADINGS: [&str; 6] = [
+        "VULNERABILITY",
+        "SEVERITY",
+        "COMPONENT",
+        "VERSION",
+        "VEX STATE",
+        "JUSTIFICATION",
+    ];
+    /// The widest a column gets. An ID is what a reader looks up, so it is
+    /// never cut, and the last column needs no width.
+    const WIDEST: [usize; 6] = [usize::MAX, 10, 40, 20, 20, usize::MAX];
+
+    let count = gates::plural(vulns.len(), "vulnerability", "vulnerabilities");
+    if vulns.is_empty() {
+        return count;
+    }
+    // SBOM text is sanitized before it is measured: a line break or a
+    // leading `:` must not let a component name start an output line.
+    let rows: Vec<[Cow<'_, str>; 6]> = vulns
+        .iter()
+        .map(|v| {
+            [
+                sanitize_line(&v.id),
+                sanitize_line(&v.severity),
+                sanitize_line(&v.component_name),
+                sanitize_line(v.version.as_deref().unwrap_or("")),
+                v.vex_state
+                    .as_ref()
+                    .map_or(Cow::Borrowed("none"), |state| state.to_string().into()),
+                sanitize_line(v.vex_justification.as_deref().unwrap_or("")),
+            ]
+        })
+        .collect();
+    let widths: [usize; 6] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .chain([HEADINGS[column].len()])
+            .max()
+            .unwrap_or_default()
+            .min(WIDEST[column])
+    });
+    let line = |cells: [&str; 6]| {
+        let cells: Vec<String> = cells
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{:<width$}", truncate(cell, width)))
+            .collect();
+        format!("{}\n", cells.join("  ").trim_end())
+    };
+    let mut out = line(HEADINGS);
+    for row in &rows {
+        out.push_str(&line(std::array::from_fn(|column| row[column].as_ref())));
+    }
+    out.push_str(&format!("\n{count}\n"));
+    out
 }
 
 /// Show VEX coverage summary.
@@ -181,11 +249,7 @@ fn run_vex_status(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
         if let Some(ref state) = v.vex_state {
             *by_state.entry(state.to_string()).or_insert(0) += 1;
         }
-        // Consistent with VulnerabilityDetail::is_vex_actionable — excludes NotAffected/Fixed
-        if !matches!(
-            v.vex_state,
-            Some(VexState::NotAffected) | Some(VexState::Fixed)
-        ) {
+        if is_actionable(v) {
             actionable += 1;
         }
     }
@@ -198,8 +262,8 @@ fn run_vex_status(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
 
     let output_target = OutputTarget::from_option(config.output_file.clone());
 
-    let use_json = matches!(config.output_format, crate::reports::ReportFormat::Json)
-        || (matches!(config.output_format, crate::reports::ReportFormat::Auto)
+    let use_json = matches!(config.output_format, ReportFormat::Json)
+        || (matches!(config.output_format, ReportFormat::Auto)
             && matches!(output_target, OutputTarget::File(_)));
 
     if use_json {
@@ -221,8 +285,7 @@ fn run_vex_status(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
                 }))
                 .collect::<Vec<_>>(),
         });
-        let output = serde_json::to_string_pretty(&summary)?;
-        write_output(&output, &output_target, false)?;
+        write_output(&to_json_with_tool(&summary)?, &output_target, false)?;
     } else {
         // Table output — rendered into a buffer so `-O <file>` writes the
         // table to the file instead of losing it to stdout.
@@ -265,12 +328,39 @@ fn run_vex_status(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
         write_output(out.trim_end(), &output_target, config.quiet)?;
     }
 
-    // Exit code 1 if actionable-only mode and actionable vulns exist
-    if config.actionable_only && actionable > 0 {
-        return Ok(exit_codes::CHANGES_DETECTED);
-    }
+    Ok(actionable_verdict(
+        config,
+        vulns.iter().filter(|v| is_actionable(v)),
+    ))
+}
 
-    Ok(exit_codes::SUCCESS)
+/// The exit code of `status` and `filter`: 1 under `--actionable-only` when
+/// there are `actionable` vulnerabilities, with the reason on stderr.
+fn actionable_verdict<'a>(
+    config: &VexConfig,
+    actionable: impl Iterator<Item = &'a VulnEntry>,
+) -> i32 {
+    let actionable: Vec<_> = actionable.collect();
+    if !config.actionable_only || actionable.is_empty() {
+        return exit_codes::SUCCESS;
+    }
+    gates::say(
+        "VEX gate",
+        &format!(
+            "{}{}",
+            gates::plural(
+                actionable.len(),
+                "actionable vulnerability",
+                "actionable vulnerabilities"
+            ),
+            gates::named(actionable.iter().map(|v| gates::finding(
+                &v.id,
+                &v.component_name,
+                v.version.as_deref()
+            )))
+        ),
+    );
+    exit_codes::CHANGES_DETECTED
 }
 
 /// Filter vulnerabilities by VEX state.
@@ -280,10 +370,7 @@ fn run_vex_status(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
 fn run_vex_filter(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
     let vulns = collect_all_vulns(sbom);
     let filtered = filter_entries(&vulns, config)?;
-
-    let output = serde_json::to_string_pretty(&filtered)?;
-    let target = OutputTarget::from_option(config.output_file.clone());
-    write_output(&output, &target, false)?;
+    write_list(&filtered, config)?;
 
     if !config.quiet {
         eprintln!(
@@ -293,12 +380,8 @@ fn run_vex_filter(sbom: &NormalizedSbom, config: &VexConfig) -> Result<i32> {
         );
     }
 
-    // Exit code 1 if actionable-only and any remain
-    if config.actionable_only && !filtered.is_empty() {
-        return Ok(exit_codes::CHANGES_DETECTED);
-    }
-
-    Ok(exit_codes::SUCCESS)
+    // Under --actionable-only, what remains is actionable
+    Ok(actionable_verdict(config, filtered.into_iter()))
 }
 
 // ============================================================================
@@ -356,7 +439,9 @@ fn collect_all_vulns(sbom: &NormalizedSbom) -> Vec<VulnEntry> {
     let mut entries = Vec::new();
     for comp in sbom.components.values() {
         for vuln in &comp.vulnerabilities {
-            let vex_source = vuln.vex_status.as_ref().or(comp.vex_status.as_ref());
+            // The vulnerability's own statement only: one analysed
+            // vulnerability does not cover the others on its component.
+            let vex_source = vuln.vex_status.as_ref();
             entries.push(VulnEntry {
                 id: vuln.id.clone(),
                 severity: vuln

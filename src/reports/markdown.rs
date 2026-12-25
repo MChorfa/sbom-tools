@@ -4,7 +4,7 @@ use super::escape::{
     escape_markdown_inline, escape_markdown_list, escape_markdown_table, escape_md_opt,
 };
 use super::{ReportConfig, ReportError, ReportFormat, ReportGenerator, ReportType};
-use crate::diff::{DiffResult, SlaStatus, VulnerabilityDetail};
+use crate::diff::{DiffResult, SlaPolicy, SlaStatus, VulnerabilityDetail};
 use crate::model::NormalizedSbom;
 use crate::quality::{ComplianceResult, ViolationSeverity};
 use std::fmt::Write;
@@ -62,7 +62,7 @@ impl ReportGenerator for MarkdownReporter {
         writeln!(
             md,
             "**Date:** {}\n",
-            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+            jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S UTC")
         )?;
 
         // Table of contents
@@ -74,6 +74,9 @@ impl ReportGenerator for MarkdownReporter {
             }
             if config.includes(ReportType::Components) {
                 writeln!(md, "- [Component Changes](#component-changes)")?;
+            }
+            if !result.ml_regressions.is_empty() {
+                writeln!(md, "- [ML Metric Regressions](#ml-metric-regressions)")?;
             }
             if config.includes(ReportType::Dependencies) {
                 writeln!(md, "- [Dependency Changes](#dependency-changes)")?;
@@ -97,6 +100,12 @@ impl ReportGenerator for MarkdownReporter {
                 .is_some_and(|s| s.total_changes > 0)
             {
                 writeln!(md, "- [Graph Changes](#graph-changes)")?;
+            }
+            if !result.crypto_regressions.is_empty() {
+                writeln!(
+                    md,
+                    "- [Cryptographic Downgrades](#cryptographic-downgrades)"
+                )?;
             }
             writeln!(md, "- [CRA Compliance](#cra-compliance)")?;
             writeln!(md)?;
@@ -143,6 +152,15 @@ impl ReportGenerator for MarkdownReporter {
             "| Components Modified | {} |",
             result.summary.components_modified
         )?;
+        // Part of the modified count; listed only when there is one, so a
+        // report without renames reads as before.
+        if result.summary.components_renamed > 0 {
+            writeln!(
+                md,
+                "| Components Renamed | {} |",
+                result.summary.components_renamed
+            )?;
+        }
         writeln!(
             md,
             "| Vulnerabilities Introduced | {} |",
@@ -217,16 +235,47 @@ impl ReportGenerator for MarkdownReporter {
                     let changes: Vec<String> =
                         if comp.change_type == crate::diff::ChangeType::Unchanged {
                             vec!["_unchanged_".to_string()]
+                        } else if config.include_field_changes {
+                            comp.field_changes
+                                .iter()
+                                .map(|c| {
+                                    let field = escape_markdown_table(&c.field);
+                                    match (c.old_value.as_deref(), c.new_value.as_deref()) {
+                                        (Some(o), Some(n)) if o.len() <= 32 && n.len() <= 32 => {
+                                            format!(
+                                                "{field} ({} → {})",
+                                                escape_markdown_table(o),
+                                                escape_markdown_table(n)
+                                            )
+                                        }
+                                        (None, Some(n)) if n.len() <= 32 => {
+                                            format!("{field} (+{})", escape_markdown_table(n))
+                                        }
+                                        (Some(o), None) if o.len() <= 32 => {
+                                            format!("{field} (-{})", escape_markdown_table(o))
+                                        }
+                                        _ => field,
+                                    }
+                                })
+                                .collect()
                         } else {
                             comp.field_changes
                                 .iter()
                                 .map(|c| escape_markdown_table(&c.field))
                                 .collect()
                         };
+                    let name = match comp.renamed_from.as_deref() {
+                        Some(old_name) => format!(
+                            "{} → {}",
+                            escape_markdown_table(old_name),
+                            escape_markdown_table(&comp.name)
+                        ),
+                        None => escape_markdown_table(&comp.name).to_string(),
+                    };
                     writeln!(
                         md,
                         "| {} | {} | {} | {} |",
-                        escape_markdown_table(&comp.name),
+                        name,
                         escape_md_opt(comp.old_version.as_deref()),
                         escape_md_opt(comp.new_version.as_deref()),
                         changes.join(", ")
@@ -234,6 +283,24 @@ impl ReportGenerator for MarkdownReporter {
                 }
                 writeln!(md)?;
             }
+        }
+
+        // ML metric regressions section
+        if !result.ml_regressions.is_empty() {
+            writeln!(md, "## ML Metric Regressions\n")?;
+            writeln!(md, "| Component | Metric | Previous | New |")?;
+            writeln!(md, "|-----------|--------|----------|-----|")?;
+            for reg in &result.ml_regressions {
+                writeln!(
+                    md,
+                    "| {} | {} | {} | {} |",
+                    escape_markdown_table(&reg.component),
+                    escape_markdown_table(&reg.metric),
+                    reg.previous_value,
+                    reg.new_value
+                )?;
+            }
+            writeln!(md)?;
         }
 
         // Dependency changes section
@@ -358,7 +425,7 @@ impl ReportGenerator for MarkdownReporter {
                         Some(_) => "Transitive",
                         None => "-",
                     };
-                    let sla_display = format_sla_display(vuln);
+                    let sla_display = format_sla_display(vuln, &config.sla);
                     let vex_display = format_vex_display(vuln.vex_state.as_ref());
                     let kev_display = if vuln.is_kev { "⚠ KEV" } else { "-" };
                     let epss_display = format_epss_display(vuln.epss_score);
@@ -393,7 +460,7 @@ impl ReportGenerator for MarkdownReporter {
                         Some(_) => "Transitive",
                         None => "-",
                     };
-                    let sla_display = format_sla_display(vuln);
+                    let sla_display = format_sla_display(vuln, &config.sla);
                     let vex_display = format_vex_display(vuln.vex_state.as_ref());
                     writeln!(
                         md,
@@ -423,8 +490,19 @@ impl ReportGenerator for MarkdownReporter {
                     vex_summary.coverage_pct, vex_summary.with_vex, vex_summary.total_vulns
                 )?;
                 writeln!(md, "| Actionable | {} |", vex_summary.actionable)?;
-                for (state, count) in &vex_summary.by_state {
-                    writeln!(md, "| {state} | {count} |")?;
+                // A row per state that occurs, most pressing first, as the
+                // TUI lists them. The counts sit in a hash map, whose own
+                // order differs from run to run.
+                use crate::model::VexState;
+                for state in [
+                    VexState::Affected,
+                    VexState::UnderInvestigation,
+                    VexState::NotAffected,
+                    VexState::Fixed,
+                ] {
+                    if let Some(count) = vex_summary.by_state.get(&state) {
+                        writeln!(md, "| {state} | {count} |")?;
+                    }
                 }
                 writeln!(md)?;
             }
@@ -463,50 +541,10 @@ impl ReportGenerator for MarkdownReporter {
                 writeln!(md, "| Impact | Type | Component | Details |")?;
                 writeln!(md, "|--------|------|-----------|---------|")?;
                 for change in &result.graph_changes {
-                    let impact = change.impact.as_str().to_uppercase();
-                    let (change_type, details) = match &change.change {
-                        crate::diff::DependencyChangeType::DependencyAdded {
-                            dependency_name,
-                            ..
-                        } => ("Added", format!("+ {dependency_name}")),
-                        crate::diff::DependencyChangeType::DependencyRemoved {
-                            dependency_name,
-                            ..
-                        } => ("Removed", format!("- {dependency_name}")),
-                        crate::diff::DependencyChangeType::RelationshipChanged {
-                            dependency_name,
-                            old_relationship,
-                            new_relationship,
-                            ..
-                        } => (
-                            "Rel Changed",
-                            format!("{dependency_name}: {old_relationship} → {new_relationship}"),
-                        ),
-                        crate::diff::DependencyChangeType::Reparented {
-                            old_parent_name,
-                            new_parent_name,
-                            ..
-                        } => (
-                            "Reparented",
-                            format!("{old_parent_name} → {new_parent_name}"),
-                        ),
-                        crate::diff::DependencyChangeType::DepthChanged {
-                            old_depth,
-                            new_depth,
-                        } => {
-                            let od = if *old_depth == u32::MAX {
-                                "unreachable".to_string()
-                            } else {
-                                old_depth.to_string()
-                            };
-                            let nd = if *new_depth == u32::MAX {
-                                "unreachable".to_string()
-                            } else {
-                                new_depth.to_string()
-                            };
-                            ("Depth", format!("{od} → {nd}"))
-                        }
-                    };
+                    let row = super::graph_changes::GraphChangeRow::of(change);
+                    let impact = row.impact.to_uppercase();
+                    let change_type = row.kind;
+                    let details = row.details();
                     writeln!(
                         md,
                         "| {} | {} | {} | {} |",
@@ -576,6 +614,25 @@ impl ReportGenerator for MarkdownReporter {
             }
         }
 
+        // Cryptographic downgrades between two CBOMs
+        if !result.crypto_regressions.is_empty() {
+            writeln!(md, "## Cryptographic Downgrades\n")?;
+            writeln!(md, "| Kind | Algorithm | Was | Downgrade | Assets |")?;
+            writeln!(md, "|------|-----------|-----|-----------|--------|")?;
+            for regression in &result.crypto_regressions {
+                writeln!(
+                    md,
+                    "| {} | {} | {} | {} | {} |",
+                    regression.kind.as_str(),
+                    escape_markdown_table(&regression.algorithm),
+                    escape_markdown_table(regression.previous.as_deref().unwrap_or("-")),
+                    escape_markdown_table(&regression.detail),
+                    escape_markdown_table(&regression.components.join(", ")),
+                )?;
+            }
+            writeln!(md)?;
+        }
+
         // CRA Compliance section
         {
             let old_cra = config.old_cra_compliance_or_bare(old_sbom);
@@ -606,7 +663,12 @@ impl ReportGenerator for MarkdownReporter {
 
         // Metadata
         writeln!(md, "**Format:** {}", sbom.document.format)?;
-        writeln!(md, "**Version:** {}", sbom.document.format_version)?;
+        // The SBOM's own `specVersion` or `spdxVersion` text.
+        writeln!(
+            md,
+            "**Version:** {}",
+            escape_markdown_inline(&sbom.document.format_version)
+        )?;
         if let Some(name) = &sbom.document.name {
             writeln!(md, "**Name:** {}", escape_markdown_inline(name))?;
         }
@@ -705,9 +767,9 @@ impl ReportGenerator for MarkdownReporter {
                             md,
                             "| {} | {} | {} | {} | {} | {} |",
                             escape_markdown_table(&comp.name),
-                            cp.asset_type,
+                            escape_markdown_table(&cp.asset_type.to_string()),
                             escape_markdown_table(family),
-                            primitive,
+                            escape_markdown_table(&primitive),
                             sec_level,
                             quantum,
                         )?;
@@ -733,8 +795,133 @@ impl ReportGenerator for MarkdownReporter {
                     writeln!(
                         md,
                         "\n**Weak Algorithms:** {}",
-                        metrics.weak_algorithm_names.join(", ")
+                        metrics
+                            .weak_algorithm_names
+                            .iter()
+                            .map(|name| escape_markdown_inline(name))
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )?;
+                }
+            }
+        }
+
+        // AI/ML Inventory section (only if ML model or dataset components exist)
+        {
+            let mut ml_comps: Vec<_> = sbom
+                .components
+                .values()
+                .filter(|c| {
+                    c.component_type == crate::model::ComponentType::MachineLearningModel
+                        || c.ml_model.is_some()
+                })
+                .collect();
+            ml_comps.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let mut ds_comps: Vec<_> = sbom
+                .components
+                .values()
+                .filter(|c| c.dataset.is_some())
+                .collect();
+            ds_comps.sort_by(|a, b| a.name.cmp(&b.name));
+
+            if !ml_comps.is_empty() || !ds_comps.is_empty() {
+                writeln!(md, "\n## AI/ML Inventory\n")?;
+                if !ml_comps.is_empty() {
+                    writeln!(md, "### ML Models ({})\n", ml_comps.len())?;
+                    writeln!(
+                        md,
+                        "| Name | Version | Architecture | Task | Training Datasets | Hashes |"
+                    )?;
+                    writeln!(
+                        md,
+                        "|------|---------|--------------|------|-------------------|--------|"
+                    )?;
+                    for comp in &ml_comps {
+                        let arch = comp
+                            .ml_model
+                            .as_ref()
+                            .and_then(|m| {
+                                match (
+                                    m.architecture_family.as_deref(),
+                                    m.architecture_name.as_deref(),
+                                ) {
+                                    (Some(f), Some(n)) => Some(format!("{f}/{n}")),
+                                    (Some(v), None) | (None, Some(v)) => Some(v.to_string()),
+                                    (None, None) => None,
+                                }
+                            })
+                            .unwrap_or_else(|| "-".to_string());
+                        let task = comp
+                            .ml_model
+                            .as_ref()
+                            .and_then(|m| m.task.as_deref())
+                            .unwrap_or("-");
+                        let ds_count = comp
+                            .ml_model
+                            .as_ref()
+                            .map_or(0, |m| m.training_datasets.len());
+                        writeln!(
+                            md,
+                            "| {} | {} | {} | {} | {} | {} |",
+                            escape_markdown_table(&comp.name),
+                            escape_md_opt(comp.version.as_deref()),
+                            escape_markdown_table(&arch),
+                            escape_markdown_table(task),
+                            ds_count,
+                            comp.hashes.len(),
+                        )?;
+                    }
+                    let ai_report = crate::quality::QualityScorer::new(
+                        crate::quality::ScoringProfile::AiReadiness,
+                    )
+                    .score(sbom);
+                    if let Some(ai_m) = ai_report.ai_readiness_metrics.as_ref()
+                        && !ai_m.is_not_applicable()
+                    {
+                        writeln!(
+                            md,
+                            "\n**AI Readiness:** {:.1}/100 (Grade {}, {}/{} models fully documented)",
+                            ai_report.overall_score,
+                            ai_report.grade.letter(),
+                            ai_m.components_fully_documented,
+                            ai_m.ml_component_count
+                        )?;
+                    }
+                }
+                if !ds_comps.is_empty() {
+                    writeln!(md, "\n### Datasets ({})\n", ds_comps.len())?;
+                    writeln!(
+                        md,
+                        "| Name | Type | Sensitivity | Confidentiality | Governance |"
+                    )?;
+                    writeln!(
+                        md,
+                        "|------|------|-------------|-----------------|------------|"
+                    )?;
+                    for comp in &ds_comps {
+                        if let Some(ds) = &comp.dataset {
+                            let sens = if ds.sensitivity_classifications.is_empty() {
+                                "-".to_string()
+                            } else {
+                                ds.sensitivity_classifications.join(", ")
+                            };
+                            let gov = if ds.governance_owners.is_empty() {
+                                "-".to_string()
+                            } else {
+                                ds.governance_owners.join(", ")
+                            };
+                            writeln!(
+                                md,
+                                "| {} | {} | {} | {} | {} |",
+                                escape_markdown_table(&comp.name),
+                                escape_md_opt(ds.dataset_type.as_deref()),
+                                escape_markdown_table(&sens),
+                                escape_md_opt(ds.confidentiality_level.as_deref()),
+                                escape_markdown_table(&gov),
+                            )?;
+                        }
+                    }
                 }
             }
         }
@@ -744,6 +931,11 @@ impl ReportGenerator for MarkdownReporter {
             let cra = config.view_cra_compliance_or_bare(sbom);
             write_cra_compliance_view(&mut md, &cra)?;
         }
+
+        // A section ends with the blank line that sets it off from the next;
+        // the report ends with its last line.
+        md.truncate(md.trim_end_matches('\n').len());
+        md.push('\n');
 
         Ok(md)
     }
@@ -1138,8 +1330,8 @@ fn write_violation_table(
 }
 
 /// Format SLA status for display in reports
-fn format_sla_display(vuln: &VulnerabilityDetail) -> String {
-    match vuln.sla_status() {
+fn format_sla_display(vuln: &VulnerabilityDetail, policy: &SlaPolicy) -> String {
+    match vuln.sla_status(policy) {
         SlaStatus::Overdue(days) => format!("{days}d late"),
         SlaStatus::DueSoon(days) | SlaStatus::OnTrack(days) => format!("{days}d left"),
         SlaStatus::NoDueDate => vuln
